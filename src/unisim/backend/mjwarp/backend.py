@@ -565,6 +565,8 @@ class MjwarpBackend(SimBackend):
         self._body_pair_sensor_plans: dict[str, MjwarpBodyPairContactPlan] = {}
         self._mocap_pose_bindings: dict[str, MocapPoseBinding] = {}
         self._mocap_tensor_pending = False
+        self._site_index_cache: dict[tuple[str, ...], Any] = {}
+        self._tensor_kinematics_bound = False
         self._body_pair_contact_views: dict[str, BodyPairContactData] = {}
         self._body_pair_contact_batches: dict[tuple[str, ...], BodyPairContactBatch] = {}
         self._body_pair_contacts_stale = False
@@ -673,7 +675,6 @@ class MjwarpBackend(SimBackend):
                 ) from exc
         self._geom_ids = self._bind_names(deps.mujoco.mjtObj.mjOBJ_GEOM, int(self._cpu_model.ngeom))
         self._site_ids = self._bind_names(deps.mujoco.mjtObj.mjOBJ_SITE, int(self._cpu_model.nsite))
-        self._bind_tensor_kinematics()
         self._push_body_id = self._resolve_push_body_id()
         self._compiled_index = CompiledModelIndex.from_model(self._cpu_model)
         self._interval_root_velocity_qvel_ids = self._resolve_interval_root_velocity_qvel_ids()
@@ -1978,8 +1979,7 @@ class MjwarpBackend(SimBackend):
         kernel sequence, so run it once when both are stale and clear both
         flags instead of replaying the pass twice per public read.
         """
-        site_state_stale = self._authored_sensor_state_dirty or self._tracked_body_state_dirty
-        needs_kinematics = bool(self._kinematic_sensor_names) or site_state_stale
+        needs_kinematics = bool(self._kinematic_sensor_names)
         needs_tracked = bool(self._tracked_body_names) and self._tracked_body_state_dirty
         if not needs_kinematics and not needs_tracked:
             if not self._mocap_tensor_pending:
@@ -1992,6 +1992,18 @@ class MjwarpBackend(SimBackend):
         self._launch_final_state_refresh()
         self._authored_sensor_state_dirty = False
         if needs_tracked:
+            if not self._host_cache_stale:
+                self._tracked_body_host_dirty = True
+            self._tracked_body_state_dirty = False
+
+    def _publish_site_pose_state(self) -> None:
+        """Refresh native site transforms only when a site view is requested."""
+        self.flush_mocap_tensor_scatter()
+        if not self._authored_sensor_state_dirty and not self._tracked_body_state_dirty:
+            return
+        self._launch_final_state_refresh()
+        self._authored_sensor_state_dirty = False
+        if self._tracked_body_state_dirty:
             if not self._host_cache_stale:
                 self._tracked_body_host_dirty = True
             self._tracked_body_state_dirty = False
@@ -3615,11 +3627,12 @@ class MjwarpBackend(SimBackend):
         )
 
     def _bind_tensor_kinematics(self) -> None:
+        if self._tensor_kinematics_bound:
+            return
         import torch
 
         model = self._cpu_model
         device = self._stable_tensor_field_view("qpos").device
-        self._site_index_cache: dict[tuple[str, ...], Any] = {}
         self._kinematic_body_names = tuple(
             self._mujoco.mj_id2name(model, self._mujoco.mjtObj.mjOBJ_BODY, body_id)
             or f"body_{body_id}"
@@ -3661,6 +3674,7 @@ class MjwarpBackend(SimBackend):
         self._kinematic_site_quaternions = torch.as_tensor(
             np.asarray(model.site_quat).copy(), dtype=torch.float32, device=device
         )
+        self._tensor_kinematics_bound = True
 
     @staticmethod
     def _quaternion_from_site_matrix(matrix: Any) -> Any:
@@ -3752,12 +3766,7 @@ class MjwarpBackend(SimBackend):
                 raise ValueError(
                     f"mjwarp site poses must live on {reference.device}, requested {device}"
                 )
-        if (
-            self._tracked_body_state_dirty
-            or self._authored_sensor_state_dirty
-            or self._mocap_tensor_pending
-        ):
-            self._publish_tensor_state_derived_views()
+        self._publish_site_pose_state()
         indices = self._site_index_cache.get(names)
         if indices is None:
             indices = torch.tensor(
@@ -3787,6 +3796,7 @@ class MjwarpBackend(SimBackend):
             target = torch.device(device)
             if target.type != qpos.device.type or target.index not in (None, qpos.device.index):
                 raise ValueError(f"mjwarp site Jacobians must live on {qpos.device}")
+        self._bind_tensor_kinematics()
         requested = tuple(int(index) for index in dof_indices)
         xanchor = self._stable_tensor_field_view("xanchor")
         xaxis = self._stable_tensor_field_view("xaxis")
@@ -3986,6 +3996,7 @@ class MjwarpBackend(SimBackend):
             or qpos.shape[0] != env_indices.shape[0]
         ):
             raise ValueError("mjwarp site kinematics qpos rows must match its environment indices")
+        self._bind_tensor_kinematics()
         return self._site_kinematics_for_tensor_state(
             site_name, qpos, env_indices, dof_indices, mocap_poses
         )
