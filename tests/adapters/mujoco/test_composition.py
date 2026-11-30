@@ -174,9 +174,10 @@ def test_relative_mesh_survives_temp_scene_serialization(tmp_path):
 def test_authored_mesh_maxhullvert_survives_composition(tmp_path):
     """#439: composed sources keep the authored mesh maxhullvert.
 
-    MuJoCo 3.11's spec writer omits the attribute. Preserve the authored
-    budget for backends that construct and optionally decimate convex hulls;
-    unauthored meshes continue to use the backend default.
+    MuJoCo 3.11's spec writer omits the attribute (MuJoCo 4.0.1's writes it,
+    making the serializer's re-insertion a same-value rewrite there). Preserve
+    the authored budget for backends that construct and optionally decimate
+    convex hulls; unauthored meshes continue to use the backend default.
     """
     meshes = tmp_path / "meshes"
     meshes.mkdir()
@@ -203,6 +204,47 @@ def test_authored_mesh_maxhullvert_survives_composition(tmp_path):
         budgets = {mesh.name: int(mesh.maxhullvert) for mesh in spec.meshes}
         assert budgets["object/mesh"] == 4
         assert budgets["object/plain"] == -1  # unauthored meshes keep the default
+
+
+def test_position_actuator_general_form_survives_composition(tmp_path):
+    """Composed sources preserve the spec writer's native general form.
+
+    Motrix restores exact position semantics on its in-memory MSD world, so the
+    shared serializer no longer rewrites XML. MuJoCo continues to compile the
+    preserved general form to the same gain/bias parameters as the shorthand.
+    """
+    source = tmp_path / "robot.xml"
+    source.write_text(
+        '<mujoco><worldbody><body name="base">'
+        '<geom name="shape" type="sphere" size=".1"/>'
+        '<body name="arm" pos="0 0 .2">'
+        '<joint name="drive" axis="0 1 0"/>'
+        '<inertial pos="0 0 0" mass="1" diaginertia=".01 .01 .01"/>'
+        '<geom name="arm_shape" type="sphere" size=".05"/>'
+        "</body></body></worldbody>"
+        '<actuator><position name="drive" joint="drive" kp="12" kv="1.5"/>'
+        '<general name="raw" joint="drive" biastype="affine" gainprm="3"'
+        ' biasprm="0 -3 -0.2"/></actuator></mujoco>'
+    )
+    scene = SceneCfg(
+        entity_assets=(
+            SceneEntitySpec("object", ModelSourceDescriptor(str(source)), root_mode="fixed"),
+        )
+    )
+    with compose_scene(scene, 1, 0.002) as composed:
+        xml = Path(composed.model_file).read_text()
+        assert '<general name="object/drive" joint="object/drive" input="pos"' in xml
+        assert 'gainprm="12" biasprm="0 -12 -1.5"' in xml
+        # Authored ``general`` rows without ``input`` keep the general form.
+        assert 'general name="object/raw"' in xml
+        loaded = mujoco.MjModel.from_xml_path(composed.model_file)
+        independent = mujoco.MjModel.from_xml_path(str(source))
+        np.testing.assert_allclose(
+            loaded.actuator_gainprm[:, :3], independent.actuator_gainprm[:, :3]
+        )
+        np.testing.assert_allclose(
+            loaded.actuator_biasprm[:, :3], independent.actuator_biasprm[:, :3]
+        )
 
 
 def test_articulated_mirror_has_no_hidden_controls_or_dynamics(tmp_path):

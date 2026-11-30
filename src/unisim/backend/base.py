@@ -56,6 +56,46 @@ TerrainHeightSampleFn = Callable[[np.ndarray], np.ndarray]
 SensorReadFn = Callable[[], Any]
 
 
+class PhysicsStepTensorDataView(abc.ABC):
+    """Stable, logically read-only float32 Torch aliases of substep samples.
+
+    ``joint_acceleration`` has shape ``(N, J)`` and is the final physics
+    substep's velocity difference divided by its duration, not solver qacc.
+    ``contact_force_history`` has shape ``(N, H, B, 3)``, newest first, and
+    sums world-frame normal contact forces on each selected body. Tangential
+    forces are excluded. Names and storage are bound on the cold path.
+
+    Consume samples after the step completion token, like other state views.
+    Views live on the backend's exact device until it closes or faults.
+    State commits clear affected rows, preserving other rows and addresses.
+    Caller mutation is undefined, as with other backend-owned tensor views.
+    """
+
+    joint_names: tuple[str, ...]
+    body_names: tuple[str, ...]
+    history_length: int
+
+    @property
+    @abc.abstractmethod
+    def joint_acceleration(self) -> Any: ...
+
+    @property
+    @abc.abstractmethod
+    def contact_force_history(self) -> Any: ...
+
+    @abc.abstractmethod
+    def reset(self, env_ids: Any | slice | None = None) -> None:
+        """Clear all rows, a slice, unique 1-D integer rows, or a row mask.
+
+        Integer rows must be int32 or int64 tensors on the view's exact
+        device. A bool tensor of shape ``(N,)`` on that device clears the
+        rows where it is true without reading it on the host, so the clear
+        is fixed-shape and CUDA-graph capturable. Invalid input is rejected
+        before any sample is changed.
+        """
+        ...
+
+
 DebugPrimitiveKind = Literal["sphere", "box", "frame", "arrow", "ghost_geom", "text"]
 DEBUG_PRIMITIVE_KINDS = frozenset({"sphere", "box", "frame", "arrow", "ghost_geom", "text"})
 
@@ -137,6 +177,7 @@ __all__ = [
     "PLAY_RENDER_MODES",
     "PhysicsStateLayout",
     "PhysicsStateParts",
+    "PhysicsStepTensorDataView",
     "PlayCapabilities",
     "PlayRenderPlan",
     "PreStepControlFn",
@@ -150,6 +191,7 @@ __all__ = [
     "RootStateLayout",
     "SceneResetRequest",
     "SelectedResetPublication",
+    "SensorCategory",
     "SensorDescriptor",
     "SensorReadFn",
     "SensorView",
@@ -287,10 +329,15 @@ class TensorLifecycleCapabilities:
     site_pose_views: bool = False
     site_jacobian_views: bool = False
     site_state_kinematics: bool = False
+    physics_step_data: bool = False
     # Fixed-width mask reset declarations. They require the public
     # ``set_state_tensor_mask`` semantics and authoritative selected-row views.
     mask_selected_reset: bool = False
     mask_selected_reset_full_refresh: bool = False
+    # ``torch_graph_capture_scope`` support: tensor stepping and fixed-width
+    # mask reset may be recorded into a Torch-owned CUDA graph. Requires a
+    # CUDA device-resident in-process lifecycle.
+    external_graph_capture: bool = False
 
     def __post_init__(self) -> None:
         if self.execution is TensorExecution.UNSUPPORTED:
@@ -318,8 +365,10 @@ class TensorLifecycleCapabilities:
                     self.site_pose_views,
                     self.site_jacobian_views,
                     self.site_state_kinematics,
+                    self.physics_step_data,
                     self.mask_selected_reset,
                     self.mask_selected_reset_full_refresh,
+                    self.external_graph_capture,
                 )
             ):
                 raise ValueError("unsupported tensor lifecycle must remain fail closed")
@@ -378,6 +427,18 @@ class TensorLifecycleCapabilities:
             raise ValueError("tensor actuator-gain scaling requires tensor stepping")
         if self.selected_reset_publication is not None and not self.selected_reset:
             raise ValueError("selected-reset publication requires selected reset")
+        if self.external_graph_capture and not (
+            self.execution is TensorExecution.DEVICE_RESIDENT
+            and self.process_topology is TensorProcessTopology.IN_PROCESS
+            and self.data_plane is TensorDataPlane.DIRECT
+            and self.stepping
+            and self.mask_selected_reset
+            and any(device.split(":", maxsplit=1)[0] == "cuda" for device in self.torch_devices)
+        ):
+            raise ValueError(
+                "external CUDA graph capture requires an in-process CUDA device-resident "
+                "lifecycle with tensor stepping and mask selected reset"
+            )
         if (
             self.requires_post_construction_publication_barrier
             and self.execution is TensorExecution.UNSUPPORTED
@@ -455,6 +516,10 @@ class TensorLifecycleCapabilities:
                 "batched body-pair contacts require sensor views, tensor stepping, "
                 "and selected reset"
             )
+        if self.physics_step_data and not (
+            self.execution is TensorExecution.DEVICE_RESIDENT and self.stepping
+        ):
+            raise ValueError("physics-step tensor data requires device-resident tensor stepping")
         if self.packed_host_bridge and not (
             self.execution is TensorExecution.HOST_BRIDGE
             and self.process_topology is TensorProcessTopology.IN_PROCESS
@@ -557,12 +622,34 @@ class PublicStateWidths:
             object.__setattr__(self, name, int(value))
 
 
+SensorCategory: TypeAlias = Literal[
+    "unknown",
+    "position",
+    "velocity",
+    "acceleration",
+    "contact",
+    "force",
+    "other",
+]
+_SENSOR_CATEGORIES = frozenset(
+    ("unknown", "position", "velocity", "acceleration", "contact", "force", "other")
+)
+
+
 @dataclass(frozen=True)
 class SensorDescriptor:
-    """One public named sensor and its flattened per-row width."""
+    """One public named sensor, its flattened width, and its value category.
+
+    ``position`` and ``velocity`` identify kinematic derivation stages.
+    ``acceleration``, ``contact``, and ``force`` identify dynamics solved by
+    the latest completed physics substep. ``other`` covers values outside
+    those categories, while the default ``unknown`` preserves compatibility
+    for backends that do not provide classification metadata.
+    """
 
     name: str
     width: int
+    category: SensorCategory = "unknown"
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name:
@@ -571,6 +658,8 @@ class SensorDescriptor:
             raise TypeError("SensorDescriptor width must be an integer")
         if int(self.width) <= 0:
             raise ValueError("SensorDescriptor width must be positive")
+        if self.category not in _SENSOR_CATEGORIES:
+            raise ValueError(f"unsupported SensorDescriptor category {self.category!r}")
         object.__setattr__(self, "width", int(self.width))
 
 
@@ -1155,7 +1244,11 @@ class SensorView:
     the hot path; they never inspect backend model objects or resolve XML names.
     The reader is intentionally backend-owned so adapters can use cached
     numeric slots, stable host slices, or an opaque native batch reader without
-    changing the manager-facing contract.
+    changing the manager-facing contract. When ``state.final_refresh`` is exact,
+    tracked-body pose and velocity describe the final qpos/qvel at the completed
+    public step boundary. Other authored position/velocity sensors retain their
+    latest-completed-substep values; acceleration, force, and contact sensors
+    remain substep-solved.
     """
 
     backend_type: str
@@ -1492,6 +1585,54 @@ class SimBackend(abc.ABC):
         """Return fail-closed tensor methods and negotiable state fields."""
         return TensorLifecycleCapabilities(execution=self.get_tensor_execution())
 
+    def torch_graph_capture_scope(
+        self, torch_stream: Any | None = None, *, capture_error_mode: str = "global"
+    ) -> Any:
+        """Record this backend's tensor operations into a Torch CUDA graph.
+
+        Use inside ``torch.cuda.graph(...)``::
+
+            with torch.cuda.graph(graph):
+                with backend.torch_graph_capture_scope() as capture:
+                    backend.set_state_tensor_mask(mask, qpos, qvel)
+            ...
+            capture.check_replay_guards()
+            graph.replay()
+            capture.replay_host_transitions()
+
+        Returns a context manager yielding an
+        :class:`~unisim.backend.graph_capture.ExternalGraphCapture`. While it is
+        active every device launch targets ``torch_stream`` (default: the
+        current Torch stream, which is the capture stream inside
+        ``torch.cuda.graph``), backend-internal graphs are not replayed, and
+        fail-closed value checks accumulate into
+        :meth:`tensor_validation_verdicts` instead of reading the device.
+        ``capture_error_mode`` must equal the owner's ``torch.cuda.graph``
+        ``capture_error_mode`` ("global", "thread_local" or "relaxed").
+        Supported only when ``get_tensor_capabilities().external_graph_capture``.
+        Every supported operation must have run once eagerly before capture so
+        lazily allocated carriers and kernel modules already exist.
+        """
+        del torch_stream, capture_error_mode
+        raise NotImplementedError(
+            f"{self.backend_type} does not support external CUDA graph capture"
+        )
+
+    def tensor_validation_verdicts(self) -> Any | None:
+        """Deferred fail-closed tensor checks, or ``None`` when checks are eager.
+
+        Returns a :class:`~unisim.backend.graph_capture.DeviceVerdicts` whose
+        flags the owner may fold into its own device verdict, or publish with
+        :meth:`flush_tensor_validation`.
+        """
+        return None
+
+    def flush_tensor_validation(self) -> None:
+        """Publish deferred tensor checks with one host read; raise on failure."""
+        verdicts = self.tensor_validation_verdicts()
+        if verdicts is not None:
+            verdicts.flush()
+
     def get_tensor_runtime_diagnostics(self) -> Mapping[str, TensorRuntimeDiagnostic]:
         """Return runtime-selected diagnostics for optional tensor optimizations.
 
@@ -1571,7 +1712,9 @@ class SimBackend(abc.ABC):
 
         Scalar/vector sensors return one tensor. An ordered body-pair contact
         sensor returns :class:`BodyPairContactData` with the fixed-width fields
-        documented on that type.
+        documented on that type. Tracked-body and authored-sensor step-boundary
+        freshness follows the same ``state.final_refresh`` contract as
+        :class:`SensorView`.
         """
         raise NotImplementedError(
             f"{self.backend_type} does not support sensor views: {self.get_tensor_execution()}"
@@ -1655,6 +1798,26 @@ class SimBackend(abc.ABC):
         """
         raise NotImplementedError(
             f"{self.backend_type} does not support batched body-pair contacts: "
+            f"{self.get_tensor_execution()}"
+        )
+
+    def bind_physics_step_tensor_data(
+        self,
+        *,
+        joint_names: Sequence[str] = (),
+        body_names: Sequence[str] = (),
+        history_length: int = 3,
+        device: Any | None = None,
+    ) -> PhysicsStepTensorDataView:
+        """Bind substep acceleration and normal-contact history on the cold path.
+
+        At least one name list must be nonempty. Names must be unique and
+        joints must be single-DoF. ``history_length`` is a positive integer.
+        ``device=None`` selects the backend device; other devices are rejected.
+        Sampling occurs at every physics substep, including host stepping.
+        """
+        raise NotImplementedError(
+            f"{self.backend_type} does not support physics-step tensor data: "
             f"{self.get_tensor_execution()}"
         )
 
@@ -2608,19 +2771,54 @@ class SimBackend(abc.ABC):
     # Sensors                                                              #
     # ------------------------------------------------------------------ #
 
+    def refresh_sensors(self, rows: Sequence[int] | np.ndarray | None = None) -> None:
+        """Recompute every derived sensor from committed generalized state.
+
+        ``rows`` is a one-dimensional selection of unique integer environment
+        IDs, or ``None`` to refresh the complete batch. An empty selection is a
+        no-op. Supporting adapters run a complete forward evaluation for the
+        selected rows, including position, velocity, acceleration, contact, and
+        force sensors, without integrating time or changing qpos, qvel, or
+        ctrl. Every public sensor field and ``qacc_warmstart`` on unselected
+        rows remains exactly unchanged; selected rows accept the warmstart
+        written by the new constraint solve.
+
+        A wrench staged for the next step is neither consumed nor included in
+        this evaluation. The forward pass uses the currently committed native
+        control and applied-force channels and preserves pending staging.
+        Selected tracked-body rows are authoritative after return, while any
+        unselected lazy-refresh state is retained. A later kinematic-only lazy
+        read cannot restore substep-solved contact or force values.
+
+        Query ``get_capabilities().get("state.sensor_refresh")`` before calling.
+        The default fails closed for adapters without this explicit boundary.
+        """
+        del rows
+        raise NotImplementedError(
+            f"{self.backend_type} does not support complete sensor refresh"
+        )
+
     def get_sensor_names(self) -> tuple[str, ...]:
         """Return the complete public named-sensor namespace."""
         raise NotImplementedError(
             f"Backend '{self.backend_type}' does not expose its named sensor namespace"
         )
 
+    def _get_sensor_category(self, name: str) -> SensorCategory:
+        """Return classification metadata when the concrete backend provides it."""
+        return "unknown"
+
+    def _get_sensor_shape(self, name: str) -> tuple[int, ...]:
+        """Return one sensor's public shape without requiring a data copy."""
+        return tuple(self.get_sensor_view(name).shape)
+
     def get_sensor_inventory(self) -> tuple[SensorDescriptor, ...]:
-        """Return the complete public named-sensor inventory and widths."""
+        """Return the complete public named-sensor inventory, widths, and categories."""
         names = self.get_sensor_names()
         descriptors: list[SensorDescriptor] = []
         for name in names:
             try:
-                shape = tuple(self.get_sensor_view(name).shape)
+                shape = self._get_sensor_shape(name)
             except (KeyError, NotImplementedError, TypeError, ValueError) as exc:
                 raise type(exc)(
                     f"Backend '{self.backend_type}' cannot inventory sensor '{name}': {exc}"
@@ -2637,7 +2835,13 @@ class SimBackend(abc.ABC):
                 raise ValueError(
                     f"Backend '{self.backend_type}' sensor '{name}' has empty data shape {shape}"
                 )
-            descriptors.append(SensorDescriptor(name=name, width=width))
+            descriptors.append(
+                SensorDescriptor(
+                    name=name,
+                    width=width,
+                    category=self._get_sensor_category(name),
+                )
+            )
         return tuple(descriptors)
 
     def bind_sensor_data(self, names: Sequence[str]) -> SensorView:

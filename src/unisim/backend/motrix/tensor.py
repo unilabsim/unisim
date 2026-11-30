@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     import torch
 
     from .backend import MotrixBackend
+    from .scene import _MotrixJointActuatorForceSource
 
 _STREAM_OWNERSHIP = "caller-stream-per-packed-boundary; stream synchronized at CPU bridge"
 _SUPPORTED_STATE_FIELDS = frozenset({"qpos", "qvel", "ctrl"})
@@ -49,16 +50,7 @@ def tensor_capabilities(backend: MotrixBackend) -> TensorLifecycleCapabilities:
     from unisim.backend.packed_reset import PACKED_RESET_MODEL_FIELDS
 
     reset_terms = backend.get_dr_capabilities().supported_reset_terms
-    supports_packed_layout = (
-        backend._portable_mode
-        or getattr(backend, "_whole_model_variant_mode", False)
-        or backend._body_floatingbase is not None
-    )
-    packed_fields = (
-        frozenset(reset_terms & PACKED_RESET_MODEL_FIELDS)
-        if supports_packed_layout
-        else frozenset()
-    )
+    packed_fields = frozenset(reset_terms & PACKED_RESET_MODEL_FIELDS)
     return TensorLifecycleCapabilities(
         execution=TensorExecution.HOST_BRIDGE,
         state_views=True,
@@ -101,9 +93,12 @@ def _field_widths(backend: MotrixBackend) -> dict[str, int]:
     if backend._portable_mode:
         layout = backend.get_scene_layout()
         return {"qpos": int(layout.nq), "qvel": int(layout.nv), "ctrl": int(backend.num_actuators)}
-    # MotrixSim model metadata can count disabled/fixed coordinates that are
-    # absent from the public ``data.dof_pos`` / ``data.dof_vel`` blocks. Tensor
-    # layouts must follow the public state actually returned by ``get_state``.
+    if not getattr(backend, "_whole_model_variant_mode", False):
+        return {
+            "qpos": int(backend._model.num_dof_pos),
+            "qvel": int(backend._model.num_dof_vel),
+            "ctrl": int(backend.num_actuators),
+        }
     public_state = _canonical_states(backend, ("qpos", "qvel"))
     return {
         "qpos": int(np.asarray(public_state["qpos"]).shape[1]),
@@ -174,13 +169,21 @@ def _validate_reset_rows(rows: np.ndarray, num_envs: int, owner: str) -> None:
 
 @dataclass(frozen=True)
 class _ResolvedSensorNames:
-    """Split native sensors from public body-state sensor aliases."""
+    """Split native sensors, aggregate sensors and public body-state sensor aliases."""
 
     physical: tuple[str, ...]
     physical_widths: dict[str, int]
     body_names: tuple[str, ...]
     body_ids: np.ndarray
     body_slots: dict[str, tuple[int, str]]
+    # ``<jointactuatorfrc>`` aggregates keep their public names and widths in
+    # ``physical``. Their native source sensors join the one batched read, whose
+    # order is ``read_order``: public native sensors, then source sensors.
+    aggregate_sources: dict[str, tuple[_MotrixJointActuatorForceSource, ...]] = field(
+        default_factory=dict
+    )
+    read_order: tuple[str, ...] = ()
+    internal_widths: dict[str, int] = field(default_factory=dict)
 
 
 def _resolve_sensor_names(
@@ -193,10 +196,16 @@ def _resolve_sensor_names(
     fused body-state API rather than native frame sensors, so the packed plan
     projects them into the same packet without exposing body-array conventions
     to task code.
+
+    A ``<jointactuatorfrc>`` aggregate is not a native sensor. Its actuator
+    source sensors are added to the one batched read so the aggregate can be
+    summed from that batch's columns.
     """
 
+    aggregates = getattr(backend, "_joint_actuator_force_sensors", {})
     physical: list[str] = []
     physical_widths: dict[str, int] = {}
+    aggregate_sources: dict[str, tuple[_MotrixJointActuatorForceSource, ...]] = {}
     body_names: list[str] = []
     body_name_indices: dict[str, int] = {}
     body_slots: dict[str, tuple[int, str]] = {}
@@ -213,6 +222,8 @@ def _resolve_sensor_names(
             source = np.asarray(backend._host_read_sensor(name), dtype=np.float32)
             physical_widths[name] = int(source.reshape(backend.num_envs, -1).shape[1])
             physical.append(name)
+            if name in aggregates:
+                aggregate_sources[name] = aggregates[name]
             continue
         prefix, body_name = match
         if not body_name:
@@ -226,13 +237,86 @@ def _resolve_sensor_names(
     body_ids = (
         backend.get_body_ids(tuple(body_names)) if body_names else np.empty((0,), dtype=np.intp)
     )
+    public = set(physical)
+    internal_names = tuple(
+        name
+        for name in dict.fromkeys(
+            source.sensor_name
+            for sources in aggregate_sources.values()
+            for source in sources
+        )
+        if name not in public
+    )
+    internal_widths = {
+        name: int(
+            np.asarray(backend._host_read_sensor(name), dtype=np.float32).reshape(
+                backend.num_envs, -1
+            ).shape[1]
+        )
+        for name in internal_names
+    }
     return _ResolvedSensorNames(
         physical=tuple(physical),
         physical_widths=physical_widths,
         body_names=tuple(body_names),
         body_ids=body_ids,
         body_slots=body_slots,
+        aggregate_sources=aggregate_sources,
+        read_order=tuple(name for name in physical if name not in aggregate_sources)
+        + internal_names,
+        internal_widths=internal_widths,
     )
+
+
+def _sensor_width(resolved: _ResolvedSensorNames, name: str) -> int:
+    """Return the native column width of one name in the batched read order."""
+    width = resolved.physical_widths.get(name)
+    if width is None:
+        width = resolved.internal_widths[name]
+    return width
+
+
+def _batched_sensor_views(
+    resolved: _ResolvedSensorNames, values: np.ndarray
+) -> dict[str, np.ndarray]:
+    """Split one batched sensor block into column views, adding aggregate views.
+
+    ``values`` is the backend's block for ``resolved.read_order``. Native
+    sensors are plain column views; each aggregate is summed from its source
+    columns. Aggregates with one unit-width source, the usual
+    one-actuator-per-joint case, share one vectorized gather-multiply.
+    """
+
+    views: dict[str, np.ndarray] = {}
+    starts: dict[str, int] = {}
+    cursor = 0
+    for name in resolved.read_order:
+        width = _sensor_width(resolved, name)
+        starts[name] = cursor
+        views[name] = values[:, cursor : cursor + width]
+        cursor += width
+    single: list[tuple[str, _MotrixJointActuatorForceSource]] = []
+    for name, sources in resolved.aggregate_sources.items():
+        if (
+            len(sources) == 1
+            and resolved.physical_widths[name] == 1
+            and _sensor_width(resolved, sources[0].sensor_name) == 1
+        ):
+            single.append((name, sources[0]))
+            continue
+        first, *rest = sources
+        total = views[first.sensor_name] * first.gear
+        for source in rest:
+            np.add(total, views[source.sensor_name] * source.gear, out=total)
+        views[name] = total
+    if single:
+        columns = np.asarray([starts[source.sensor_name] for _, source in single], dtype=np.intp)
+        gears = np.asarray([source.gear for _, source in single], dtype=values.dtype)
+        block = values[:, columns]
+        block *= gears
+        for index, (name, _) in enumerate(single):
+            views[name] = block[:, index : index + 1]
+    return views
 
 
 def _read_sensor_sources(
@@ -255,15 +339,12 @@ def _read_sensor_sources(
         }
         for name, (body_index, prefix) in resolved.body_slots.items():
             sources[name] = np.asarray(arrays_by_prefix[prefix][:, body_index, :], dtype=np.float32)
-    if resolved.physical:
+    if resolved.read_order:
+        # One batched backend read; aggregates are column sums of this block.
         values = np.asarray(
-            backend._host_read_sensor_batch(resolved.physical), dtype=np.float32
+            backend._host_read_sensor_batch(resolved.read_order), dtype=np.float32
         ).reshape(backend.num_envs, -1)
-        cursor = 0
-        for name in resolved.physical:
-            width = resolved.physical_widths[name]
-            sources[name] = values[:, cursor : cursor + width]
-            cursor += width
+        sources.update(_batched_sensor_views(resolved, values))
     return sources
 
 
@@ -310,16 +391,13 @@ def _read_selected_sensor_sources(
         }
         for name, (body_index, prefix) in resolved.body_slots.items():
             sources[name] = np.asarray(arrays_by_prefix[prefix][:, body_index, :], dtype=np.float32)
-    if resolved.physical:
+    if resolved.read_order:
+        # One batched selected-row read; aggregates are column sums of this block.
         values = np.asarray(
-            backend._host_read_sensor_rows_batch(resolved.physical, selected_rows),
+            backend._host_read_sensor_rows_batch(resolved.read_order, selected_rows),
             dtype=np.float32,
-        )
-        cursor = 0
-        for name in resolved.physical:
-            width = resolved.physical_widths[name]
-            sources[name] = values[:, cursor : cursor + width]
-            cursor += width
+        ).reshape(int(selected_rows.shape[0]), -1)
+        sources.update(_batched_sensor_views(resolved, values))
     del sensor_names
     return sources
 
@@ -336,31 +414,15 @@ def _read_selected_states(
         values = _canonical_states(backend, fields)
         return {name: np.asarray(values[name])[selected_rows] for name in fields}
 
-    qpos_indices = (
-        backend._actuator_joint_pos_indices
-        if backend._actuator_joint_pos_indices is not None
-        else backend._joint_dof_pos_indices
-    )
-    qvel_indices = (
-        backend._actuator_joint_vel_indices
-        if backend._actuator_joint_vel_indices is not None
-        else backend._joint_dof_vel_indices
-    )
     output: dict[str, np.ndarray] = {}
     if "qpos" in fields:
-        dof_qpos = backend._data.dof_pos[np.ix_(selected_rows, qpos_indices)]
-        qpos = np.empty((selected_rows.size, dof_qpos.shape[1] + 7), dtype=np.float32)
-        qpos[:, :3] = backend._host_get_base_pos()[selected_rows]
-        qpos[:, 3:7] = backend._host_get_base_quat()[selected_rows]
-        qpos[:, 7:] = dof_qpos
-        output["qpos"] = qpos
+        output["qpos"] = backend._motrix_qpos_to_mujoco(
+            np.asarray(backend._data.dof_pos[selected_rows], dtype=backend._np_dtype)
+        )
     if "qvel" in fields:
-        dof_qvel = backend._data.dof_vel[np.ix_(selected_rows, qvel_indices)]
-        qvel = np.empty((selected_rows.size, dof_qvel.shape[1] + 6), dtype=np.float32)
-        qvel[:, :3] = backend._host_get_base_lin_vel()[selected_rows]
-        qvel[:, 3:6] = backend._host_get_base_qvel_ang_vel()[selected_rows]
-        qvel[:, 6:] = dof_qvel
-        output["qvel"] = qvel
+        output["qvel"] = np.asarray(
+            backend._data.dof_vel[selected_rows], dtype=backend._np_dtype
+        )
     return output
 
 

@@ -51,6 +51,7 @@ FEATURES = (
     "reset.state",
     "dr.interval.body_force",
     "state.final_refresh",
+    "state.sensor_refresh",
     "state.callback_refresh",
     "variant.same_layout",
     "tensor.execution",
@@ -137,6 +138,12 @@ _TENSOR_PLATFORM_BOUNDARIES: dict[str, _TensorPlatformBoundary] = {
         TensorDataPlane.DIRECT,
         ("cuda",),
     ),
+    "motrix_gpu": _TensorPlatformBoundary(
+        TensorExecution.DEVICE_RESIDENT,
+        TensorProcessTopology.IN_PROCESS,
+        TensorDataPlane.DIRECT,
+        ("cuda",),
+    ),
     "newton": _TensorPlatformBoundary(
         TensorExecution.DEVICE_RESIDENT,
         TensorProcessTopology.IN_PROCESS,
@@ -167,6 +174,7 @@ _TENSOR_PLATFORM_BOUNDARIES: dict[str, _TensorPlatformBoundary] = {
 _TENSOR_WORKER_REQUIREMENTS = {
     "mujoco": "In-process; no external Python worker",
     "motrix": "In-process; no external Python worker",
+    "motrix_gpu": "In-process; no external Python worker",
     "drake": "In-process; no external Python worker",
     "mjwarp": "In-process; no external Python worker",
     "newton": "In-process; no external Python worker",
@@ -369,7 +377,13 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
         )
         declare("tensor.state_views", exact, "MotrixSim public tensor state views")
         declare("tensor.state_fields", exact, "qpos, qvel, and ctrl")
-        declare("tensor.sensor_views", exact, "MotrixSim public named/tracked tensor sensor views")
+        declare(
+            "tensor.sensor_views",
+            exact,
+            "MotrixSim public named/tracked tensor sensor views over the named-sensor "
+            "namespace; native actuatorfrc sensors and jointactuatorfrc gear-weighted "
+            "multi-actuator sums classify as force sensors in the public inventory",
+        )
         declare("tensor.stepping", exact, "MotrixSim tensor stepping")
         declare("tensor.selected_reset", exact, "MotrixSim selected-row tensor reset")
         declare(
@@ -413,6 +427,61 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
             "Caller Torch stream with per-packed-boundary synchronization",
         )
         declare("tensor.torch_devices", exact, "CPU and CUDA")
+    elif name == "motrix_gpu":
+        declare("asset.mjcf", exact, "A whole MJCF model with optional task fragments")
+        declare(
+            "entity.single_articulation",
+            exact,
+            "One MJCF articulation with a fixed or free root",
+        )
+        declare("entity.multiple", unsupported, "Portable entity assets are unsupported")
+        declare("tensor.execution", exact, "DEVICE_RESIDENT, in-process direct storage")
+        declare("tensor.state_views", exact, "MotrixSim GPU public tensor state views")
+        declare("tensor.state_fields", exact, "qpos, qvel, and ctrl")
+        declare("tensor.sensor_views", exact, "MotrixSim GPU named sensor views")
+        declare("tensor.tracked_body_views", exact, "Caller-ordered world-frame link state")
+        declare("tensor.stepping", exact, "MotrixSim GPU tensor stepping")
+        declare("tensor.selected_reset", exact, "MotrixSim GPU selected-row device state writes")
+        declare(
+            "tensor.selected_reset_publication",
+            exact,
+            "AUTHORITATIVE_VIEWS immediately after set_state_tensor returns: link kinematics, "
+            "tracked bodies and kinematics-dependent sensors are republished (acceleration-only "
+            "sensor rows still read the last solved step)",
+        )
+        declare(
+            "tensor.reset_randomization",
+            exact,
+            "Per-world actuator gains plus link mass/CoM and geom friction when the installed "
+            "engine exposes the matching override buffers; other terms fail closed",
+        )
+        declare(
+            "tensor.device_reset_randomization",
+            exact,
+            "Device-resident final-value scatter into the flat per-world override buffers",
+        )
+        declare(
+            "tensor.packed_reset",
+            exact,
+            "Device-resident staged packed reset with committed per-world baselines",
+        )
+        declare("tensor.packed_reset_mocap", unsupported, "Device mocap writes remain a follow-up")
+        declare(
+            "tensor.fixed_variants",
+            unsupported,
+            "Minimal device profile has no fixed variants",
+        )
+        declare("tensor.host_pre_step_control", unsupported, "Host callbacks remain NumPy-only")
+        declare("tensor.packed_host_bridge", unsupported, "MotrixSim GPU is not a host bridge")
+        declare("tensor.process_topology", exact, "in_process")
+        declare("tensor.data_plane", exact, "direct")
+        declare(
+            "tensor.stream_event_ownership",
+            exact,
+            "Eager Warp work is ordered by CUDA events on the caller's Torch stream, "
+            "and external graph work records directly on that stream",
+        )
+        declare("tensor.torch_devices", exact, "CUDA")
     elif name == "drake":
         declare(
             "tensor.execution",
@@ -905,8 +974,17 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
             declare(
                 "state.final_refresh",
                 exact,
-                "Tracked body state is final-state fresh; force/contact stays substep-solved.",
+                "Tracked body pose/velocity is final-state fresh on body and named-sensor "
+                "reads; other authored position/velocity sensors and force/contact stay "
+                "substep-solved.",
                 (CapabilityCondition("add_body_sensors", "true"),) if name == "mujoco" else (),
+            )
+            declare(
+                "state.sensor_refresh",
+                exact,
+                "Explicit selected-row complete forward refreshes every derived sensor, "
+                "including contact/force, without advancing time or changing qpos/qvel/ctrl; "
+                "unselected sensor and warmstart rows remain unchanged.",
             )
             declare(
                 "state.callback_refresh",
@@ -940,6 +1018,34 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
                 "External importer motor mapping has not been reviewed for this profile.",
             )
         elif name == "motrix":
+            declare(
+                "state.final_refresh",
+                unsupported,
+                "Motrix body-state sensors have no final qpos/qvel-boundary refresh.",
+            )
+            declare(
+                "state.sensor_refresh",
+                exact,
+                "Selected rows run the native constraint/sensor step and then restore "
+                "qpos/qvel/ctrl; simulation time and unselected rows stay unchanged, "
+                "and pending external wrenches are preserved.",
+            )
+            declare(
+                "root.free",
+                exact,
+                "The single-MJCF profile publishes every floating root at its native "
+                "MJCF qpos/qvel indices; whole-model fixed variants keep their separate "
+                "configured-base layout, and portable composition publishes every entity root.",
+                (CapabilityCondition("entity.asset_format", "mjcf"),),
+            )
+            declare(
+                "root.fixed",
+                exact,
+                "Fixed-base single-MJCF scenes publish only real native coordinates, "
+                "with packed reset and device reset randomization; portable fixed roots "
+                "and static rigid entities retain fixed roots.",
+                (CapabilityCondition("entity.asset_format", "mjcf"),),
+            )
             declare(
                 "entity.multiple",
                 exact,
@@ -989,8 +1095,10 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
                 "public columns and applying public Link mass/COM and Joint "
                 "armature/friction-loss overrides through owning variant data "
                 "slices; free-root DOF columns remain defaults and reject "
-                "mutation. Motrix 0.8.2 has no public runtime joint-damping "
-                "override, so dof_damping fails closed. "
+                "mutation. MotrixSim 1.0.0 has no public runtime joint-damping "
+                "or free-root override, so dof_damping and free-root DOF mutation "
+                "fail closed. Portable interval push and configured-root linear/"
+                "angular velocity deltas use the owning native runtimes. "
                 "Non-uniform public control parameters, absent native wrench "
                 "APIs, actuator activation state, physical kinematic entities, entity-owned "
                 "frame motion, other source sensors, other site-sensor forms, "
@@ -1006,7 +1114,23 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
                 "Motor mapping has not been reviewed for this profile.",
             )
             declare(
-                "actuator.position", exact, "Native position actuators expose joint target gains."
+                "actuator.position",
+                exact,
+                "Native position actuators expose joint target gains. Exact general-form "
+                "position semantics are restored on imported MSD actuator objects before "
+                "build, keeping the kp/kd reset-randomization surface without rewriting XML; "
+                "other general forms keep their authored semantics and fail closed on "
+                "gain overrides.",
+            )
+            declare(
+                "contact.query",
+                exact,
+                "Authored named contact sensors import natively for geom-pair, "
+                "body-pair and subtree-pair filters (body/subtree pairs map to the "
+                "native link/subtree matches); site-filtered or mixed body/geom "
+                "sensors do not survive the importer and fail closed at "
+                "materialization with the dropped sensor names. There is no general "
+                "contact-pair query API.",
             )
             declare(
                 "terrain.heightfield",
@@ -1592,7 +1716,11 @@ def _tensor_platform_profile(name: str) -> TensorPlatformProfile:
 
     if execution is TensorExecution.DEVICE_RESIDENT:
         cuda_runtime = "Required for the entire tensor lifecycle"
-        linux_cuda = "Supported: Linux CUDA only"
+        linux_cuda = (
+            "Supported: Linux x86-64 CUDA only"
+            if name == "motrix_gpu"
+            else "Supported: Linux CUDA only"
+        )
         other_platform = "Unsupported; no CPU, MPS, or ROCm fallback"
         macos_tensor_profile = other_platform
         rocm_tensor_profile = other_platform

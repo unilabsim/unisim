@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     # optional dependency as Any; runtime never executes this import.
     from motrixsim import SceneData, SceneModel
 
+    from unisim.inspection import ImportReport
     from unisim.ray_query import (
         RayCollisionDescription,
         RaySceneDescription,
@@ -24,16 +25,21 @@ if TYPE_CHECKING:
 
 from unisim.dr._host import interval_payload_to_host, reset_payload_to_host_dict
 from unisim.dr.types import (
+    INTERVAL_TERM_BODY_ANGULAR_VELOCITY_DELTA,
     INTERVAL_TERM_BODY_FORCE,
+    INTERVAL_TERM_BODY_LINEAR_VELOCITY_DELTA,
     INTERVAL_TERM_BODY_TORQUE,
     INTERVAL_TERM_PUSH,
     RESET_TERM_BASE_COM,
     RESET_TERM_BASE_MASS,
+    RESET_TERM_BODY_INERTIA,
     RESET_TERM_BODY_IPOS,
+    RESET_TERM_BODY_IQUAT,
     RESET_TERM_BODY_MASS,
     RESET_TERM_DOF_ARMATURE,
     RESET_TERM_DOF_FRICTIONLOSS,
     RESET_TERM_GEOM_FRICTION,
+    RESET_TERM_GEOM_SIZE,
     RESET_TERM_GRAVITY,
     RESET_TERM_KD,
     RESET_TERM_KP,
@@ -52,6 +58,7 @@ from unisim.entity_state import (
 )
 from unisim.scene import SceneCfg, require_scene_composition_support
 from unisim.scene_layout import BoundSceneReset, CompiledSceneLayout
+from unisim.utils.math import np_quat_apply_inverse
 
 try:
     import motrixsim as mtx
@@ -82,6 +89,7 @@ from ..base import (
     PublicStateWidths,
     RenderClosedError,
     RootStateLayout,
+    SensorCategory,
     SimBackend,
     TensorExecution,
     TensorIOSpec,
@@ -103,11 +111,16 @@ from .camera import (
     tracking_camera_lookat,
 )
 from .playback import run_motrix_playback
+from .reset_writes import (
+    MotrixResetWriteProgram,
+    build_reset_write_program,
+    stage_reset_randomization,
+)
+from .scene import _read_joint_actuator_force_sensor
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
-DEFAULT_MOTRIX_MAX_ITERATIONS = 3
 
 
 def _interval_push_force_host(payload: Any) -> np.ndarray:
@@ -130,9 +143,152 @@ def _require_not_none(value: T | None, error_message: str) -> T:
     return value
 
 
+def _index_model_geoms(model: Any) -> tuple[dict[str, Any], dict[str, list[Any]]]:
+    """Index a built model's geoms by name and by (link name, definition ordinal)."""
+
+    native_by_name: dict[str, Any] = {}
+    native_by_link_ordinal: dict[str, list[Any]] = {}
+    for geom in model.geoms:
+        link = getattr(geom, "link", None)
+        link_name = "" if link is None else str(link.name)
+        handles = native_by_link_ordinal.setdefault(link_name, [])
+        if getattr(geom, "name", None):
+            native_by_name.setdefault(str(geom.name), geom)
+        handles.append(geom)
+    return native_by_name, native_by_link_ordinal
+
+
+def resolve_public_model_geom(model: Any, local_name: str, entity_name: str) -> Any:
+    """Resolve a public-layout geom name against a built Motrix model.
+
+    Named geoms resolve by exact native name; layout-synthesized
+    ``body::geomN`` names resolve by (link, definition-order ordinal), which
+    also covers native geoms that have no name at all (upstream
+    ``motrixsim#22``).
+    """
+
+    from .scene import resolve_native_geom_handle
+
+    native_by_name, native_by_link_ordinal = _index_model_geoms(model)
+    return resolve_native_geom_handle(
+        local_name,
+        entity_name,
+        native_by_name=native_by_name,
+        native_by_link_ordinal=native_by_link_ordinal,
+        native_geom_name=lambda native: getattr(native, "name", None),
+    )
+
+
 def _first_scalar(value: Any) -> float:
     arr = np.asarray(value, dtype=np.float32)
     return float(arr.reshape(-1)[0])
+
+
+def _inertia_tensor_rows(components: np.ndarray) -> np.ndarray:
+    """Expand MotrixSim ``[Ixx, Iyy, Izz, Ixy, Ixz, Iyz]`` rows to (..., 3, 3)."""
+    rows = np.asarray(components, dtype=np.float64)
+    ixx, iyy, izz = rows[..., 0], rows[..., 1], rows[..., 2]
+    ixy, ixz, iyz = rows[..., 3], rows[..., 4], rows[..., 5]
+    return np.stack(
+        [
+            np.stack([ixx, ixy, ixz], axis=-1),
+            np.stack([ixy, iyy, iyz], axis=-1),
+            np.stack([ixz, iyz, izz], axis=-1),
+        ],
+        axis=-2,
+    )
+
+
+def _quat_wxyz_from_matrix(matrices: np.ndarray) -> np.ndarray:
+    """Convert rotation matrices (..., 3, 3) to public ``wxyz`` quaternions.
+
+    Shepperd's four-branch selection vectorized over the leading dimensions:
+    each branch scales its full numerator row (with the branch scale in the
+    pivot slot) by ``1 / (2 sqrt(scale))``, so the pivot component becomes
+    ``sqrt(scale) / 2`` and the result is unit norm.
+    """
+    m = np.asarray(matrices, dtype=np.float64)
+    trace = m[..., 0, 0] + m[..., 1, 1] + m[..., 2, 2]
+    scales = np.stack(
+        [
+            1.0 + trace,
+            1.0 + m[..., 0, 0] - m[..., 1, 1] - m[..., 2, 2],
+            1.0 - m[..., 0, 0] + m[..., 1, 1] - m[..., 2, 2],
+            1.0 - m[..., 0, 0] - m[..., 1, 1] + m[..., 2, 2],
+        ],
+        axis=-1,
+    )  # (..., 4)
+    numerators = np.stack(
+        [
+            np.stack(
+                [
+                    1.0 + trace,
+                    m[..., 2, 1] - m[..., 1, 2],
+                    m[..., 0, 2] - m[..., 2, 0],
+                    m[..., 1, 0] - m[..., 0, 1],
+                ],
+                axis=-1,
+            ),
+            np.stack(
+                [
+                    m[..., 2, 1] - m[..., 1, 2],
+                    1.0 + m[..., 0, 0] - m[..., 1, 1] - m[..., 2, 2],
+                    m[..., 0, 1] + m[..., 1, 0],
+                    m[..., 0, 2] + m[..., 2, 0],
+                ],
+                axis=-1,
+            ),
+            np.stack(
+                [
+                    m[..., 0, 2] - m[..., 2, 0],
+                    m[..., 0, 1] + m[..., 1, 0],
+                    1.0 - m[..., 0, 0] + m[..., 1, 1] - m[..., 2, 2],
+                    m[..., 1, 2] + m[..., 2, 1],
+                ],
+                axis=-1,
+            ),
+            np.stack(
+                [
+                    m[..., 1, 0] - m[..., 0, 1],
+                    m[..., 0, 2] + m[..., 2, 0],
+                    m[..., 1, 2] + m[..., 2, 1],
+                    1.0 - m[..., 0, 0] - m[..., 1, 1] + m[..., 2, 2],
+                ],
+                axis=-1,
+            ),
+        ],
+        axis=-2,
+    )  # (..., 4, 4)
+    branch = np.argmax(scales, axis=-1)  # (...,)
+    chosen = np.take_along_axis(numerators, branch[..., None, None], axis=-2)[..., 0, :]
+    chosen_scale = np.take_along_axis(scales, branch[..., None], axis=-1)[..., 0:1]
+    quat = chosen / (2.0 * np.sqrt(np.maximum(chosen_scale, np.finfo(np.float64).tiny)))
+    return quat.astype(np.float32)
+
+
+def _principal_inertia_rows(components: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Decompose ``[Ixx, Iyy, Izz, Ixy, Ixz, Iyz]`` rows into principal form.
+
+    Returns ``(moments, axes_wxyz)``: ascending principal moments and the
+    ``wxyz`` quaternion rotating principal-frame vectors into the link frame
+    (MotrixSim's ``I = R diag(m) R.T`` with ``R`` built from eigenvector
+    columns).  The eigenbasis is canonicalized into a proper rotation
+    (positive determinant, largest-magnitude entry of each column positive) so
+    the decomposition is deterministic for a given tensor.
+    """
+    moments, vectors = np.linalg.eigh(_inertia_tensor_rows(components))
+    lead = np.argmax(np.abs(vectors), axis=-2)  # (..., 3) row of each column's max-abs entry
+    lead_values = np.take_along_axis(vectors, lead[..., None, :], axis=-2)[..., 0, :]
+    signs = np.where(lead_values < 0.0, -1.0, 1.0)
+    vectors = vectors * signs[..., None, :]
+    # ``eigh`` yields an orthonormal basis; repair reflections by flipping the
+    # last column *after* sign canonicalization, which leaves
+    # ``V diag(m) V.T`` unchanged while restoring a proper rotation.
+    reflections = np.linalg.det(vectors) < 0.0
+    if np.any(reflections):
+        column_signs = np.where(reflections[..., None], np.array([1.0, 1.0, -1.0]), np.ones((3,)))
+        vectors = vectors * column_signs[..., None, :]
+    return (moments.astype(np.float32), _quat_wxyz_from_matrix(vectors))
 
 
 def _validate_motrix_cpu_ids(cpu_ids: Any) -> tuple[int, ...]:
@@ -244,6 +400,10 @@ class _MotrixSceneContext:
     terrain_origins: np.ndarray | None = None
     terrain_surface_sampler: object | None = None
     cleanup_handle: object | None = None
+    world: Any = None
+    sensor_categories: Mapping[str, str] | None = None
+    joint_actuator_force_sensors: Mapping[str, tuple[Any, ...]] = field(default_factory=dict)
+    solver_type: str | None = None
 
 
 @dataclass
@@ -282,6 +442,8 @@ class _MotrixPortableRuntime:
     default_qvel: np.ndarray | None = None
     default_roots: np.ndarray | None = None
     mesh_variant_geoms: tuple[Any, ...] = ()
+    world: Any = None
+    joint_actuator_force_sensors: Mapping[str, tuple[Any, ...]] = field(default_factory=dict)
 
     def local_rows(self, public_rows: np.ndarray) -> np.ndarray:
         return np.searchsorted(self.rows, public_rows)
@@ -295,6 +457,10 @@ class _MotrixPortableResetRandomization:
     body_ipos: np.ndarray | None
     dof_armature: np.ndarray | None
     dof_frictionloss: np.ndarray | None
+    geom_friction: np.ndarray | None
+    gravity: np.ndarray | None
+    kp: np.ndarray | None
+    kd: np.ndarray | None
 
 
 @dataclass(frozen=True)
@@ -340,7 +506,6 @@ def _build_motrix_scene_context(
     add_body_sensors: bool,
     base_name: str,
 ) -> _MotrixSceneContext:
-    frame_quat_sensor_names: tuple[str, ...] = ()
     from unisim.backend.motrix.scene import (
         materialize_hfield_attached_scene_with_sensor_inventory,
         materialize_scene_with_sensor_inventory,
@@ -358,36 +523,56 @@ def _build_motrix_scene_context(
             add_body_sensors=add_body_sensors,
             base_name=base_name,
         )
-        model, sensor_names, frame_quat_sensor_names = materialized
+        model, inventory, world = materialized
         return _MotrixSceneContext(
             model=model,
-            sensor_names=sensor_names,
+            sensor_names=inventory.names,
             model_file=str(scene.model_file),
-            frame_quat_sensor_names=frame_quat_sensor_names,
+            frame_quat_sensor_names=tuple(
+                identity.name
+                for identity in inventory.frame_identities
+                if str(identity.sensor_type) == "FrameSensorType.FrameQuat"
+            ),
+            world=world,
+            sensor_categories=dict(inventory.categories or {}),
+            joint_actuator_force_sensors=inventory.joint_actuator_force_sensors,
+            solver_type=str(world.simulate_option.solver_type).removeprefix("SolverType."),
         )
 
     if scene.terrain.generator is None:
         raise ValueError("SceneCfg.terrain.generator must be configured for terrain scenes")
 
-    model, terrain_origins, terrain_surface_sampler, sensor_names, frame_quat_sensor_names = (
-        materialize_hfield_attached_scene_with_sensor_inventory(
-            model_file=scene.model_file,
-            terrain_cfg=scene.terrain.generator,
-            fragment_files=scene.fragment_files,
-            hfield_name=scene.terrain.hfield_name,
-            geom_name=scene.terrain.geom_name or "floor",
-            add_body_sensors=add_body_sensors,
-            base_name=base_name,
-            return_surface_sampler=True,
-        )
+    (
+        model,
+        terrain_origins,
+        terrain_surface_sampler,
+        inventory,
+        world,
+    ) = materialize_hfield_attached_scene_with_sensor_inventory(
+        model_file=scene.model_file,
+        terrain_cfg=scene.terrain.generator,
+        fragment_files=scene.fragment_files,
+        hfield_name=scene.terrain.hfield_name,
+        geom_name=scene.terrain.geom_name or "floor",
+        add_body_sensors=add_body_sensors,
+        base_name=base_name,
+        return_surface_sampler=True,
     )
     return _MotrixSceneContext(
         model=model,
-        sensor_names=sensor_names,
+        sensor_names=inventory.names,
         model_file=str(scene.model_file),
-        frame_quat_sensor_names=frame_quat_sensor_names,
+        frame_quat_sensor_names=tuple(
+            identity.name
+            for identity in inventory.frame_identities
+            if str(identity.sensor_type) == "FrameSensorType.FrameQuat"
+        ),
         terrain_origins=terrain_origins,
         terrain_surface_sampler=terrain_surface_sampler,
+        world=world,
+        sensor_categories=dict(inventory.categories or {}),
+        joint_actuator_force_sensors=inventory.joint_actuator_force_sensors,
+        solver_type=str(world.simulate_option.solver_type).removeprefix("SolverType."),
     )
 
 
@@ -423,13 +608,40 @@ class MotrixBackend(SimBackend):
     _sim_dt: float
     _supports_link_mass_override: bool
     _supports_link_com_override: bool
+    _supports_link_inertia_override: bool
     _supports_joint_armature_override: bool
     _supports_joint_frictionloss_override: bool
+    _supports_geom_size_override: bool
+    _geom_size_override_ids: tuple[int, ...]
+    _geom_size_widths: dict[int, int]
+    _geom_size_required: np.ndarray
+    _default_geom_size: np.ndarray
+    _default_dof_armature: np.ndarray
+    _default_dof_frictionloss: np.ndarray
+    _default_body_inertia: np.ndarray
+    _default_body_iquat: np.ndarray
+    _whole_model_default_body_inertia: np.ndarray
+    _whole_model_default_body_iquat: np.ndarray
+    _joints_by_native_dof: dict[int, Any]
+    _portable_default_actuator_kp: np.ndarray
+    _portable_default_actuator_kd: np.ndarray
+    _portable_default_gravity: np.ndarray
     _time_view: np.ndarray
     _closed: bool
     _cpu_ids: tuple[int, ...] | None
     _host_bridge_plans: weakref.WeakSet[Any]
     _direct_host_bridge_plan: Any | None
+
+    @staticmethod
+    def _geom_native_size_width(geom: Any) -> int | None:
+        """Return the native per-geom override width, or ``None`` when unsupported."""
+        if isinstance(geom, mtx.GeomSphere):
+            return 1
+        if isinstance(geom, (mtx.GeomCapsule, mtx.GeomCylinder)):
+            return 2
+        if isinstance(geom, (mtx.GeomCuboid, mtx.GeomEllipsoid)):
+            return 3
+        return None
 
     @staticmethod
     def _prepare_uniform_mesh_variant_plan(
@@ -596,7 +808,7 @@ class MotrixBackend(SimBackend):
         base_name: str = "base",
         np_dtype=np.float32,
         add_body_sensors: bool = False,
-        max_iterations: int | None = DEFAULT_MOTRIX_MAX_ITERATIONS,
+        max_iterations: int | None = None,
         push_body_name: str | None = None,
         cpu_ids: Sequence[int] | None = None,
     ):
@@ -638,6 +850,10 @@ class MotrixBackend(SimBackend):
         self._whole_model_runtimes: tuple[Any, ...] = ()
         self._frame_quat_sensor_names = frozenset()
         self._sensor_widths = {}
+        self._refreshed_sensor_values: dict[str, np.ndarray] = {}
+        self._refreshed_sensor_rows = np.zeros((num_envs,), dtype=bool)
+        self._joint_actuator_force_sensors: Mapping[str, tuple[Any, ...]] = {}
+        self._solver_type: str | None = None
         self._composed_scene: Any = None
         self._entity_layout: CompiledSceneLayout | None = None
         self._portable_runtimes: tuple[_MotrixPortableRuntime, ...] = ()
@@ -649,6 +865,7 @@ class MotrixBackend(SimBackend):
         self._supports_link_com_override = False
         self._supports_joint_armature_override = False
         self._supports_joint_frictionloss_override = False
+        self._reset_write_program: MotrixResetWriteProgram | None = None
         self._portable_pending_body_forces: dict[int, np.ndarray] = {}
         self._portable_pending_body_torques: dict[int, np.ndarray] = {}
         self._portable_faulted = False
@@ -709,15 +926,17 @@ class MotrixBackend(SimBackend):
                     else None
                 )
                 self._portable_uniform_mesh_variants = uniform_mesh_variants
-                if max_iterations is None:
-                    max_iterations = DEFAULT_MOTRIX_MAX_ITERATIONS
                 portable_base_name = (
                     _resolve_portable_layout_name(composed.layout, base_name)
                     if add_body_sensors
                     else base_name
                 )
                 for variant in [0] if uniform_mesh_variants else np.unique(assignment).tolist():
-                    model, sensor_inventory = materialize_expanded_scene_with_sensor_inventory(
+                    (
+                        model,
+                        sensor_inventory,
+                        world,
+                    ) = materialize_expanded_scene_with_sensor_inventory(
                         model_file=(
                             composed.model_file if uniform_mesh_variants else sources[int(variant)]
                         ),
@@ -771,8 +990,8 @@ class MotrixBackend(SimBackend):
                             identity.reduce_mode,
                             identity.reports_force,
                             identity.reports_found,
-                            identity.geom1,
-                            identity.geom2,
+                            identity.value[0],
+                            identity.value[1],
                         )
                         for identity in sensor_inventory.contact_identities
                     }
@@ -805,7 +1024,8 @@ class MotrixBackend(SimBackend):
                             )
                         self._audit_portable_site_identity(model, contract)
                     model.options.timestep = float(sim_dt)
-                    model.options.max_iterations = int(max_iterations)
+                    if max_iterations is not None:
+                        model.options.max_iterations = int(max_iterations)
                     rows = (
                         np.arange(self._num_envs, dtype=np.intp)
                         if uniform_mesh_variants
@@ -817,11 +1037,15 @@ class MotrixBackend(SimBackend):
                         mesh_shape = int(getattr(mtx.Shape, "Mesh"))
                         mesh_selection = np.full((self._num_envs,), mesh_shape, dtype=np.int64)
                         for geom_name, set_name in uniform_mesh_plan.geom_variant_sets.items():
-                            geom = model.get_geom(geom_name)
-                            if (
-                                geom is None
-                                or str(getattr(geom, "mesh_variant_set", "")) != set_name
-                            ):
+                            entity_name, _, local_name = str(geom_name).partition("/")
+                            try:
+                                geom = resolve_public_model_geom(model, local_name, entity_name)
+                            except ValueError as exc:
+                                raise RuntimeError(
+                                    f"Motrix failed to bind mesh variant set for {geom_name!r}: "
+                                    f"{exc}"
+                                ) from exc
+                            if str(getattr(geom, "mesh_variant_set", "")) != set_name:
                                 raise RuntimeError(
                                     f"Motrix failed to bind mesh variant set for {geom_name!r}"
                                 )
@@ -852,7 +1076,14 @@ class MotrixBackend(SimBackend):
                             expected_dimension = 3 if sensor_name.startswith("track_pos_b_") else 4
                         else:
                             expected_dimension = expected_dimensions[sensor_name]
-                        native_values = np.asarray(model.get_sensor_value(sensor_name, data))
+                        joint_sources = sensor_inventory.joint_actuator_force_sensors.get(
+                            sensor_name
+                        )
+                        native_values = np.asarray(
+                            model.get_sensor_value(sensor_name, data)
+                            if joint_sources is None
+                            else _read_joint_actuator_force_sensor(model, data, joint_sources)
+                        )
                         if native_values.shape != (rows.size, expected_dimension):
                             raise RuntimeError(
                                 f"Motrix sensor {sensor_name!r} has shape "
@@ -866,8 +1097,14 @@ class MotrixBackend(SimBackend):
                     for identity in sensor_inventory.contact_identities:
                         if not identity.reports_found:
                             continue
-                        geom1 = model.get_geom_index(identity.geom1)
-                        geom2 = model.get_geom_index(identity.geom2)
+                        if identity.match_variant != "geom_pair":
+                            raise NotImplementedError(
+                                "Motrix portable scenes support only geom-pair contact "
+                                f"filters; sensor {identity.name!r} uses "
+                                f"{identity.match_variant!r}"
+                            )
+                        geom1 = model.get_geom_index(identity.value[0])
+                        geom2 = model.get_geom_index(identity.value[1])
                         if geom1 is None or geom2 is None:
                             raise RuntimeError(
                                 f"Motrix contact sensor {identity.name!r} refers to an "
@@ -905,6 +1142,10 @@ class MotrixBackend(SimBackend):
                             default_controls=default_controls,
                             found_contact_geom_pairs=found_contact_geom_pairs,
                             mesh_variant_geoms=tuple(bound_variant_geoms),
+                            world=world,
+                            joint_actuator_force_sensors=(
+                                sensor_inventory.joint_actuator_force_sensors
+                            ),
                         )
                     )
                     if len(runtimes) > 1 and sensor_names != runtimes[0].sensor_names:
@@ -924,10 +1165,23 @@ class MotrixBackend(SimBackend):
                     None if composed.variant_plan is None else assignment.copy()
                 )
                 primary_runtime = runtimes[0]
+                from unisim.backend.motrix.scene import _motrix_sensor_categories
+
                 scene_context = _MotrixSceneContext(
                     model=primary_runtime.model,
                     sensor_names=primary_runtime.sensor_names,
                     model_file=str(composed.model_file),
+                    world=primary_runtime.world,
+                    sensor_categories=dict(
+                        _motrix_sensor_categories(
+                            primary_runtime.world,
+                            primary_runtime.joint_actuator_force_sensors,
+                        )
+                    ),
+                    joint_actuator_force_sensors=(
+                        primary_runtime.joint_actuator_force_sensors
+                    ),
+                    solver_type=str(primary_runtime.world.simulate_option.solver_type).removeprefix("SolverType."),
                 )
             except BaseException:
                 self._portable_runtimes = ()
@@ -945,9 +1199,7 @@ class MotrixBackend(SimBackend):
                 sim_dt=self._sim_dt,
                 base_name=base_name,
                 add_body_sensors=add_body_sensors,
-                max_iterations=(
-                    DEFAULT_MOTRIX_MAX_ITERATIONS if max_iterations is None else max_iterations
-                ),
+                max_iterations=max_iterations,
             )
             primary_whole_runtime = self._whole_model_runtimes[0]
             scene_context = _MotrixSceneContext(
@@ -955,6 +1207,13 @@ class MotrixBackend(SimBackend):
                 sensor_names=primary_whole_runtime.sensor_names,
                 model_file=plan.variants[primary_whole_runtime.variant].model_file,
                 frame_quat_sensor_names=tuple(primary_whole_runtime.frame_quat_sensor_names),
+                sensor_categories=dict(primary_whole_runtime.sensor_categories or {}),
+                joint_actuator_force_sensors=(
+                    primary_whole_runtime.joint_actuator_force_sensors
+                ),
+                solver_type=str(primary_whole_runtime.world.simulate_option.solver_type).removeprefix(
+                    "SolverType."
+                ),
             )
             self._portable_variant_assignment = np.asarray(
                 plan.assignment, dtype=np.int32
@@ -988,8 +1247,19 @@ class MotrixBackend(SimBackend):
         self._base_name = base_name
 
         self._model = scene_context.model
+        self._scene_world = scene_context.world
         self._scene_model_file = scene_context.model_file
+        self._joint_actuator_force_sensors = scene_context.joint_actuator_force_sensors
+        # Native sensors behind the joint-actuator-force aggregates. They are readable
+        # through the batched entry points but stay out of the public sensor namespace.
+        self._internal_sensor_names: frozenset[str] = frozenset(
+            source.sensor_name
+            for sources in self._joint_actuator_force_sensors.values()
+            for source in sources
+        )
+        self._solver_type = scene_context.solver_type
         self._sensor_names = frozenset(scene_context.sensor_names)
+        self._sensor_categories: dict[str, str] = dict(scene_context.sensor_categories or {})
         if not portable_mode:
             self._frame_quat_sensor_names = frozenset(scene_context.frame_quat_sensor_names)
         self._body_id_to_name = {  # type: ignore[assignment]
@@ -997,9 +1267,8 @@ class MotrixBackend(SimBackend):
         }
 
         self._model.options.timestep = sim_dt
-        if max_iterations is None:
-            max_iterations = DEFAULT_MOTRIX_MAX_ITERATIONS
-        self._model.options.max_iterations = int(max_iterations)
+        if max_iterations is not None:
+            self._model.options.max_iterations = int(max_iterations)
         if not portable_mode:
             self._num_envs = int(num_envs)
             self._np_dtype = np_dtype
@@ -1113,22 +1382,56 @@ class MotrixBackend(SimBackend):
                 else self._links_by_id.values()
             )
         )
-        self._supports_joint_armature_override = bool(self._portable_runtimes) and all(
-            bool(runtime.binding.joints_by_public_dof)
-            and all(
-                callable(getattr(joint, "set_armature_override", None))
-                for joint in runtime.binding.joints_by_public_dof.values()
+        if portable_mode:
+            # The portable profile does not expose inertia randomization yet;
+            # keep the term fail-closed until per-entity acceptance exists.
+            self._supports_link_inertia_override = False
+            self._supports_joint_armature_override = bool(self._portable_runtimes) and all(
+                bool(runtime.binding.joints_by_public_dof)
+                and all(
+                    callable(getattr(joint, "set_armature_override", None))
+                    for joint in runtime.binding.joints_by_public_dof.values()
+                )
+                for runtime in self._portable_runtimes
             )
-            for runtime in self._portable_runtimes
-        )
-        self._supports_joint_frictionloss_override = bool(self._portable_runtimes) and all(
-            bool(runtime.binding.joints_by_public_dof)
-            and all(
-                callable(getattr(joint, "set_frictionloss_override", None))
-                for joint in runtime.binding.joints_by_public_dof.values()
+            self._supports_joint_frictionloss_override = bool(self._portable_runtimes) and all(
+                bool(runtime.binding.joints_by_public_dof)
+                and all(
+                    callable(getattr(joint, "set_frictionloss_override", None))
+                    for joint in runtime.binding.joints_by_public_dof.values()
+                )
+                for runtime in self._portable_runtimes
             )
-            for runtime in self._portable_runtimes
-        )
+            self._joints_by_native_dof = {}
+        else:
+            self._joints_by_native_dof = {
+                int(joint.dof_vel_index): joint
+                for joint in self._model.joints
+                if int(getattr(joint, "num_dof_vel", 1)) == 1
+            }
+            self._supports_link_inertia_override = bool(self._links_by_id) and all(
+                callable(getattr(link, name, None))
+                for link in self._links_by_id.values()
+                for name in (
+                    "get_inertia_override",
+                    "set_inertia_override",
+                    "set_principal_inertia_override",
+                )
+            )
+            self._supports_joint_armature_override = bool(self._joints_by_native_dof) and all(
+                int(getattr(joint, "num_dof_vel", 1)) == 1
+                and callable(getattr(joint, "get_armature_override", None))
+                and callable(getattr(joint, "set_armature_override", None))
+                for joint in self._model.joints
+            )
+            self._supports_joint_frictionloss_override = bool(
+                self._joints_by_native_dof
+            ) and all(
+                int(getattr(joint, "num_dof_vel", 1)) == 1
+                and callable(getattr(joint, "get_frictionloss_override", None))
+                and callable(getattr(joint, "set_frictionloss_override", None))
+                for joint in self._model.joints
+            )
         self._supports_external_force = all(
             callable(getattr(link, "add_external_force", None))
             for link in self._links_by_id.values()
@@ -1149,6 +1452,7 @@ class MotrixBackend(SimBackend):
                 for link in runtime.binding.links_by_id.values()
             )
         self._applied_body_forces: dict[int, np.ndarray] = {}
+        self._applied_body_torques: dict[int, np.ndarray] = {}
         if not portable_mode:
             self._geoms_by_id = {int(geom.index): geom for geom in self._model.geoms}
         # TODO(motrixsim): once pure visual geoms either stop exposing friction
@@ -1169,9 +1473,51 @@ class MotrixBackend(SimBackend):
             )
             for geom_id, geom in self._geoms_by_id.items()
         )
+        # Geom size overrides follow the public MuJoCo (3,) size form on both
+        # the ``Geom.size`` property and the ``GeomSizeOverride`` write source;
+        # mesh/hfield/plane geoms have no per-geom size override API and stay
+        # fail-closed rows that must keep their construction defaults.
+        self._geom_size_widths = {
+            geom_id: width
+            for geom_id, geom in self._geoms_by_id.items()
+            if (width := self._geom_native_size_width(geom)) is not None
+        }
+        self._geom_size_override_ids = tuple(
+            geom_id
+            for geom_id in sorted(self._geom_size_widths)
+            if callable(getattr(self._geoms_by_id[geom_id], "get_size_override", None))
+            and callable(getattr(self._geoms_by_id[geom_id], "set_size_override", None))
+        )
+        self._supports_geom_size_override = bool(self._geom_size_override_ids)
+        self._geom_size_required = np.zeros((int(self._model.num_geoms), 3), dtype=bool)
+        for geom_id in self._geom_size_override_ids:
+            width = self._geom_size_widths[geom_id]
+            self._geom_size_required[geom_id, :width] = True
+        self._default_geom_size = np.zeros((int(self._model.num_geoms), 3), dtype=np.float32)
+        for geom_id, geom in self._geoms_by_id.items():
+            self._default_geom_size[geom_id] = np.asarray(geom.size, dtype=np.float32).reshape(3)
         self._supports_gravity_override = callable(
             getattr(self._model, "get_gravity_override", None)
         ) and callable(getattr(self._model, "set_gravity_override", None))
+        if portable_mode:
+            self._supports_gravity_override = self._supports_gravity_override and all(
+                callable(getattr(runtime.model, "get_gravity_override", None))
+                and callable(getattr(runtime.model, "set_gravity_override", None))
+                for runtime in self._portable_runtimes
+            )
+            self._supports_position_actuator_gains = (
+                self._supports_position_actuator_gains
+                and all(
+                    int(runtime.model.num_actuators) == int(self.num_actuators)
+                    and all(
+                        actuator.typ == "position"
+                        and callable(getattr(actuator, "set_kp_override", None))
+                        and callable(getattr(actuator, "set_damping_override", None))
+                        for actuator in runtime.model.actuators
+                    )
+                    for runtime in self._portable_runtimes
+                )
+            )
         if portable_mode:
             primary_runtime = runtimes[0]
             self._default_geom_friction = primary_runtime.binding.default_geom_friction.copy()
@@ -1198,6 +1544,24 @@ class MotrixBackend(SimBackend):
                     link.get_center_of_mass_override(self._data),
                     dtype=np.float32,
                 ).reshape(native_rows, 3)[0]
+            self._default_body_inertia = np.zeros(
+                (int(self._model.num_links), 3), dtype=np.float32
+            )
+            self._default_body_iquat = np.zeros(
+                (int(self._model.num_links), 4), dtype=np.float32
+            )
+            if self._supports_link_inertia_override:
+                # Principal defaults come from the construction inertia
+                # readback: canonical ascending moments plus the deterministic
+                # principal-axes quaternion (see ``_principal_inertia_rows``).
+                for link_id, link in self._links_by_id.items():
+                    moments, axes = _principal_inertia_rows(
+                        np.asarray(
+                            link.get_inertia_override(self._data), dtype=np.float32
+                        ).reshape(native_rows, 6)
+                    )
+                    self._default_body_inertia[link_id] = moments[0]
+                    self._default_body_iquat[link_id] = axes[0]
             self._default_geom_friction = np.zeros(
                 (int(self._model.num_geoms), 3), dtype=np.float32
             )
@@ -1210,6 +1574,36 @@ class MotrixBackend(SimBackend):
                         geom.get_friction_override(self._data),
                         dtype=np.float32,
                     ).reshape(native_rows, 3)[0]
+            nv_native = int(np.asarray(self._data.dof_vel).shape[1])
+            self._default_dof_armature = np.zeros((nv_native,), dtype=np.float32)
+            self._default_dof_frictionloss = np.zeros((nv_native,), dtype=np.float32)
+            if self._supports_joint_armature_override:
+                for dof, joint in self._joints_by_native_dof.items():
+                    self._default_dof_armature[dof] = np.asarray(
+                        joint.get_armature_override(self._data), dtype=np.float32
+                    ).reshape(-1)[0]
+            if self._supports_joint_frictionloss_override:
+                for dof, joint in self._joints_by_native_dof.items():
+                    self._default_dof_frictionloss[dof] = np.asarray(
+                        joint.get_frictionloss_override(self._data), dtype=np.float32
+                    ).reshape(-1)[0]
+            if not whole_model_variant_mode:
+                self._reset_write_program = build_reset_write_program(
+                    model=self._model,
+                    data=self._data,
+                    links_by_id=self._links_by_id,
+                    geom_friction_override_ids=self._geom_friction_override_ids,
+                    geom_size_override_ids=self._geom_size_override_ids,
+                    geom_size_required=self._geom_size_required,
+                    position_actuators=self._position_actuators,
+                    supports_position_actuator_gains=self._supports_position_actuator_gains,
+                    default_body_mass=self._default_body_mass,
+                    default_body_ipos=self._default_body_ipos,
+                    default_geom_friction=self._default_geom_friction,
+                    default_geom_size=self._default_geom_size,
+                    default_actuator_kp=self._default_actuator_kp,
+                    default_actuator_kd=self._default_actuator_kd,
+                )
         self._render_app: Any | None = None
         self._render_headless: bool | None = None
         self._render_capture_enabled = False
@@ -1289,6 +1683,25 @@ class MotrixBackend(SimBackend):
                     ]
                 self._portable_default_dof_armature[runtime.rows] = runtime_armature
                 self._portable_default_dof_frictionloss[runtime.rows] = runtime_frictionloss
+            self._portable_default_actuator_kp = np.zeros(
+                (self._num_envs, layout.nu), dtype=self._np_dtype
+            )
+            self._portable_default_actuator_kd = np.zeros(
+                (self._num_envs, layout.nu), dtype=self._np_dtype
+            )
+            for runtime in self._portable_runtimes:
+                self._portable_default_actuator_kp[runtime.rows] = (
+                    runtime.binding.default_actuator_kp
+                )
+                self._portable_default_actuator_kd[runtime.rows] = (
+                    runtime.binding.default_actuator_kd
+                )
+            self._portable_default_gravity = np.zeros((self._num_envs, 3), dtype=self._np_dtype)
+            if self._supports_gravity_override:
+                for runtime in self._portable_runtimes:
+                    self._portable_default_gravity[runtime.rows] = np.asarray(
+                        runtime.model.get_gravity_override(runtime.data), dtype=self._np_dtype
+                    ).reshape(runtime.rows.size, 3)
 
         if whole_model_variant_mode:
             link_count = int(self._model.num_links)
@@ -1313,6 +1726,19 @@ class MotrixBackend(SimBackend):
             )
             self._whole_model_geom_sizes = np.empty(
                 (self._num_envs, geom_count, 3), dtype=self._np_dtype
+            )
+            whole_model_nv = int(np.asarray(self._data.dof_vel).shape[1])
+            self._whole_model_default_dof_armature = np.empty(
+                (self._num_envs, whole_model_nv), dtype=np.float32
+            )
+            self._whole_model_default_dof_frictionloss = np.empty(
+                (self._num_envs, whole_model_nv), dtype=np.float32
+            )
+            self._whole_model_default_body_inertia = np.empty(
+                (self._num_envs, int(self._model.num_links), 3), dtype=np.float32
+            )
+            self._whole_model_default_body_iquat = np.empty(
+                (self._num_envs, int(self._model.num_links), 4), dtype=np.float32
             )
             for runtime in cast(Any, self._whole_model_runtimes):
                 state = self._whole_model_runtime_state(runtime, ("qpos", "qvel"))
@@ -1367,6 +1793,50 @@ class MotrixBackend(SimBackend):
                         for geom in runtime.model.geoms
                     ]
                 )
+                runtime.default_dof_armature = np.zeros((whole_model_nv,), dtype=np.float32)
+                runtime.default_dof_frictionloss = np.zeros((whole_model_nv,), dtype=np.float32)
+                for dof, joint in runtime.joints_by_native_dof.items():
+                    armature_getter = getattr(joint, "get_armature_override", None)
+                    if callable(armature_getter):
+                        runtime.default_dof_armature[dof] = np.asarray(
+                            armature_getter(runtime.data), dtype=np.float32
+                        ).reshape(-1)[0]
+                    frictionloss_getter = getattr(joint, "get_frictionloss_override", None)
+                    if callable(frictionloss_getter):
+                        runtime.default_dof_frictionloss[dof] = np.asarray(
+                            frictionloss_getter(runtime.data), dtype=np.float32
+                        ).reshape(-1)[0]
+                runtime.default_body_inertia = np.zeros(
+                    (int(runtime.model.num_links), 3), dtype=np.float32
+                )
+                runtime.default_body_iquat = np.zeros(
+                    (int(runtime.model.num_links), 4), dtype=np.float32
+                )
+                if self._supports_link_inertia_override:
+                    for link_id, link in runtime.links_by_id.items():
+                        moments, axes = _principal_inertia_rows(
+                            np.asarray(
+                                link.get_inertia_override(runtime.data), dtype=np.float32
+                            ).reshape(runtime.rows.size, 6)
+                        )
+                        runtime.default_body_inertia[link_id] = moments[0]
+                        runtime.default_body_iquat[link_id] = axes[0]
+                runtime.reset_write_program = build_reset_write_program(
+                    model=runtime.model,
+                    data=runtime.data,
+                    links_by_id=runtime.links_by_id,
+                    geom_friction_override_ids=self._geom_friction_override_ids,
+                    geom_size_override_ids=self._geom_size_override_ids,
+                    geom_size_required=self._geom_size_required,
+                    position_actuators=runtime.position_actuators,
+                    supports_position_actuator_gains=self._supports_position_actuator_gains,
+                    default_body_mass=runtime.default_body_mass,
+                    default_body_ipos=runtime.default_body_ipos,
+                    default_geom_friction=runtime.default_geom_friction,
+                    default_geom_size=runtime.default_geom_sizes,
+                    default_actuator_kp=runtime.default_actuator_kp,
+                    default_actuator_kd=runtime.default_actuator_kd,
+                )
                 rows = runtime.rows
                 self._whole_model_default_body_mass[rows] = runtime.default_body_mass
                 self._whole_model_default_body_ipos[rows] = runtime.default_body_ipos
@@ -1375,6 +1845,12 @@ class MotrixBackend(SimBackend):
                 self._whole_model_default_actuator_kd[rows] = runtime.default_actuator_kd
                 self._whole_model_default_gravity[rows] = runtime.default_gravity
                 self._whole_model_geom_sizes[rows] = runtime.default_geom_sizes
+                self._whole_model_default_dof_armature[rows] = runtime.default_dof_armature
+                self._whole_model_default_dof_frictionloss[rows] = runtime.default_dof_frictionloss
+                assert runtime.default_body_inertia is not None
+                assert runtime.default_body_iquat is not None
+                self._whole_model_default_body_inertia[rows] = runtime.default_body_inertia
+                self._whole_model_default_body_iquat[rows] = runtime.default_body_iquat
                 self._supports_link_mass_override = self._supports_link_mass_override and all(
                     callable(getattr(link, "set_mass_override", None))
                     for link in runtime.links_by_id.values()
@@ -1387,6 +1863,37 @@ class MotrixBackend(SimBackend):
                     callable(getattr(runtime.model, name, None))
                     for name in ("get_gravity_override", "set_gravity_override")
                 )
+                self._supports_joint_armature_override = (
+                    self._supports_joint_armature_override
+                    and bool(runtime.joints_by_native_dof)
+                    and all(
+                        callable(getattr(joint, "get_armature_override", None))
+                        and callable(getattr(joint, "set_armature_override", None))
+                        for joint in runtime.joints_by_native_dof.values()
+                    )
+                )
+                self._supports_link_inertia_override = (
+                    self._supports_link_inertia_override
+                    and bool(runtime.links_by_id)
+                    and all(
+                        callable(getattr(link, name, None))
+                        for link in runtime.links_by_id.values()
+                        for name in (
+                            "get_inertia_override",
+                            "set_inertia_override",
+                            "set_principal_inertia_override",
+                        )
+                    )
+                )
+                self._supports_joint_frictionloss_override = (
+                    self._supports_joint_frictionloss_override
+                    and bool(runtime.joints_by_native_dof)
+                    and all(
+                        callable(getattr(joint, "get_frictionloss_override", None))
+                        and callable(getattr(joint, "set_frictionloss_override", None))
+                        for joint in runtime.joints_by_native_dof.values()
+                    )
+                )
             self._whole_model_default_qpos = self._whole_model_state(("qpos",))["qpos"]
             self._whole_model_default_qvel = self._whole_model_state(("qvel",))["qvel"]
 
@@ -1394,7 +1901,154 @@ class MotrixBackend(SimBackend):
         # Sized to the full env count and rewritten in place each call.
         self._set_state_mask_scratch: np.ndarray = np.zeros(self._num_envs, dtype=bool)
         self._set_state_qpos_motrix_scratch: np.ndarray | None = None
-        self._native_default_qpos_mujoco: np.ndarray | None = None
+        self._import_report = self._build_import_report(
+            profile=(
+                "portable"
+                if portable_mode
+                else ("whole_model_variant" if whole_model_variant_mode else "single_mjcf")
+            ),
+            sim_dt=float(sim_dt),
+        )
+
+    def _build_import_report(self, *, profile: str, sim_dt: float) -> "ImportReport":
+        """Snapshot the imported effective configuration on the cold path."""
+
+        from unisim.inspection import ConfigurationField, ConfigurationProvenance, ImportReport
+
+        engine = ConfigurationProvenance("engine_readback", "MotrixSim SceneModel import readback")
+        adapter = ConfigurationProvenance("adapter_setting", "UniSim Motrix adapter construction")
+        actuator_types: dict[str, int] = {}
+        for actuator in self._model.actuators:
+            key = str(actuator.typ)
+            actuator_types[key] = actuator_types.get(key, 0) + 1
+        sensor_categories: dict[str, int] = {}
+        for category in self._sensor_categories.values():
+            sensor_categories[category] = sensor_categories.get(category, 0) + 1
+        gravity = np.asarray(self.get_gravity(), dtype=np.float64).reshape(-1)
+        total_mass = float(np.sum(np.asarray(self.get_body_mass(), dtype=np.float64)))
+        effective_dt = float(self._model.options.timestep)
+        fields = (
+            ConfigurationField(
+                "solver",
+                effective=self._solver_type,
+                difference="unknown",
+                provenance=(engine,),
+                reason=(
+                    "Effective MSD solver type. Authored PGS/Newton selection is restored "
+                    "before build because the MotrixSim 1.0.0 MJCF importer ignores it."
+                ),
+            ),
+            ConfigurationField(
+                "solver_iterations",
+                effective=int(self._model.options.max_iterations),
+                difference="unknown",
+                provenance=(engine,),
+                reason=(
+                    "Effective runtime iteration count. The authored import is preserved "
+                    "unless motrix_max_iterations explicitly overrides it."
+                ),
+            ),
+            ConfigurationField(
+                "solver_tolerance",
+                effective=float(self._model.options.solver_tolerance),
+                difference="unknown",
+                provenance=(engine,),
+                reason=(
+                    "Effective runtime constraint-solver tolerance; the authored value is "
+                    "restored on MSD before build."
+                ),
+            ),
+            ConfigurationField(
+                "integrator",
+                difference="not_applicable",
+                reason=(
+                    "MotrixSim 1.0.0 exposes no integrator selection through its MJCF "
+                    "reference; authored MJCF integrator attributes are ignored."
+                ),
+            ),
+            *(
+                ConfigurationField(
+                    name,
+                    difference="not_applicable",
+                    reason=f"MotrixSim 1.0.0's MJCF importer ignores authored {name}.",
+                )
+                for name in ("cone", "impratio", "ls_iterations", "maxhullvert")
+            ),
+            ConfigurationField(
+                "dt",
+                requested=float(sim_dt),
+                effective=effective_dt,
+                difference="exact" if effective_dt == float(sim_dt) else "approximate",
+                provenance=(adapter,),
+                unit="s",
+                reason=(
+                    ""
+                    if effective_dt == float(sim_dt)
+                    else "The MotrixSim option stores the timestep at reduced precision."
+                ),
+            ),
+            ConfigurationField(
+                "gravity",
+                effective=tuple(float(value) for value in gravity),
+                difference="unknown",
+                provenance=(engine,),
+                unit="m/s^2",
+                frame="world",
+                reason=(
+                    "Effective imported gravity; authored MJCF option attributes are "
+                    "not re-parsed."
+                ),
+            ),
+            ConfigurationField(
+                "actuator_mapping",
+                effective=dict(sorted(actuator_types.items())),
+                difference="unknown",
+                provenance=(engine,),
+                reason=(
+                    "Imported actuator types. Exact general-form position semantics are "
+                    "restored on MSD actuator objects before build, preserving kp/kd "
+                    "override surfaces without rewriting XML."
+                ),
+            ),
+            ConfigurationField(
+                "collision_filter",
+                difference="unknown",
+                reason=(
+                    "MotrixSim imports collision masks per geom, but mesh cooking can "
+                    "discard collision meshes (including VolumeTooSmall failures) with "
+                    "only a warning; Core 1.0.0 exposes no dropped-mesh inventory query."
+                ),
+            ),
+            ConfigurationField(
+                "body_mass",
+                effective=total_mass,
+                difference="unknown",
+                provenance=(engine,),
+                unit="kg",
+                reason=f"Total imported mass across {int(self._model.num_links)} links.",
+            ),
+            ConfigurationField(
+                "body_inertia",
+                difference="unknown",
+                provenance=(engine,),
+                reason=(
+                    "Per-link principal inertia is import-verified; live values are "
+                    "available through body-inertia queries."
+                ),
+            ),
+            ConfigurationField(
+                "sensors",
+                effective=dict(sorted(sensor_categories.items())),
+                difference="unknown",
+                provenance=(engine,),
+                reason=(
+                    f"{len(self._sensor_names)} named public sensors by category. "
+                    "Every authored named sensor is audited at materialization; missing "
+                    "native or aggregate readers fail closed by name."
+                ),
+            ),
+        )
+        return ImportReport("motrix", fields, profile=profile)
 
     @staticmethod
     def _audit_portable_source_sensor_contract(
@@ -1728,6 +2382,19 @@ class MotrixBackend(SimBackend):
         native_qvel_by_public: dict[int, int] = {}
         joints_by_public_dof: dict[int, Any] = {}
         kinematic_mocaps: dict[int, Any] = {}
+        native_geom_by_name, native_geom_by_link_ordinal = _index_model_geoms(model)
+
+        def resolve_public_geom(owner_name: str, local_name: str) -> Any:
+            from .scene import resolve_native_geom_handle
+
+            return resolve_native_geom_handle(
+                local_name,
+                owner_name,
+                native_by_name=native_geom_by_name,
+                native_by_link_ordinal=native_geom_by_link_ordinal,
+                native_geom_name=lambda native: getattr(native, "name", None),
+            )
+
         for owner in layout.entities:
             body = model.get_body(f"{owner.name}/{owner.root_body}")
             if body is None:
@@ -1763,11 +2430,13 @@ class MotrixBackend(SimBackend):
                     )
                 kinematic_mocaps[layout.entities.index(owner)] = body.mocap
                 for geom in owner.geoms:
-                    native_geom = model.get_geom(f"{owner.name}/{geom.name}")
-                    if native_geom is None:
+                    try:
+                        native_geom = resolve_public_geom(str(owner.name), str(geom.name))
+                    except ValueError as exc:
                         raise RuntimeError(
-                            f"Motrix is missing portable mirror geom {owner.name}/{geom.name}"
-                        )
+                            f"Motrix is missing portable mirror geom {owner.name}/{geom.name}: "
+                            f"{exc}"
+                        ) from exc
                     if (
                         int(getattr(native_geom, "collision_group", -1)) != 0
                         or int(getattr(native_geom, "collision_affinity", -1)) != 0
@@ -1832,23 +2501,41 @@ class MotrixBackend(SimBackend):
             raise RuntimeError("Motrix native actuator order or targets differ from source")
 
         geoms_by_id = {int(geom.index): geom for geom in model.geoms}
-        native_geoms = {str(geom.name): int(geom.index) for geom in model.geoms}
-        public_geoms: dict[str, int] = {}
+        public_to_native_geom = np.full((layout.ngeom,), -1, dtype=np.intp)
+        claimed_native_geom_ids: set[int] = set()
         public_geom_id = 0
+        missing_geoms: list[str] = []
         for entity in layout.entities:
             for geom in entity.geoms:
-                public_geoms[f"{entity.name}/{geom.name}"] = public_geom_id
+                public_name = f"{entity.name}/{geom.name}"
+                try:
+                    native_geom = resolve_public_geom(str(entity.name), str(geom.name))
+                except ValueError as exc:
+                    missing_geoms.append(f"{public_name} ({exc})")
+                    continue
+                native_geom_id = int(native_geom.index)
+                if native_geom_id in claimed_native_geom_ids:
+                    raise RuntimeError(
+                        f"Motrix public geom {public_name!r} aliases native geom "
+                        f"{native_geom_id} already claimed by the portable layout"
+                    )
+                claimed_native_geom_ids.add(native_geom_id)
+                public_to_native_geom[public_geom_id] = native_geom_id
                 public_geom_id += 1
-        if set(native_geoms) != set(public_geoms):
-            missing = sorted(set(public_geoms) - set(native_geoms))
-            extra = sorted(set(native_geoms) - set(public_geoms))
+        if missing_geoms:
             raise RuntimeError(
-                f"Motrix native geom names differ from portable layout; missing={missing}, "
-                f"extra={extra}"
+                "Motrix native geom names differ from portable layout; "
+                f"missing={missing_geoms}"
             )
-        public_to_native_geom = np.full((layout.ngeom,), -1, dtype=np.intp)
-        for name, public_id in public_geoms.items():
-            public_to_native_geom[public_id] = native_geoms[name]
+        extra_geom_ids = sorted(set(geoms_by_id) - claimed_native_geom_ids)
+        if extra_geom_ids:
+            extra = [
+                str(getattr(geoms_by_id[geom_id], "name", None) or f"<unnamed:{geom_id}>")
+                for geom_id in extra_geom_ids
+            ]
+            raise RuntimeError(
+                f"Motrix native geom names differ from portable layout; extra={extra}"
+            )
 
         row_count = int(np.asarray(data.dof_pos).shape[0])
         default_body_mass = np.zeros((row_count, layout.nbody), dtype=np.float32)
@@ -2266,7 +2953,15 @@ class MotrixBackend(SimBackend):
         values: np.ndarray | None = None
         for runtime in self._whole_model_runtimes:
             geom_pair = runtime.found_contact_geom_pairs.get(name)
-            if geom_pair is None:
+            joint_sources = runtime.joint_actuator_force_sensors.get(name)
+            if joint_sources is not None:
+                native_values = np.asarray(
+                    _read_joint_actuator_force_sensor(
+                        runtime.model, runtime.data, joint_sources
+                    ),
+                    dtype=self._np_dtype,
+                )
+            elif geom_pair is None:
                 native_values = np.asarray(
                     runtime.model.get_sensor_value(name, runtime.data), dtype=self._np_dtype
                 )
@@ -2319,7 +3014,15 @@ class MotrixBackend(SimBackend):
         values: np.ndarray | None = None
         for runtime in self._portable_runtimes:
             geom_pair = runtime.found_contact_geom_pairs.get(name)
-            if geom_pair is None:
+            joint_sources = runtime.joint_actuator_force_sensors.get(name)
+            if joint_sources is not None:
+                native_values = np.asarray(
+                    _read_joint_actuator_force_sensor(
+                        runtime.model, runtime.data, joint_sources
+                    ),
+                    dtype=self._np_dtype,
+                )
+            elif geom_pair is None:
                 native_values = np.asarray(
                     runtime.model.get_sensor_value(name, runtime.data), dtype=self._np_dtype
                 )
@@ -2354,12 +3057,35 @@ class MotrixBackend(SimBackend):
             raise RuntimeError(f"Motrix sensor {name!r} has no native runtime")
         return values
 
+    def _read_single_sensor_value(self, name: str, data: Any) -> np.ndarray:
+        sources = self._joint_actuator_force_sensors.get(name)
+        if sources is None:
+            return np.asarray(self._model.get_sensor_value(name, data), dtype=self._np_dtype)
+        return np.asarray(
+            _read_joint_actuator_force_sensor(self._model, data, sources),
+            dtype=self._np_dtype,
+        )
+
+    def _read_single_sensor_values(self, names: Sequence[str], data: Any) -> np.ndarray:
+        """Read the named sensors one by one, resolving aggregate sensors by name.
+
+        This is the per-name path for callers that request a
+        ``<jointactuatorfrc>`` aggregate directly. Packed reads request the
+        aggregate's native source sensors instead and take one batched native
+        call (see ``tensor._read_sensor_sources``).
+        """
+        values = [
+            self._read_single_sensor_value(name, data).reshape(data.dof_pos.shape[0], -1)
+            for name in names
+        ]
+        return np.concatenate(values, axis=1)
+
     def _read_native_sensor_widths(self) -> dict[str, int]:
-        """Cache native sensor widths once for packed quaternion reordering."""
+        """Cache public sensor widths once for packed quaternion reordering."""
 
         widths: dict[str, int] = {}
         for name in sorted(self._sensor_names):
-            native = np.asarray(self._model.get_sensor_value(name, self._data))
+            native = self._read_single_sensor_value(name, self._data)
             if native.ndim < 2:
                 raise RuntimeError(
                     f"Motrix sensor {name!r} returned scalar values with shape {native.shape}"
@@ -2543,10 +3269,12 @@ class MotrixBackend(SimBackend):
             qpos = np.array(model.keyframes[0].dof_pos, dtype=self._np_dtype)
         else:
             qpos = np.array(model.compute_init_dof_pos(), dtype=self._np_dtype)
+        if runtime is None:
+            return self._motrix_qpos_to_mujoco(qpos)
         return self._whole_model_native_qpos_to_public(qpos, runtime=runtime)
 
     def get_default_qpos(self) -> np.ndarray:
-        """Return the default public qpos row (base block plus selected DoFs).
+        """Return the default public qpos row in the active profile's layout.
 
         The width matches ``get_public_state_widths().nq`` so the row is
         directly compatible with ``set_state_tensor``; portable scenes report
@@ -2557,7 +3285,7 @@ class MotrixBackend(SimBackend):
         if self._whole_model_variant_mode:
             return self._whole_model_default_qpos[0].copy()
         native = np.array(self._model.compute_init_dof_pos(), dtype=self._np_dtype)
-        return self._whole_model_native_qpos_to_public(native)
+        return self._motrix_qpos_to_mujoco(native)
 
     def _whole_model_native_qpos_to_public(
         self, qpos: np.ndarray, *, runtime: Any | None = None
@@ -2596,12 +3324,7 @@ class MotrixBackend(SimBackend):
         if self._whole_model_variant_mode:
             return self._whole_model_default_qpos[0, 7:].copy()
         qpos = np.asarray(self._model.compute_init_dof_pos(), dtype=self._np_dtype)
-        indices = (
-            self._actuator_joint_pos_indices
-            if self._actuator_joint_pos_indices is not None
-            else self._joint_dof_pos_indices
-        )
-        return np.asarray(qpos[indices], dtype=self._np_dtype).copy()
+        return np.asarray(qpos[self._joint_dof_pos_indices], dtype=self._np_dtype).copy()
 
     def get_init_qvel(self) -> np.ndarray:
         """Return a zero public qvel row matching ``get_public_state_widths().nv``."""
@@ -2609,12 +3332,7 @@ class MotrixBackend(SimBackend):
             return self._portable_default_qvel[0].copy()
         if self._whole_model_variant_mode:
             return self._whole_model_default_qvel[0].copy()
-        indices = (
-            self._actuator_joint_vel_indices
-            if self._actuator_joint_vel_indices is not None
-            else self._joint_dof_vel_indices
-        )
-        return np.zeros((6 + len(indices),), dtype=self._np_dtype)
+        return np.zeros((int(self._model.num_dof_vel),), dtype=self._np_dtype)
 
     def get_root_state_layout(self, root_body_name: str) -> RootStateLayout:
         if self._portable_mode:
@@ -2639,10 +3357,11 @@ class MotrixBackend(SimBackend):
                 qpos_indices=entity.root_qpos_indices,
                 qvel_indices=entity.root_qvel_indices,
             )
-        if root_body_name != self._base_name:
+        if self._whole_model_variant_mode and root_body_name != self._base_name:
             raise NotImplementedError(
-                "whole-MJCF Motrix public state publishes only the configured base "
-                f"'{self._base_name}' root; body '{root_body_name}' has no public root columns"
+                "whole-MJCF fixed-variant Motrix public state publishes only the configured "
+                f"base '{self._base_name}' root; body '{root_body_name}' has no public "
+                "root columns"
             )
         body = self._model.get_body(root_body_name)
         if body is None:
@@ -2653,9 +3372,11 @@ class MotrixBackend(SimBackend):
                 "backend 'motrix' capability 'root-state layout' requires body "
                 f"'{root_body_name}' to own a floating base"
             )
+        if self._whole_model_variant_mode:
+            return RootStateLayout(qpos_indices=tuple(range(7)), qvel_indices=tuple(range(6)))
         return RootStateLayout(
-            qpos_indices=tuple(range(7)),
-            qvel_indices=tuple(range(6)),
+            qpos_indices=tuple(int(index) for index in floating_base.dof_pos_indices),
+            qvel_indices=tuple(int(index) for index in floating_base.dof_vel_indices),
         )
 
     def get_body_ids(self, names: Sequence[str]) -> np.ndarray:
@@ -2717,8 +3438,10 @@ class MotrixBackend(SimBackend):
             # Portable materialization already validates that native columns equal
             # the composed public columns, including any entity root blocks.
             return model_index
-        local_index = self._joint_dof_local_index(name, model_index, pos=pos)
-        return local_index + (7 if pos else 6)
+        if self._whole_model_variant_mode:
+            local_index = self._joint_dof_local_index(name, model_index, pos=pos)
+            return local_index + (7 if pos else 6)
+        return model_index
 
     @staticmethod
     def _portable_site_names(model: Any) -> tuple[str, ...]:
@@ -2888,6 +3611,13 @@ class MotrixBackend(SimBackend):
                 raise NotImplementedError(
                     "Motrix fixed variants do not expose non-uniform public geometry sizes"
                 )
+        if self._portable_mode:
+            # Public geom names may be layout-synthesized for unnamed native
+            # geoms; resolve through the audited public->native binding.
+            geom_id = self.get_geom_id(name)
+            native_geom_id = int(self._portable_public_to_native_geom[geom_id])
+            geom = self._geoms_by_id[native_geom_id]
+            return np.asarray(geom.size, dtype=np.float64).copy()
         geom = _require_not_none(
             self._model.get_geom(name),
             f"Geom '{name}' not found in Motrix model",
@@ -3287,6 +4017,7 @@ class MotrixBackend(SimBackend):
         self._whole_model_runtimes = ()
         self._data = None
         self._model = None
+        self._scene_world = None
         composed = self._composed_scene
         self._composed_scene = None
         if composed is not None:
@@ -3324,6 +4055,7 @@ class MotrixBackend(SimBackend):
             raise
 
     def _host_step(self, ctrl: np.ndarray, nsteps: int = 1) -> dict | None:
+        self._invalidate_refreshed_sensors()
         if self._portable_mode or self._whole_model_variant_mode:
             self._require_portable_healthy("step")
             ctrl_array = np.asarray(ctrl)
@@ -3470,6 +4202,7 @@ class MotrixBackend(SimBackend):
                         f"Motrix reset randomization does not support terms: {sorted(unsupported)}"
                     )
         host_randomization = self._host_reset_randomization_dict(randomization)
+        self._invalidate_refreshed_sensors(np.asarray(env_indices, dtype=np.intp))
         if self._portable_mode:
             return self._portable_set_state(
                 env_indices, qpos, qvel, randomization=host_randomization
@@ -3482,8 +4215,12 @@ class MotrixBackend(SimBackend):
                 randomization=host_randomization,
                 native_state_rows=_native_state_rows,
             )
-        if not _native_state_rows:
-            qpos, qvel = self._public_state_rows_to_native(qpos, qvel)
+        expected = (int(self._model.num_dof_pos), int(self._model.num_dof_vel))
+        if qpos.ndim != 2 or qvel.ndim != 2 or (qpos.shape[1], qvel.shape[1]) != expected:
+            raise ValueError(
+                f"qpos/qvel must have native MJCF widths {expected}; "
+                f"got {(qpos.shape[1], qvel.shape[1])}"
+            )
         timing: dict[str, float] = {
             "set_state_mask_ms": 0.0,
             "set_state_data_slice_ms": 0.0,
@@ -3662,13 +4399,77 @@ class MotrixBackend(SimBackend):
         full_qvel[:, vel_indices] = qvel[:, 6:]
         return full_qpos, full_qvel
 
+    def _stage_reset_write_program(
+        self,
+        program: MotrixResetWriteProgram,
+        model: Any,
+        randomization: Mapping[str, np.ndarray],
+        num_reset: int,
+        env_ids: np.ndarray,
+        *,
+        base_link_id: int,
+        default_body_mass_rows: np.ndarray,
+        default_body_ipos_rows: np.ndarray,
+        default_geom_friction: np.ndarray,
+        default_geom_size: np.ndarray,
+    ) -> None:
+        stage_reset_randomization(
+            program,
+            env_ids,
+            randomization,
+            num_reset=num_reset,
+            num_links=int(model.num_links),
+            num_geoms=int(model.num_geoms),
+            num_actuators=int(self.num_actuators),
+            base_link_id=base_link_id,
+            default_body_mass_rows=default_body_mass_rows,
+            default_body_ipos_rows=default_body_ipos_rows,
+            default_geom_friction=default_geom_friction,
+            friction_override_ids=self._geom_friction_override_ids,
+            default_geom_size=default_geom_size,
+            geom_size_override_ids=self._geom_size_override_ids,
+            supports_position_actuator_gains=self._supports_position_actuator_gains,
+            coerce_field=self._coerce_reset_field,
+        )
+
     def _apply_whole_model_reset_randomization(
         self,
         runtime: Any,
         data_slice: Any,
         randomization: Mapping[str, np.ndarray],
         public_rows: np.ndarray,
+        local_rows: np.ndarray,
     ) -> None:
+        program = runtime.reset_write_program
+        if program is not None:
+            self._stage_reset_write_program(
+                program,
+                runtime.model,
+                randomization,
+                public_rows.size,
+                np.asarray(local_rows, dtype=np.int64),
+                base_link_id=int(runtime.body_link.index),
+                default_body_mass_rows=self._whole_model_default_body_mass[public_rows],
+                default_body_ipos_rows=self._whole_model_default_body_ipos[public_rows],
+                default_geom_friction=runtime.default_geom_friction,
+                default_geom_size=runtime.default_geom_sizes,
+            )
+            program.program.execute(runtime.data, env_ids=np.asarray(local_rows, dtype=np.int64))
+            gravity_field = randomization.get("gravity")
+            if gravity_field is not None:
+                gravity = self._coerce_reset_field(
+                    gravity_field, name="gravity", num_reset=public_rows.size, shaped_tail=(3,)
+                )
+                runtime.model.set_gravity_override(
+                    data_slice, np.ascontiguousarray(gravity, dtype=np.float32)
+                )
+            self._apply_whole_model_joint_randomization(
+                runtime, data_slice, randomization, public_rows.size
+            )
+            self._apply_whole_model_inertia_randomization(
+                runtime, data_slice, randomization, public_rows.size
+            )
+            return
         num_reset = public_rows.size
         body_mass_field = randomization.get("body_mass")
         base_mass_delta = randomization.get("base_mass_delta")
@@ -3765,6 +4566,19 @@ class MotrixBackend(SimBackend):
                     np.ascontiguousarray(values[:, int(actuator.index)]),
                 )
 
+        geom_size_field = randomization.get("geom_size")
+        if geom_size_field is not None:
+            geom_size = self._coerce_reset_field(
+                geom_size_field,
+                name="geom_size",
+                num_reset=num_reset,
+                shaped_tail=(int(runtime.model.num_geoms), 3),
+            )
+            self._set_runtime_geom_size_overrides(runtime, data_slice, geom_size)
+
+        self._apply_whole_model_joint_randomization(runtime, data_slice, randomization, num_reset)
+        self._apply_whole_model_inertia_randomization(runtime, data_slice, randomization, num_reset)
+
     def _whole_model_set_state(
         self,
         env_indices: np.ndarray,
@@ -3819,6 +4633,7 @@ class MotrixBackend(SimBackend):
                             for name, value in randomization.items()
                         },
                         public_rows,
+                        local_rows,
                     )
                 data_slice.set_dof_vel(np.ascontiguousarray(native_qvel, dtype=self._np_dtype))
                 data_slice.set_dof_pos(np.ascontiguousarray(qpos_motrix), runtime.model)
@@ -3949,6 +4764,9 @@ class MotrixBackend(SimBackend):
         return {"timing": {}}
 
     def _host_reset(self, env_ids: np.ndarray | None = None) -> None:
+        self._invalidate_refreshed_sensors(
+            None if env_ids is None else np.asarray(env_ids, dtype=np.intp)
+        )
         if self._whole_model_variant_mode:
             rows = (
                 np.arange(self._num_envs, dtype=np.intp)
@@ -4056,6 +4874,7 @@ class MotrixBackend(SimBackend):
                 controls[:, column_array] = self._portable_default_controls()[rows][:, column_array]
         impact = self._portable_reset_impacts.select(prepared.binding)
         rows = prepared.env_ids.astype(np.intp, copy=False)
+        self._invalidate_refreshed_sensors(rows)
         self._clear_applied_body_forces(rows, env_ids_intp=rows, body_ids=impact.bodies)
         self._portable_commit_rows(
             rows,
@@ -4087,10 +4906,21 @@ class MotrixBackend(SimBackend):
                 supported_reset_terms.add(RESET_TERM_DOF_ARMATURE)
             if self._supports_joint_frictionloss_override:
                 supported_reset_terms.add(RESET_TERM_DOF_FRICTIONLOSS)
+            if self._supports_geom_friction_override:
+                supported_reset_terms.add(RESET_TERM_GEOM_FRICTION)
+            if self._supports_gravity_override:
+                supported_reset_terms.add(RESET_TERM_GRAVITY)
+            if self._supports_position_actuator_gains:
+                supported_reset_terms.update({RESET_TERM_KP, RESET_TERM_KD})
             if self._supports_external_force:
-                supported_interval_terms |= {INTERVAL_TERM_BODY_FORCE}
+                supported_interval_terms |= {INTERVAL_TERM_BODY_FORCE, INTERVAL_TERM_PUSH}
             if self._supports_external_force and self._supports_external_torque:
                 supported_interval_terms |= {INTERVAL_TERM_BODY_TORQUE}
+            if self._body_floatingbase is not None:
+                supported_interval_terms |= {
+                    INTERVAL_TERM_BODY_LINEAR_VELOCITY_DELTA,
+                    INTERVAL_TERM_BODY_ANGULAR_VELOCITY_DELTA,
+                }
             return DomainRandomizationCapabilities(
                 supports_fixed_variants=self._portable_variant_assignment is not None,
                 supported_fixed_variant_layouts=(
@@ -4121,6 +4951,14 @@ class MotrixBackend(SimBackend):
             supported_reset_terms.update({RESET_TERM_KP, RESET_TERM_KD})
         if getattr(self, "_supports_geom_friction_override", False):
             supported_reset_terms.add(RESET_TERM_GEOM_FRICTION)
+        if getattr(self, "_supports_geom_size_override", False):
+            supported_reset_terms.add(RESET_TERM_GEOM_SIZE)
+        if getattr(self, "_supports_link_inertia_override", False):
+            supported_reset_terms.update({RESET_TERM_BODY_INERTIA, RESET_TERM_BODY_IQUAT})
+        if getattr(self, "_supports_joint_armature_override", False):
+            supported_reset_terms.add(RESET_TERM_DOF_ARMATURE)
+        if getattr(self, "_supports_joint_frictionloss_override", False):
+            supported_reset_terms.add(RESET_TERM_DOF_FRICTIONLOSS)
         if getattr(self, "_supports_gravity_override", False):
             supported_reset_terms.add(RESET_TERM_GRAVITY)
         supported_reset = frozenset(supported_reset_terms)
@@ -4131,11 +4969,26 @@ class MotrixBackend(SimBackend):
                 if getattr(self, "_supports_external_force", False)
                 else set()
             )
+            | (
+                {INTERVAL_TERM_BODY_TORQUE}
+                if getattr(self, "_supports_external_torque", False)
+                else set()
+            )
+            | (
+                {
+                    INTERVAL_TERM_BODY_LINEAR_VELOCITY_DELTA,
+                    INTERVAL_TERM_BODY_ANGULAR_VELOCITY_DELTA,
+                }
+                if self._body_floatingbase is not None
+                else set()
+            )
         )
         return DomainRandomizationCapabilities(
             supported_reset_terms=supported_reset,
             supported_interval_terms=(
-                frozenset() if self._whole_model_variant_mode else supported_interval
+                frozenset({INTERVAL_TERM_PUSH})
+                if self._whole_model_variant_mode
+                else supported_interval
             ),
             supports_fixed_variants=self._whole_model_variant_mode,
             supported_fixed_variant_layouts=(
@@ -4161,6 +5014,10 @@ class MotrixBackend(SimBackend):
             RESET_TERM_BODY_IPOS,
             RESET_TERM_DOF_ARMATURE,
             RESET_TERM_DOF_FRICTIONLOSS,
+            RESET_TERM_GEOM_FRICTION,
+            RESET_TERM_GRAVITY,
+            RESET_TERM_KP,
+            RESET_TERM_KD,
         }
         if self._portable_mode and term not in portable_reset_terms:
             raise NotImplementedError(f"MotrixBackend does not support reset term {term!r}")
@@ -4187,6 +5044,18 @@ class MotrixBackend(SimBackend):
                 value = self._portable_live_joint_table(
                     "get_frictionloss_override", self._portable_default_dof_frictionloss
                 )
+            elif term == RESET_TERM_GEOM_FRICTION:
+                value = self._portable_live_geom_friction_table()
+            elif term == RESET_TERM_GRAVITY:
+                value = self._portable_live_gravity_table()
+            elif term == RESET_TERM_KP:
+                value = self._portable_live_actuator_gain_table(
+                    "get_kp_override", self._portable_default_actuator_kp
+                )
+            elif term == RESET_TERM_KD:
+                value = self._portable_live_actuator_gain_table(
+                    "get_kd_override", self._portable_default_actuator_kd
+                )
             else:
                 raise NotImplementedError(f"MotrixBackend does not support reset term {term!r}")
             result = np.array(value, dtype=np.float64, copy=True)
@@ -4212,6 +5081,19 @@ class MotrixBackend(SimBackend):
                 )
             elif term == RESET_TERM_GEOM_FRICTION:
                 value = self._whole_model_live_geom_friction_table()
+            elif term == RESET_TERM_GEOM_SIZE:
+                value = self._whole_model_live_geom_size_table()
+            elif term == RESET_TERM_DOF_ARMATURE:
+                value = self._whole_model_live_joint_table(
+                    "get_armature_override", self._whole_model_default_dof_armature
+                )
+            elif term == RESET_TERM_DOF_FRICTIONLOSS:
+                value = self._whole_model_live_joint_table(
+                    "get_frictionloss_override", self._whole_model_default_dof_frictionloss
+                )
+            elif term in (RESET_TERM_BODY_INERTIA, RESET_TERM_BODY_IQUAT):
+                moments, axes = self._whole_model_live_body_inertia_table()
+                value = moments if term == RESET_TERM_BODY_INERTIA else axes
             elif term == RESET_TERM_GRAVITY:
                 value = self._whole_model_live_gravity_table()
             else:
@@ -4231,6 +5113,17 @@ class MotrixBackend(SimBackend):
             value = self._live_actuator_gain_table("get_kd_override")
         elif term == RESET_TERM_GEOM_FRICTION:
             value = self._live_geom_friction_table()
+        elif term == RESET_TERM_GEOM_SIZE:
+            value = self._live_geom_size_table()
+        elif term == RESET_TERM_DOF_ARMATURE:
+            value = self._live_dof_table("get_armature_override", self._default_dof_armature)
+        elif term == RESET_TERM_DOF_FRICTIONLOSS:
+            value = self._live_dof_table(
+                "get_frictionloss_override", self._default_dof_frictionloss
+            )
+        elif term in (RESET_TERM_BODY_INERTIA, RESET_TERM_BODY_IQUAT):
+            moments, axes = self._live_body_inertia_table()
+            value = moments if term == RESET_TERM_BODY_INERTIA else axes
         elif term == RESET_TERM_GRAVITY:
             value = np.asarray(self._model.get_gravity_override(self._data), dtype=np.float32)
         else:
@@ -4337,6 +5230,119 @@ class MotrixBackend(SimBackend):
                 values[runtime.rows, public_dof] = np.asarray(
                     getattr(joint, getter)(runtime.data), dtype=np.float32
                 ).reshape(-1)
+        return values
+
+    def _portable_live_geom_friction_table(self) -> np.ndarray:
+        """Read committed geom friction overrides per env; unmapped columns keep defaults."""
+        defaults = self._default_geom_friction[self._portable_public_to_native_geom]
+        values = np.broadcast_to(defaults, (self._num_envs, *defaults.shape)).copy()
+        for runtime in self._portable_runtimes:
+            for public_id, native_id in enumerate(runtime.binding.public_to_native_geom):
+                if native_id < 0:
+                    continue
+                geom = runtime.binding.geoms_by_id[int(native_id)]
+                values[runtime.rows, public_id] = np.asarray(
+                    geom.get_friction_override(runtime.data), dtype=np.float32
+                ).reshape(len(runtime.rows), 3)
+        return values
+
+    def _portable_live_gravity_table(self) -> np.ndarray:
+        """Read committed gravity overrides per env through the variant runtimes."""
+        values = np.array(self._portable_default_gravity, dtype=np.float32, copy=True)
+        for runtime in self._portable_runtimes:
+            values[runtime.rows] = np.asarray(
+                runtime.model.get_gravity_override(runtime.data), dtype=np.float32
+            ).reshape(len(runtime.rows), 3)
+        return values
+
+    def _portable_live_actuator_gain_table(self, getter: str, defaults: np.ndarray) -> np.ndarray:
+        """Read committed actuator gains per env; public actuator order is native order."""
+        values = np.array(defaults, dtype=np.float32, copy=True)
+        for runtime in self._portable_runtimes:
+            for actuator in runtime.model.actuators:
+                index = int(actuator.index)
+                values[runtime.rows, index] = np.asarray(
+                    getattr(actuator, getter)(runtime.data), dtype=np.float32
+                ).reshape(-1)
+        return values
+
+    def _live_dof_table(self, getter: str, defaults: np.ndarray) -> np.ndarray:
+        """Read committed scalar joint overrides per env; unmapped DoFs keep defaults."""
+        values = np.broadcast_to(defaults, (self._num_envs, defaults.shape[0])).copy()
+        for dof, joint in self._joints_by_native_dof.items():
+            column = np.asarray(getattr(joint, getter)(self._data), dtype=np.float32).reshape(-1)
+            values[:, dof] = column
+        return values
+
+    def _live_body_inertia_table(self) -> tuple[np.ndarray, np.ndarray]:
+        """Decompose committed inertia tensors into principal moments/axes."""
+        num_links = int(self._model.num_links)
+        components = np.zeros((self._num_envs, num_links, 6), dtype=np.float32)
+        for link_id, link in self._links_by_id.items():
+            components[:, link_id, :] = np.asarray(
+                link.get_inertia_override(self._data), dtype=np.float32
+            ).reshape(self._num_envs, 6)
+        moments, axes = _principal_inertia_rows(components)
+        return moments, axes
+
+    def _whole_model_live_body_inertia_table(self) -> tuple[np.ndarray, np.ndarray]:
+        """Decompose committed inertia tensors across whole-model runtimes."""
+        default_moments = self._whole_model_default_body_inertia
+        default_axes = self._whole_model_default_body_iquat
+        moments = np.empty_like(default_moments)
+        axes = np.empty_like(default_axes)
+        for runtime in self._whole_model_runtimes:
+            components = np.zeros(
+                (runtime.rows.size, int(runtime.model.num_links), 6), dtype=np.float32
+            )
+            for link_id, link in runtime.links_by_id.items():
+                components[:, link_id, :] = np.asarray(
+                    link.get_inertia_override(runtime.data), dtype=np.float32
+                ).reshape(runtime.rows.size, 6)
+            runtime_moments, runtime_axes = _principal_inertia_rows(components)
+            moments[runtime.rows] = runtime_moments
+            axes[runtime.rows] = runtime_axes
+        return moments, axes
+
+    def _live_geom_size_table(self) -> np.ndarray:
+        """Read committed geom size overrides per env as public (3,) rows."""
+        values = np.broadcast_to(
+            self._default_geom_size, (self._num_envs, *self._default_geom_size.shape)
+        ).copy()
+        for geom_id in self._geom_size_override_ids:
+            width = self._geom_size_widths[geom_id]
+            values[:, geom_id, :width] = np.asarray(
+                self._geoms_by_id[geom_id].get_size_override(self._data), dtype=np.float32
+            ).reshape(self._num_envs, width)
+        return values
+
+    def _whole_model_live_joint_table(self, getter: str, default_rows: np.ndarray) -> np.ndarray:
+        """Read committed scalar joint overrides per env across whole-model runtimes."""
+        values = np.empty_like(default_rows)
+        for runtime in self._whole_model_runtimes:
+            table = np.array(default_rows[runtime.rows], dtype=np.float32, copy=True)
+            for dof, joint in runtime.joints_by_native_dof.items():
+                table[:, dof] = np.asarray(
+                    getattr(joint, getter)(runtime.data), dtype=np.float32
+                ).reshape(-1)
+            values[runtime.rows] = table
+        return values
+
+    def _whole_model_live_geom_size_table(self) -> np.ndarray:
+        """Read committed geom size overrides per env as public (3,) rows."""
+        values = np.empty((self._num_envs, *self._default_geom_size.shape), dtype=np.float32)
+        for runtime in self._whole_model_runtimes:
+            assert runtime.default_geom_sizes is not None
+            table = np.broadcast_to(
+                runtime.default_geom_sizes,
+                (runtime.rows.size, *runtime.default_geom_sizes.shape),
+            ).copy()
+            for geom_id in self._geom_size_override_ids:
+                width = self._geom_size_widths[geom_id]
+                table[:, geom_id, :width] = np.asarray(
+                    runtime.geoms_by_id[geom_id].get_size_override(runtime.data), dtype=np.float32
+                ).reshape(runtime.rows.size, width)
+            values[runtime.rows] = table
         return values
 
     def _portable_base_body_public_id(self) -> int:
@@ -4460,11 +5466,77 @@ class MotrixBackend(SimBackend):
             else:
                 dof_frictionloss = values.copy()
 
+        geom_friction = None
+        geom_friction_field = randomization.get("geom_friction")
+        if geom_friction_field is not None:
+            values = np.asarray(geom_friction_field, dtype=np.float32)
+            friction_expected = (rows.size, self.get_scene_layout().ngeom, 3)
+            if values.shape != friction_expected:
+                raise ValueError(
+                    f"geom_friction must have shape {friction_expected}, got {values.shape}"
+                )
+            if not np.isfinite(values).all():
+                raise ValueError("geom_friction must contain only finite values")
+            if np.any(values < 0.0):
+                raise ValueError("geom_friction must contain only non-negative values")
+            defaults = self._default_geom_friction[self._portable_public_to_native_geom]
+            override_ids = frozenset(int(geom_id) for geom_id in self._geom_friction_override_ids)
+            non_collision_ids = [
+                public_id
+                for public_id, native_id in enumerate(self._portable_public_to_native_geom)
+                if int(native_id) < 0 or int(native_id) not in override_ids
+            ]
+            if non_collision_ids and not np.allclose(
+                values[:, non_collision_ids, :],
+                defaults[non_collision_ids, :][None],
+            ):
+                raise ValueError(
+                    "Motrix geom friction override only supports collision geoms; "
+                    f"non-collision public geom ids were modified: {non_collision_ids}"
+                )
+            geom_friction = values.copy()
+
+        gravity = None
+        gravity_field = randomization.get("gravity")
+        if gravity_field is not None:
+            values = np.asarray(gravity_field, dtype=np.float32)
+            gravity_expected = (rows.size, 3)
+            if values.shape != gravity_expected:
+                raise ValueError(
+                    f"gravity must have shape {gravity_expected}, got {values.shape}"
+                )
+            if not np.isfinite(values).all():
+                raise ValueError("gravity must contain only finite values")
+            gravity = values.copy()
+
+        kp = None
+        kd = None
+        for term in ("kp", "kd"):
+            field = randomization.get(term)
+            if field is None:
+                continue
+            values = np.asarray(field, dtype=np.float32)
+            gain_expected = (rows.size, self.get_scene_layout().nu)
+            if values.shape != gain_expected:
+                raise ValueError(f"{term} must have shape {gain_expected}, got {values.shape}")
+            if not np.isfinite(values).all():
+                raise ValueError(f"{term} must contain only finite values")
+            if np.any(values < 0.0):
+                raise ValueError(f"{term} must contain only non-negative values")
+            if term == "kp":
+                kp = values.copy()
+            else:
+                kd = values.copy()
+
         if (
             body_mass is None
             and body_ipos is None
             and dof_armature is None
             and dof_frictionloss is None
+            and geom_friction is None
+            and gravity is None
+            and kp is None
+            and kd is None
         ):
             raise ValueError("Motrix portable reset randomization contains no supported values")
 
@@ -4473,6 +5545,10 @@ class MotrixBackend(SimBackend):
             body_ipos=body_ipos,
             dof_armature=dof_armature,
             dof_frictionloss=dof_frictionloss,
+            geom_friction=geom_friction,
+            gravity=gravity,
+            kp=kp,
+            kd=kd,
         )
 
     def _apply_portable_reset_randomization(
@@ -4484,6 +5560,13 @@ class MotrixBackend(SimBackend):
         body_ipos = values.body_ipos
         dof_armature = values.dof_armature
         dof_frictionloss = values.dof_frictionloss
+        geom_friction = values.geom_friction
+        gravity = values.gravity
+        kp = values.kp
+        kd = values.kd
+        friction_override_ids = frozenset(
+            int(geom_id) for geom_id in self._geom_friction_override_ids
+        )
         try:
             assignment = self._portable_variant_assignment
             row_variants = (
@@ -4538,6 +5621,42 @@ class MotrixBackend(SimBackend):
                                         dtype=np.float32,
                                     ),
                                 )
+                if geom_friction is not None:
+                    # Visual-only geoms keep their construction defaults and are
+                    # never written, mirroring the packed collision-geom rule.
+                    for public_geom_id, native_geom_id in enumerate(
+                        runtime.binding.public_to_native_geom
+                    ):
+                        native_geom_id = int(native_geom_id)
+                        if native_geom_id < 0 or native_geom_id not in friction_override_ids:
+                            continue
+                        geom = runtime.binding.geoms_by_id[native_geom_id]
+                        geom.set_friction_override(
+                            data_slice,
+                            np.ascontiguousarray(
+                                geom_friction[selected, public_geom_id, :], dtype=np.float32
+                            ),
+                        )
+                if gravity is not None:
+                    runtime.model.set_gravity_override(
+                        data_slice,
+                        np.ascontiguousarray(gravity[selected], dtype=np.float32),
+                    )
+                if kp is not None or kd is not None:
+                    # Public actuator order matches the native actuator order
+                    # (the control gather/scatter binds them positionally).
+                    for actuator in runtime.model.actuators:
+                        index = int(actuator.index)
+                        if kp is not None:
+                            actuator.set_kp_override(
+                                data_slice,
+                                np.ascontiguousarray(kp[selected, index], dtype=np.float32),
+                            )
+                        if kd is not None:
+                            actuator.set_damping_override(
+                                data_slice,
+                                np.ascontiguousarray(kd[selected, index], dtype=np.float32),
+                            )
         except BaseException:
             self._portable_faulted = True
             raise
@@ -4545,11 +5664,11 @@ class MotrixBackend(SimBackend):
     _interval_term_handler_cache: dict[str, Callable[[IntervalTermOp], None]] | None = None
 
     def _interval_term_handlers(self) -> dict[str, Callable[[IntervalTermOp], None]]:
-        # Built lazily once.  Angular-velocity and linear-velocity terms have
-        # no handler and fail closed in the base dispatch.  Wrench terms stay
-        # gated inside ``apply_body_force`` on the runtime native API probes.
-        # Op payloads and body_ids are torch-first; this host bridge converts
-        # them through the private ``unisim.dr._host`` helpers at the boundary.
+        # Built lazily once.  Op payloads and body_ids are torch-first; this
+        # host bridge converts them through the private ``unisim.dr._host``
+        # helpers at the boundary.  Wrench terms stay gated inside
+        # ``apply_body_force`` on the runtime native API probes, and the
+        # velocity-delta terms stay gated on the configured free root.
         if self._interval_term_handler_cache is None:
             self._interval_term_handler_cache = {
                 INTERVAL_TERM_PUSH: lambda op: self.push_robots(op.payload),
@@ -4558,11 +5677,7 @@ class MotrixBackend(SimBackend):
                     interval_payload_to_host(op.payload),
                 ),
             }
-            if (
-                self._portable_mode
-                and self._supports_external_force
-                and self._supports_external_torque
-            ):
+            if self._supports_external_force and self._supports_external_torque:
 
                 def apply_body_torque(op: IntervalTermOp) -> None:
                     ids = interval_payload_to_host(require_op_body_ids(op))
@@ -4573,7 +5688,142 @@ class MotrixBackend(SimBackend):
                     )
 
                 self._interval_term_handler_cache[INTERVAL_TERM_BODY_TORQUE] = apply_body_torque
+            if not self._whole_model_variant_mode:
+
+                def apply_linear_velocity_delta(op: IntervalTermOp) -> None:
+                    self._apply_body_velocity_delta(
+                        interval_payload_to_host(require_op_body_ids(op)),
+                        interval_payload_to_host(op.payload),
+                        None,
+                    )
+
+                def apply_angular_velocity_delta(op: IntervalTermOp) -> None:
+                    self._apply_body_velocity_delta(
+                        interval_payload_to_host(require_op_body_ids(op)),
+                        None,
+                        interval_payload_to_host(op.payload),
+                    )
+
+                self._interval_term_handler_cache[INTERVAL_TERM_BODY_LINEAR_VELOCITY_DELTA] = (
+                    apply_linear_velocity_delta
+                )
+                self._interval_term_handler_cache[INTERVAL_TERM_BODY_ANGULAR_VELOCITY_DELTA] = (
+                    apply_angular_velocity_delta
+                )
         return self._interval_term_handler_cache
+
+    def _apply_body_torque(self, body_ids: np.ndarray, torque: np.ndarray) -> None:
+        """Accumulate a torque-only wrench through the shared wrench staging."""
+        zero_force = np.zeros((self._num_envs, len(body_ids), 3), dtype=np.float32)
+        self.apply_body_force(body_ids, zero_force, torque=torque)
+
+    def _validate_body_velocity_delta(
+        self, velocity_delta: np.ndarray | None, *, label: str
+    ) -> None:
+        if velocity_delta is None:
+            return
+        expected_shape = (self._num_envs, 1, 3)
+        if velocity_delta.shape != expected_shape:
+            raise ValueError(
+                f"Motrix interval body {label} velocity delta has shape "
+                f"{velocity_delta.shape}; expected {expected_shape}"
+            )
+        if not np.isfinite(velocity_delta).all():
+            raise ValueError(f"Motrix interval body {label} velocity delta contains NaN or Inf")
+
+    def _apply_body_velocity_delta(
+        self,
+        body_ids: np.ndarray,
+        linear_delta: np.ndarray | None,
+        angular_delta: np.ndarray | None,
+    ) -> None:
+        """Apply a row-selective world-frame velocity kick to the configured free root.
+
+        Linear deltas are world-frame and add directly to the floating-base
+        world linear velocity block; angular deltas are sampled in the world
+        frame (community push contract) and converted into the root-body frame
+        stored by Motrix.  Only the configured ``base_name`` free root is
+        addressable, mirroring the MuJoCo backend.
+        """
+        floating = self._body_floatingbase
+        if floating is None:
+            raise NotImplementedError(
+                "Motrix interval body velocity perturbation requires base_name to identify "
+                "a body with exactly one floating base"
+            )
+        resolved_body_ids = np.asarray(body_ids, dtype=np.int32).reshape(-1)
+        expected_body_id = (
+            self._portable_base_body_public_id()
+            if self._portable_mode
+            else int(self._body_link.index)
+        )
+        if resolved_body_ids.size != 1 or int(resolved_body_ids[0]) != expected_body_id:
+            raise NotImplementedError(
+                "Motrix interval body velocity perturbation only supports the configured "
+                f"free root body (id={expected_body_id}); "
+                f"received body_ids={resolved_body_ids.tolist()}"
+            )
+        self._validate_body_velocity_delta(linear_delta, label="linear")
+        self._validate_body_velocity_delta(angular_delta, label="angular")
+        if linear_delta is None and angular_delta is None:
+            return
+        active_mask = np.zeros(self._num_envs, dtype=bool)
+        if linear_delta is not None:
+            active_mask |= np.any(linear_delta[:, 0, :] != 0.0, axis=1)
+        if angular_delta is not None:
+            active_mask |= np.any(angular_delta[:, 0, :] != 0.0, axis=1)
+        active_rows = np.flatnonzero(active_mask)
+        if active_rows.size == 0:
+            return
+        if self._portable_mode:
+            dof_indices = np.asarray(floating.dof_vel_indices, dtype=np.intp)
+            if dof_indices.shape[0] != 6:
+                raise RuntimeError(
+                    "Motrix floating base must expose 6 DoF velocities, got "
+                    f"{dof_indices.shape[0]}"
+                )
+            try:
+                for runtime in self._portable_runtimes:
+                    active = np.intersect1d(runtime.rows, active_rows)
+                    if active.size == 0:
+                        continue
+                    local_active = runtime.local_rows(active)
+                    dof_vel = np.asarray(runtime.data.dof_vel, dtype=np.float32).copy()
+                    if linear_delta is not None:
+                        dof_vel[np.ix_(local_active, dof_indices[:3])] += linear_delta[
+                            active, 0, :
+                        ]
+                    if angular_delta is not None:
+                        link = runtime.binding.links_by_id[int(self._body_link.index)]
+                        quat_wxyz = self._xyzw_to_wxyz(
+                            np.asarray(link.get_rotation(runtime.data), dtype=np.float32)
+                        )[local_active]
+                        body_delta = np_quat_apply_inverse(
+                            quat_wxyz, angular_delta[active, 0, :]
+                        )
+                        dof_vel[np.ix_(local_active, dof_indices[3:])] += body_delta
+                    runtime.data.set_dof_vel(np.ascontiguousarray(dof_vel))
+            except BaseException:
+                self._portable_faulted = True
+                raise
+            self._invalidate_link_velocity_cache()
+            return
+        dof_indices = np.asarray(floating.dof_vel_indices, dtype=np.intp)
+        if dof_indices.shape[0] != 6:
+            raise RuntimeError(
+                f"Motrix floating base must expose 6 DoF velocities, got {dof_indices.shape[0]}"
+            )
+        dof_vel = np.asarray(self._data.dof_vel, dtype=np.float32).copy()
+        if linear_delta is not None:
+            dof_vel[active_rows[:, None], dof_indices[:3]] += linear_delta[active_rows, 0, :]
+        if angular_delta is not None:
+            quat_wxyz = self._xyzw_to_wxyz(
+                np.asarray(floating.get_rotation(self._data), dtype=np.float32)
+            )[active_rows]
+            body_delta = np_quat_apply_inverse(quat_wxyz, angular_delta[active_rows, 0, :])
+            dof_vel[active_rows[:, None], dof_indices[3:]] += body_delta
+        self._data.set_dof_vel(np.ascontiguousarray(dof_vel))
+        self._invalidate_link_velocity_cache()
 
     def resolve_play_render_plan(
         self,
@@ -4727,11 +5977,9 @@ class MotrixBackend(SimBackend):
     ) -> Mapping[str, np.ndarray]:
         """Return detached public qpos/qvel snapshots assembled on the host.
 
-        Portable scenes serve the composed public layout directly. Whole-MJCF
-        scenes rebuild the canonical ``[base_pos, base_quat, dofs]`` and
-        ``[base_lin_vel, base_ang_vel, dofs]`` blocks from the private base
-        getters and the actuator-ordered DoF columns, matching the layout the
-        packed tensor bridge publishes.
+        Portable and fixed-variant scenes serve their composed public layouts.
+        The single-MJCF profile publishes the complete native MJCF-order rows,
+        converting every freejoint quaternion to the public wxyz convention.
         """
         requested = (
             ("qpos", "qvel")
@@ -4755,33 +6003,11 @@ class MotrixBackend(SimBackend):
                 result["qvel"] = self._portable_state_qvel()
             return result
         if "qpos" in requested:
-            qpos_indices = (
-                self._actuator_joint_pos_indices
-                if self._actuator_joint_pos_indices is not None
-                else self._joint_dof_pos_indices
-            )
-            result["qpos"] = np.concatenate(
-                (
-                    np.asarray(self._host_get_base_pos(), dtype=self._np_dtype),
-                    np.asarray(self._host_get_base_quat(), dtype=self._np_dtype),
-                    np.asarray(self._data.dof_pos, dtype=self._np_dtype)[:, qpos_indices],
-                ),
-                axis=1,
+            result["qpos"] = self._motrix_qpos_to_mujoco(
+                np.asarray(self._data.dof_pos, dtype=self._np_dtype)
             )
         if "qvel" in requested:
-            qvel_indices = (
-                self._actuator_joint_vel_indices
-                if self._actuator_joint_vel_indices is not None
-                else self._joint_dof_vel_indices
-            )
-            result["qvel"] = np.concatenate(
-                (
-                    np.asarray(self._host_get_base_lin_vel(), dtype=self._np_dtype),
-                    np.asarray(self._host_get_base_qvel_ang_vel(), dtype=self._np_dtype),
-                    np.asarray(self._data.dof_vel, dtype=self._np_dtype)[:, qvel_indices],
-                ),
-                axis=1,
-            )
+            result["qvel"] = np.asarray(self._data.dof_vel, dtype=self._np_dtype).copy()
         return result
 
     # ------------------------------------------------------------------ #
@@ -4993,9 +6219,242 @@ class MotrixBackend(SimBackend):
     # Sensors                                                            #
     # ------------------------------------------------------------------ #
 
+    def _step_capture_restore_sensor_state(
+        self,
+        model: Any,
+        data: Any,
+        names: tuple[str, ...],
+        joint_sensors: Mapping[str, tuple[Any, ...]],
+        found_contact_pairs: Mapping[str, tuple[int, int]],
+    ) -> np.ndarray:
+        qpos = np.asarray(data.dof_pos).copy()
+        qvel = np.asarray(data.dof_vel).copy()
+        controls = np.asarray(data.actuator_ctrls).copy()
+        try:
+            model.step(data)
+            values = []
+            for name in names:
+                sources = joint_sensors.get(name)
+                geom_pair = found_contact_pairs.get(name)
+                if sources is not None:
+                    value = _read_joint_actuator_force_sensor(model, data, sources)
+                elif geom_pair is not None:
+                    value = model.get_contact_query(data).is_colliding(
+                        np.asarray((geom_pair,), dtype=np.uint32)
+                    )
+                else:
+                    value = model.get_sensor_value(name, data)
+                values.append(
+                    np.asarray(value, dtype=self._np_dtype).reshape(data.dof_pos.shape[0], -1)
+                )
+            packed = np.concatenate(values, axis=1)
+            return self._sensor_values_public_quat_order(packed, names)
+        finally:
+            data.set_dof_vel(qvel)
+            data.set_dof_pos(qpos, model)
+            if controls.shape[1]:
+                data.actuator_ctrls = controls
+
+    def _suspend_single_body_wrenches(
+        self, data: Any, rows: np.ndarray
+    ) -> list[tuple[Any, np.ndarray, bool]]:
+        suspended: list[tuple[Any, np.ndarray, bool]] = []
+        channels = (
+            (self._applied_body_forces, False),
+            (self._applied_body_torques, True),
+        )
+        for applied_by_body, is_torque in channels:
+            for body_id, applied in applied_by_body.items():
+                values = np.ascontiguousarray(applied[rows], dtype=np.float32)
+                if not np.any(values):
+                    continue
+                link = self._links_by_id[int(body_id)]
+                zeros = np.zeros_like(values)
+                if is_torque:
+                    link.add_external_torque(data, zeros, local=False)
+                else:
+                    link.add_external_force(data, zeros, local=False)
+                suspended.append((link, values, is_torque))
+        return suspended
+
+    @staticmethod
+    def _restore_single_body_wrenches(
+        suspended: Sequence[tuple[Any, np.ndarray, bool]], data: Any
+    ) -> None:
+        for link, values, is_torque in suspended:
+            if is_torque:
+                link.add_external_torque(data, values, local=False)
+            else:
+                link.add_external_force(data, values, local=False)
+
+    def _suspend_portable_body_wrenches(
+        self, rows: np.ndarray
+    ) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]]:
+        forces = {
+            body_id: pending[rows].copy()
+            for body_id, pending in self._portable_pending_body_forces.items()
+        }
+        torques = {
+            body_id: pending[rows].copy()
+            for body_id, pending in self._portable_pending_body_torques.items()
+        }
+        self._clear_portable_pending_body_forces(rows, body_ids=None)
+        return forces, torques
+
+    def _restore_portable_body_wrenches(
+        self,
+        rows: np.ndarray,
+        suspended: tuple[dict[int, np.ndarray], dict[int, np.ndarray]],
+    ) -> None:
+        for pending_by_body, saved_by_body, is_torque in (
+            (self._portable_pending_body_forces, suspended[0], False),
+            (self._portable_pending_body_torques, suspended[1], True),
+        ):
+            for public_body_id, saved in saved_by_body.items():
+                for runtime in self._portable_runtimes:
+                    common_rows, _, row_positions = np.intersect1d(
+                        runtime.rows, rows, return_indices=True
+                    )
+                    if common_rows.size == 0:
+                        continue
+                    native_id = int(runtime.binding.public_to_native_body[public_body_id])
+                    link = runtime.binding.links_by_id[int(native_id)]
+                    data = runtime.data[mtx.DisjointIndices(runtime.local_rows(common_rows))]
+                    values = np.ascontiguousarray(saved[row_positions], dtype=np.float32)
+                    if is_torque:
+                        link.add_external_torque(data, values, local=False)
+                    else:
+                        link.add_external_force(data, values, local=False)
+                pending_by_body[public_body_id][rows] = saved
+
+    def _invalidate_refreshed_sensors(self, rows: np.ndarray | None = None) -> None:
+        if rows is None:
+            self._refreshed_sensor_rows.fill(False)
+        else:
+            self._refreshed_sensor_rows[rows] = False
+
+    def _store_refreshed_sensors(
+        self, rows: np.ndarray, names: tuple[str, ...], values: np.ndarray
+    ) -> None:
+        if not names:
+            return
+        if not self._refreshed_sensor_values:
+            self._refreshed_sensor_values = {
+                name: np.zeros(
+                    (self._num_envs, self._sensor_widths[name]), dtype=self._np_dtype
+                )
+                for name in names
+            }
+        cursor = 0
+        for name in names:
+            width = self._sensor_widths[name]
+            self._refreshed_sensor_values[name][rows] = values[:, cursor : cursor + width]
+            cursor += width
+        self._refreshed_sensor_rows[rows] = True
+
+    def _sensor_values_with_refresh_cache(
+        self, values: np.ndarray, names: Sequence[str], rows: np.ndarray | None = None
+    ) -> np.ndarray:
+        target_rows = (
+            np.arange(self._num_envs, dtype=np.intp)
+            if rows is None
+            else np.asarray(rows, dtype=np.intp)
+        )
+        valid = self._refreshed_sensor_rows[target_rows]
+        if not np.any(valid):
+            return values
+        result = np.asarray(values).copy()
+        refreshed_rows = target_rows[valid]
+        cursor = 0
+        for name in names:
+            width = self._sensor_widths[name]
+            if name in self._refreshed_sensor_values:
+                result[valid, cursor : cursor + width] = self._refreshed_sensor_values[name][
+                    refreshed_rows
+                ]
+            cursor += width
+        return result
+
+    def refresh_sensors(self, rows: Sequence[int] | np.ndarray | None = None) -> None:
+        """Refresh selected native sensors without retaining an integration step."""
+        if self._pre_step_control_fn is not None:
+            raise RuntimeError("Motrix refresh_sensors cannot run with pre-step control")
+        selected = np.sort(selected_state_rows(rows, self._num_envs))
+        if not selected.size or not self._sensor_names:
+            return
+        names = tuple(sorted(self._sensor_names))
+        captured = np.empty(
+            (selected.size, sum(self._sensor_widths[name] for name in names)),
+            dtype=self._np_dtype,
+        )
+        if self._portable_mode or self._whole_model_variant_mode:
+            self._require_portable_healthy("sensor refresh")
+            suspended_portable = (
+                self._suspend_portable_body_wrenches(selected)
+                if self._portable_mode
+                else ({}, {})
+            )
+            try:
+                for runtime in (*self._portable_runtimes, *self._whole_model_runtimes):
+                    common_rows = np.intersect1d(runtime.rows, selected)
+                    if common_rows.size == 0:
+                        continue
+                    data = runtime.data[mtx.DisjointIndices(runtime.local_rows(common_rows))]
+                    values = self._step_capture_restore_sensor_state(
+                        runtime.model,
+                        data,
+                        names,
+                        runtime.joint_actuator_force_sensors,
+                        runtime.found_contact_geom_pairs,
+                    )
+                    captured[np.searchsorted(selected, common_rows)] = values
+            except BaseException:
+                self._portable_faulted = True
+                raise
+            finally:
+                if self._portable_mode:
+                    self._restore_portable_body_wrenches(selected, suspended_portable)
+        else:
+            data = self._data[mtx.DisjointIndices(selected)]
+            suspended = self._suspend_single_body_wrenches(data, selected)
+            try:
+                captured = self._step_capture_restore_sensor_state(
+                    self._model, data, names, self._joint_actuator_force_sensors, {}
+                )
+            finally:
+                self._restore_single_body_wrenches(suspended, data)
+        self._store_refreshed_sensors(selected, names, captured)
+        if self._portable_mode or self._whole_model_variant_mode:
+            for runtime in (*self._portable_runtimes, *self._whole_model_runtimes):
+                common_rows = np.intersect1d(runtime.rows, selected)
+                if common_rows.size == 0:
+                    continue
+                runtime_data = runtime.data[mtx.DisjointIndices(runtime.local_rows(common_rows))]
+                runtime.model.forward_kinematic(runtime_data)
+        else:
+            self._model.forward_kinematic(self._data[mtx.DisjointIndices(selected)])
+        self._invalidate_link_pose_cache()
+        self._invalidate_link_velocity_cache()
+
+    def get_sensor_names(self) -> tuple[str, ...]:
+        """Return the complete public named-sensor namespace in sorted order."""
+
+        return tuple(sorted(self._sensor_names))
+
+    def _get_sensor_category(self, name: str) -> SensorCategory:
+        """Classify one named sensor from its native group and type."""
+
+        category = self._sensor_categories.get(str(name))
+        if category is None:
+            if name not in self._sensor_names:
+                raise KeyError(f"Unknown Motrix sensor {name!r}")
+            return "unknown"
+        return cast(SensorCategory, category)
+
     def _validate_sensor_names(self, names: Sequence[str]) -> tuple[str, ...]:
         sensor_names = tuple(names)
-        missing = tuple(name for name in sensor_names if name not in self._sensor_names)
+        known = self._sensor_names | self._internal_sensor_names
+        missing = tuple(name for name in sensor_names if name not in known)
         if missing:
             available = ", ".join(sorted(self._sensor_names))
             raise KeyError(f"Unknown Motrix sensor(s) {missing}; available sensors: {available}")
@@ -5005,16 +6464,19 @@ class MotrixBackend(SimBackend):
         self._validate_sensor_names((name,))
         if self._whole_model_variant_mode:
             self._require_portable_healthy("get_sensor_data")
-            return self._sensor_values_public_quat_order(
+            values = self._sensor_values_public_quat_order(
                 self._whole_model_sensor_value(name), (name,)
             )
-        if self._portable_mode:
+        elif self._portable_mode:
             self._require_portable_healthy("get_sensor_data")
-            return self._sensor_values_public_quat_order(self._portable_sensor_value(name), (name,))
-        return self._sensor_values_public_quat_order(
-            np.asarray(self._model.get_sensor_value(name, self._data), dtype=self._np_dtype),
-            (name,),
-        )
+            values = self._sensor_values_public_quat_order(
+                self._portable_sensor_value(name), (name,)
+            )
+        else:
+            values = self._sensor_values_public_quat_order(
+                self._read_single_sensor_value(name, self._data), (name,)
+            )
+        return self._sensor_values_with_refresh_cache(values, (name,))
 
     def _host_read_sensor_rows(self, name: str, env_ids: np.ndarray) -> np.ndarray:
         return self._host_read_sensor_rows_batch((name,), env_ids)
@@ -5028,17 +6490,18 @@ class MotrixBackend(SimBackend):
             return np.empty((rows.shape[0], 0), dtype=self._np_dtype)
         if self._whole_model_variant_mode:
             self._require_portable_healthy("get_sensor_data_rows")
-            return self._whole_model_sensor_values(sensor_names)[rows]
-        if self._portable_mode:
+            values = self._whole_model_sensor_values(sensor_names)[rows]
+        elif self._portable_mode:
             self._require_portable_healthy("get_sensor_data_rows")
-            values = self._portable_sensor_values(sensor_names)
-            return values[rows]
-        mask = np.zeros(self._num_envs, dtype=bool)
-        mask[rows] = True
-        selected_rows = np.flatnonzero(mask)
-        selected_values = self._model.get_sensor_values(sensor_names, self._data[mask])
-        selected_values = self._sensor_values_public_quat_order(selected_values, sensor_names)
-        return selected_values[np.searchsorted(selected_rows, rows)]
+            values = self._portable_sensor_values(sensor_names)[rows]
+        else:
+            mask = np.zeros(self._num_envs, dtype=bool)
+            mask[rows] = True
+            selected_rows = np.flatnonzero(mask)
+            selected_values = self._read_native_sensor_block(sensor_names, self._data[mask])
+            selected_values = self._sensor_values_public_quat_order(selected_values, sensor_names)
+            values = selected_values[np.searchsorted(selected_rows, rows)]
+        return self._sensor_values_with_refresh_cache(values, sensor_names, rows)
 
     def _host_read_sensor_batch(self, names: Sequence[str]) -> np.ndarray:
         sensor_names = self._validate_sensor_names(names)
@@ -5046,14 +6509,16 @@ class MotrixBackend(SimBackend):
             return np.empty((self._num_envs, 0), dtype=self._np_dtype)
         if self._whole_model_variant_mode:
             self._require_portable_healthy("get_sensor_data_batch")
-            return self._whole_model_sensor_values(sensor_names)
-        if self._portable_mode:
+            values = self._whole_model_sensor_values(sensor_names)
+        elif self._portable_mode:
             self._require_portable_healthy("get_sensor_data_batch")
-            return self._portable_sensor_values(sensor_names)
-        values = self._model.get_sensor_values(sensor_names, self._data)
-        return self._sensor_values_public_quat_order(
-            np.asarray(values, dtype=self._np_dtype), sensor_names
-        )
+            values = self._portable_sensor_values(sensor_names)
+        else:
+            values = self._read_native_sensor_block(sensor_names, self._data)
+            values = self._sensor_values_public_quat_order(
+                np.asarray(values, dtype=self._np_dtype), sensor_names
+            )
+        return self._sensor_values_with_refresh_cache(values, sensor_names)
 
     def get_tensor_execution(self) -> TensorExecution:
         """Declare MotrixSim's CPU-authoritative tensor execution profile."""
@@ -5136,7 +6601,7 @@ class MotrixBackend(SimBackend):
         return PackedResetTransaction(self, device=device)
 
     def _bind_sensor_data_reader(self, names: tuple[str, ...]) -> Callable[[], np.ndarray]:
-        """Retain Motrix's opaque native reader after cold-path name validation.
+        """Retain the backend-owned native and aggregate sensor reader.
 
         MotrixSim exposes named sensor access but no public numeric sensor ID;
         the bound callable is therefore the narrowest backend-owned reader.
@@ -5146,23 +6611,42 @@ class MotrixBackend(SimBackend):
 
             def whole_model_read() -> np.ndarray:
                 self._require_portable_healthy("sensor data reader")
-                return self._whole_model_sensor_values(names)
+                return self._sensor_values_with_refresh_cache(
+                    self._whole_model_sensor_values(names), names
+                )
 
             return whole_model_read
         if self._portable_mode:
 
             def portable_read() -> np.ndarray:
                 self._require_portable_healthy("sensor data reader")
-                return self._portable_sensor_values(names)
+                return self._sensor_values_with_refresh_cache(
+                    self._portable_sensor_values(names), names
+                )
 
             return portable_read
 
-        native_reader = self._model.get_sensor_values
-
         def read() -> np.ndarray:
-            return np.asarray(native_reader(names, self._data), dtype=self._np_dtype)
+            values = np.asarray(
+                self._read_native_sensor_block(names, self._data), dtype=self._np_dtype
+            )
+            return self._sensor_values_with_refresh_cache(values, names)
 
         return read
+
+    def _read_native_sensor_block(self, names: Sequence[str], data: Any) -> np.ndarray:
+        """Return the requested sensors as one row-major block with one native call.
+
+        The single-MJCF profile reads every native sensor, including the internal
+        sources of ``<jointactuatorfrc>`` aggregates, through one batched
+        ``get_sensor_values`` call. Only a request that names an aggregate itself
+        takes the per-name path, so the packed hot path never issues per-sensor
+        native calls.
+        """
+        sensor_names = tuple(names)
+        if any(name in self._joint_actuator_force_sensors for name in sensor_names):
+            return self._read_single_sensor_values(sensor_names, data)
+        return np.asarray(self._model.get_sensor_values(sensor_names, data))
 
     # ------------------------------------------------------------------ #
     # MotrixSim-specific                                                 #
@@ -5235,60 +6719,6 @@ class MotrixBackend(SimBackend):
         for quat_indices in self._floating_base_quat_indices:
             qpos_mujoco[..., quat_indices] = qpos[..., quat_indices[[3, 0, 1, 2]]]
         return qpos_mujoco
-
-    def _public_state_rows_to_native(
-        self, qpos: np.ndarray, qvel: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Translate public-width state rows into the native DoF layout.
-
-        The public tensor layout always carries ``[base_pos, base_quat]`` and
-        ``[base_lin_vel, base_ang_vel]`` blocks plus the selected public DoF
-        columns, while the native MotrixSim DoF vectors carry a floating root
-        only when the model has one, and that root need not be the first native
-        block.  Unselected native DoFs keep their model defaults, matching the
-        ``data_slice.reset(self._model)`` the caller performs before writing.
-        """
-        native_nq = int(self._model.num_dof_pos)
-        native_nv = int(self._model.num_dof_vel)
-        pos_indices = np.asarray(
-            self._actuator_joint_pos_indices
-            if self._actuator_joint_pos_indices is not None
-            else self._joint_dof_pos_indices,
-            dtype=np.intp,
-        )
-        vel_indices = np.asarray(
-            self._actuator_joint_vel_indices
-            if self._actuator_joint_vel_indices is not None
-            else self._joint_dof_vel_indices,
-            dtype=np.intp,
-        )
-        public_nq = 7 + pos_indices.size
-        public_nv = 6 + vel_indices.size
-        if qpos.shape[1] != public_nq or qvel.shape[1] != public_nv:
-            raise ValueError(
-                f"qpos/qvel must have public widths ({public_nq}, {public_nv}); "
-                f"got ({qpos.shape[1]}, {qvel.shape[1]})"
-            )
-        default = self._native_default_qpos_mujoco
-        if default is None:
-            default = self._motrix_qpos_to_mujoco(
-                np.asarray(self._model.compute_init_dof_pos(), dtype=self._np_dtype)
-            )
-            self._native_default_qpos_mujoco = default
-        full_qpos = np.broadcast_to(default, (qpos.shape[0], native_nq)).copy()
-        full_qvel = np.zeros((qvel.shape[0], native_nv), dtype=self._np_dtype)
-        if self._body_floatingbase is not None:
-            full_qpos[:, np.asarray(self._body_floatingbase.dof_pos_indices, dtype=np.intp)] = (
-                qpos[:, :7]
-            )
-            full_qvel[:, np.asarray(self._body_floatingbase.dof_vel_indices, dtype=np.intp)] = (
-                qvel[:, :6]
-            )
-        # Fixed-base models carry a static base-link pose block with no native
-        # DoF counterpart; it is shape-validated above and not applied.
-        full_qpos[:, pos_indices] = qpos[:, 7:]
-        full_qvel[:, vel_indices] = qvel[:, 6:]
-        return full_qpos, full_qvel
 
     def _refresh_link_pose_cache(
         self,
@@ -5423,13 +6853,15 @@ class MotrixBackend(SimBackend):
             )
             self._clear_portable_pending_body_forces(rows, body_ids=body_ids)
             return
-        if not self._applied_body_forces:
+        if not self._applied_body_forces and not self._applied_body_torques:
             return
         env_ids = (
             env_ids_intp if env_ids_intp is not None else np.asarray(env_indices, dtype=np.intp)
         )
         for applied_force in self._applied_body_forces.values():
             applied_force[env_ids, :] = 0.0
+        for applied_torque in self._applied_body_torques.values():
+            applied_torque[env_ids, :] = 0.0
 
     def _clear_portable_pending_body_forces(
         self,
@@ -5500,18 +6932,36 @@ class MotrixBackend(SimBackend):
         whose ``push_force`` carries that table; this host bridge converts it
         to NumPy at the boundary and a missing payload fails closed.
         """
-        if self._whole_model_variant_mode:
-            raise NotImplementedError(
-                "whole-MJCF fixed-variant Motrix scenes do not support interval pushes"
-            )
-        if self._portable_mode:
-            raise NotImplementedError("portable Motrix scenes do not support interval pushes")
         ex_force = np.asarray(_interval_push_force_host(push), dtype=np.float32)
         expected_shape = (self.num_envs, 3)
         if ex_force.shape != expected_shape:
             raise ValueError(f"push force must have shape {expected_shape}, got {ex_force.shape}")
         if not np.isfinite(ex_force).all():
             raise ValueError("push force must contain finite values")
+        if self._portable_mode or self._whole_model_variant_mode:
+            self._require_portable_healthy("interval push")
+            try:
+                bindings: list[tuple[Any, Any]]
+                if self._whole_model_variant_mode:
+                    bindings = [
+                        (runtime, runtime.body_link) for runtime in self._whole_model_runtimes
+                    ]
+                else:
+                    native_id = int(self._push_body_link.index)
+                    bindings = [
+                        (runtime, runtime.binding.links_by_id[native_id])
+                        for runtime in self._portable_runtimes
+                    ]
+                for runtime, link in bindings:
+                    link.add_external_force(
+                        runtime.data,
+                        np.ascontiguousarray(ex_force[runtime.rows]),
+                        local=True,
+                    )
+            except BaseException:
+                self._portable_faulted = True
+                raise
+            return
         self._push_body_link.add_external_force(
             self._data, np.ascontiguousarray(ex_force), local=True
         )
@@ -5529,9 +6979,8 @@ class MotrixBackend(SimBackend):
                 "whole-MJCF fixed-variant Motrix scenes do not support interval body wrenches"
             )
         if torque is not None and not self._portable_mode:
-            raise NotImplementedError(
-                f"{self.__class__.__name__} does not support interval body torque perturbation"
-            )
+            if not getattr(self, "_supports_external_torque", False):
+                raise NotImplementedError("Motrix link external-torque API is not available")
         if self._portable_mode:
             self._require_portable_healthy("apply_body_force")
             if not self._supports_external_force:
@@ -5609,6 +7058,15 @@ class MotrixBackend(SimBackend):
         expected_shape = (self._num_envs, body_ids_np.size, 3)
         if force_np.shape != expected_shape:
             raise ValueError(f"body force must have shape {expected_shape}, got {force_np.shape}")
+        torque_np = None
+        if torque is not None:
+            if not getattr(self, "_supports_external_torque", False):
+                raise NotImplementedError("Motrix link external-torque API is not available")
+            torque_np = np.asarray(torque, dtype=np.float64)
+            if torque_np.shape != expected_shape:
+                raise ValueError(
+                    f"body torque must have shape {expected_shape}, got {torque_np.shape}"
+                )
         for body_offset, body_id in enumerate(body_ids_np):
             link_id = int(body_id)
             link = self._links_by_id.get(link_id)
@@ -5619,14 +7077,29 @@ class MotrixBackend(SimBackend):
                 link_id,
                 np.zeros((self._num_envs, 3), dtype=np.float64),
             )
-            delta_force = target_force - applied_force
-            if np.any(delta_force):
+            # motrixsim consumes a staged external wrench on the next step() instead
+            # of persisting it, so stage the absolute target force on every call; a
+            # zero target stages an explicit zero once the previous target is spent.
+            if np.any(target_force) or np.any(applied_force):
                 link.add_external_force(
                     self._data,
-                    np.ascontiguousarray(delta_force.astype(np.float32)),
+                    np.ascontiguousarray(target_force.astype(np.float32)),
                     local=False,
                 )
-                applied_force[:] = target_force
+            applied_force[:] = target_force
+            if torque_np is not None:
+                target_torque = np.asarray(torque_np[:, body_offset, :], dtype=np.float64)
+                applied_torque = self._applied_body_torques.setdefault(
+                    link_id,
+                    np.zeros((self._num_envs, 3), dtype=np.float64),
+                )
+                if np.any(target_torque) or np.any(applied_torque):
+                    link.add_external_torque(
+                        self._data,
+                        np.ascontiguousarray(target_torque.astype(np.float32)),
+                        local=False,
+                    )
+                applied_torque[:] = target_torque
 
     def bind_height_scanner(
         self,
@@ -5707,6 +7180,26 @@ class MotrixBackend(SimBackend):
             )
         return
 
+    def _build_capture_render_model(self, width: int, height: int) -> Any:
+        """Rebuild a render-only model whose system camera targets an offscreen image.
+
+        MotrixSim 1.0.0 removed ``CameraMgr.set_system_render_target``; the system
+        camera render target and resolution are MSD ``World.system_camera`` settings
+        consumed by ``build()``, and the built model is immutable. The physics model
+        is left untouched: the renderer reads poses from ``SceneData``, which stays
+        compatible with the rebuilt twin of the same world.
+        """
+        world = self._scene_world
+        if world is None:
+            raise RuntimeError(
+                "Motrix video capture requires the scene world retained at construction"
+            )
+        import motrixsim.msd as msd
+
+        world.system_camera.render_target = msd.RenderTarget.Image
+        world.system_camera.resolution = [int(width), int(height)]
+        return msd.build(world)
+
     def bind_renderer(
         self,
         spacing: float = 1.0,
@@ -5757,11 +7250,13 @@ class MotrixBackend(SimBackend):
         else:
             tracking_camera = None
         if capture:
-            self._model.cameras.set_system_render_target("image", int(width), int(height))
+            render_model = self._build_capture_render_model(int(width), int(height))
+        else:
+            render_model = self._model
         render_app = RenderApp(headless=headless)
         try:
             render_app.launch(
-                self._model,
+                render_model,
                 batch=self._num_envs,
                 render_offset=offsets,
                 render_settings=settings,
@@ -5777,8 +7272,6 @@ class MotrixBackend(SimBackend):
                 camera_view.elevation,
                 camera_view.azimuth,
             )
-            if not capture:
-                render_app.set_main_camera(None)
         self._render_app = render_app
         self._render_headless = headless
         self._render_capture_enabled = capture
@@ -5852,6 +7345,31 @@ class MotrixBackend(SimBackend):
             env_ids_intp if env_ids_intp is not None else np.asarray(env_indices, dtype=np.intp)
         )
         num_reset = len(env_ids)
+        program = self._reset_write_program
+        if program is not None:
+            env_ids_i64 = np.asarray(env_ids, dtype=np.int64)
+            self._stage_reset_write_program(
+                program,
+                self._model,
+                randomization,
+                num_reset,
+                env_ids_i64,
+                base_link_id=int(self._body_link.index),
+                default_body_mass_rows=self._default_body_mass,
+                default_body_ipos_rows=self._default_body_ipos,
+                default_geom_friction=self._default_geom_friction,
+                default_geom_size=self._default_geom_size,
+            )
+            program.program.execute(self._data, env_ids=env_ids_i64)
+            gravity_field = randomization.get("gravity")
+            if gravity_field is not None:
+                gravity = self._coerce_reset_field(
+                    gravity_field, name="gravity", num_reset=num_reset, shaped_tail=(3,)
+                )
+                self._set_gravity_override(data_slice, gravity)
+            self._apply_native_joint_randomization(data_slice, randomization, num_reset)
+            self._apply_native_inertia_randomization(data_slice, randomization, num_reset)
+            return
         body_mass = None
         body_mass_field = randomization.get("body_mass")
         if body_mass_field is not None:
@@ -5931,6 +7449,328 @@ class MotrixBackend(SimBackend):
             if kd.shape != expected_shape:
                 raise ValueError(f"kd must have shape {expected_shape}, got {kd.shape}")
             self._set_position_actuator_kd_override(data_slice, kd)
+
+        geom_size_field = randomization.get("geom_size")
+        if geom_size_field is not None:
+            geom_size = self._coerce_reset_field(
+                geom_size_field,
+                name="geom_size",
+                num_reset=num_reset,
+                shaped_tail=(int(self._model.num_geoms), 3),
+            )
+            self._set_geom_size_overrides(data_slice, geom_size)
+
+        self._apply_native_joint_randomization(data_slice, randomization, num_reset)
+        self._apply_native_inertia_randomization(data_slice, randomization, num_reset)
+
+    def _native_base_dof_indices(self) -> np.ndarray:
+        floating = self._body_floatingbase
+        if floating is None:
+            return np.zeros(0, dtype=np.intp)
+        return np.asarray(floating.dof_vel_indices, dtype=np.intp)
+
+    def _apply_native_joint_randomization(
+        self,
+        data_slice,
+        randomization: Mapping[str, np.ndarray],
+        num_reset: int,
+    ) -> None:
+        """Commit scalar-joint armature/friction-loss overrides through native setters.
+
+        Joint overrides have no MotrixSim write source (unlike link mass/COM or
+        geom friction/size), so they stay on the per-joint setter path in both
+        the write-program and the fully-setter reset paths.
+        """
+        nv = self._default_dof_armature.shape[0]
+        base_dofs = self._native_base_dof_indices()
+        for term, setter_name in (
+            ("dof_armature", "set_armature_override"),
+            ("dof_frictionloss", "set_frictionloss_override"),
+        ):
+            field = randomization.get(term)
+            if field is None:
+                continue
+            supported = (
+                self._supports_joint_armature_override
+                if term == "dof_armature"
+                else self._supports_joint_frictionloss_override
+            )
+            if not supported:
+                raise NotImplementedError(f"Motrix joint {term} override is not available")
+            values = self._coerce_reset_field(
+                field, name=term, num_reset=num_reset, shaped_tail=(nv,)
+            )
+            defaults = (
+                self._default_dof_armature
+                if term == "dof_armature"
+                else self._default_dof_frictionloss
+            )
+            self._validate_joint_dof_field(term, values, base_dofs, defaults)
+            for dof, joint in self._joints_by_native_dof.items():
+                getattr(joint, setter_name)(
+                    data_slice,
+                    np.ascontiguousarray(values[:, dof], dtype=np.float32),
+                )
+
+    def _apply_whole_model_joint_randomization(
+        self,
+        runtime: Any,
+        data_slice,
+        randomization: Mapping[str, np.ndarray],
+        num_reset: int,
+    ) -> None:
+        nv = self._whole_model_default_dof_armature.shape[1]
+        floating = getattr(runtime.body, "floatingbase", None)
+        base_dofs = (
+            np.zeros(0, dtype=np.intp)
+            if floating is None
+            else np.asarray(floating.dof_vel_indices, dtype=np.intp)
+        )
+        for term, setter_name in (
+            ("dof_armature", "set_armature_override"),
+            ("dof_frictionloss", "set_frictionloss_override"),
+        ):
+            field = randomization.get(term)
+            if field is None:
+                continue
+            supported = (
+                self._supports_joint_armature_override
+                if term == "dof_armature"
+                else self._supports_joint_frictionloss_override
+            )
+            if not supported:
+                raise NotImplementedError(f"Motrix joint {term} override is not available")
+            values = self._coerce_reset_field(
+                field, name=term, num_reset=num_reset, shaped_tail=(nv,)
+            )
+            defaults = (
+                runtime.default_dof_armature
+                if term == "dof_armature"
+                else runtime.default_dof_frictionloss
+            )
+            self._validate_joint_dof_field(term, values, base_dofs, defaults)
+            for dof, joint in runtime.joints_by_native_dof.items():
+                getattr(joint, setter_name)(
+                    data_slice,
+                    np.ascontiguousarray(values[:, dof], dtype=np.float32),
+                )
+
+    def _apply_native_inertia_randomization(
+        self,
+        data_slice,
+        randomization: Mapping[str, np.ndarray],
+        num_reset: int,
+    ) -> None:
+        """Commit ``body_inertia``/``body_iquat`` payload terms through Link overrides."""
+        body_inertia_field = randomization.get("body_inertia")
+        body_iquat_field = randomization.get("body_iquat")
+        if body_inertia_field is None and body_iquat_field is None:
+            return
+        if not self._supports_link_inertia_override:
+            raise NotImplementedError("Motrix link inertia override is not available")
+        body_inertia = self._coerced_inertia_payload(
+            body_inertia_field,
+            name="body_inertia",
+            num_reset=num_reset,
+            num_links=int(self._model.num_links),
+            width=3,
+        )
+        body_iquat = self._coerced_inertia_payload(
+            body_iquat_field,
+            name="body_iquat",
+            num_reset=num_reset,
+            num_links=int(self._model.num_links),
+            width=4,
+        )
+        self._apply_link_inertia_randomization(
+            self._links_by_id,
+            self._default_body_inertia,
+            self._default_body_iquat,
+            data_slice,
+            num_reset,
+            body_inertia,
+            body_iquat,
+        )
+
+    def _apply_whole_model_inertia_randomization(
+        self,
+        runtime: Any,
+        data_slice,
+        randomization: Mapping[str, np.ndarray],
+        num_reset: int,
+    ) -> None:
+        """Commit ``body_inertia``/``body_iquat`` payload terms on one variant runtime."""
+        body_inertia_field = randomization.get("body_inertia")
+        body_iquat_field = randomization.get("body_iquat")
+        if body_inertia_field is None and body_iquat_field is None:
+            return
+        if not self._supports_link_inertia_override:
+            raise NotImplementedError("Motrix link inertia override is not available")
+        body_inertia = self._coerced_inertia_payload(
+            body_inertia_field,
+            name="body_inertia",
+            num_reset=num_reset,
+            num_links=int(runtime.model.num_links),
+            width=3,
+        )
+        body_iquat = self._coerced_inertia_payload(
+            body_iquat_field,
+            name="body_iquat",
+            num_reset=num_reset,
+            num_links=int(runtime.model.num_links),
+            width=4,
+        )
+        self._apply_link_inertia_randomization(
+            runtime.links_by_id,
+            runtime.default_body_inertia,
+            runtime.default_body_iquat,
+            data_slice,
+            num_reset,
+            body_inertia,
+            body_iquat,
+        )
+
+    def _coerced_inertia_payload(
+        self,
+        field: np.ndarray | None,
+        *,
+        name: str,
+        num_reset: int,
+        num_links: int,
+        width: int,
+    ) -> np.ndarray | None:
+        if field is None:
+            return None
+        values = self._coerce_reset_field(
+            field, name=name, num_reset=num_reset, shaped_tail=(num_links, width)
+        )
+        if name == "body_inertia":
+            self._validate_body_inertia_field(values)
+        else:
+            self._validate_body_iquat_field(values)
+        return values
+
+    def _apply_link_inertia_randomization(
+        self,
+        links_by_id: Mapping[int, Any],
+        default_inertia: np.ndarray,
+        default_iquat: np.ndarray,
+        data_slice,
+        num_reset: int,
+        body_inertia: np.ndarray | None,
+        body_iquat: np.ndarray | None,
+    ) -> None:
+        """Commit principal inertia/axes overrides through the owning Link API.
+
+        MotrixSim stores one full inertia tensor per link, and the selected-row
+        reset path has already restored the slice to construction defaults by
+        the time randomization runs.  Each payload term therefore composes
+        with the construction principal form: the requested moments (or axes)
+        replace the per-link defaults and both are written atomically through
+        ``set_principal_inertia_override``.
+        """
+        for link_id, link in links_by_id.items():
+            moments = default_inertia[link_id][None, :] if body_inertia is None else (
+                body_inertia[:, link_id, :]
+            )
+            axes_wxyz = default_iquat[link_id][None, :] if body_iquat is None else (
+                body_iquat[:, link_id, :]
+            )
+            # MotrixSim consumes [x, y, z, w] principal axes; public tables are wxyz.
+            axes_xyzw = np.ascontiguousarray(axes_wxyz[..., [1, 2, 3, 0]], dtype=np.float32)
+            link.set_principal_inertia_override(
+                data_slice,
+                np.ascontiguousarray(np.broadcast_to(moments, (num_reset, 3)), dtype=np.float32),
+                np.broadcast_to(axes_xyzw, (num_reset, 4)),
+            )
+
+    @staticmethod
+    def _validate_body_inertia_field(body_inertia: np.ndarray) -> None:
+        # MotrixSim silently ignores per-batch tensors that are non-finite,
+        # non-positive, or violate the rigid-body principal-moment triangle
+        # inequalities; reject them here so the write path fails closed.
+        if not np.isfinite(body_inertia).all():
+            raise ValueError("body_inertia must contain only finite values")
+        if np.any(body_inertia <= 0.0):
+            raise ValueError("body_inertia must contain only positive values")
+        ordered = np.sort(body_inertia, axis=-1)
+        largest = ordered[..., 2]
+        if np.any(ordered[..., 0] + ordered[..., 1] < largest * (1.0 - 1e-6)):
+            raise ValueError("body_inertia must satisfy the principal-moment triangle inequalities")
+
+    @staticmethod
+    def _validate_body_iquat_field(body_iquat: np.ndarray) -> None:
+        if not np.isfinite(body_iquat).all():
+            raise ValueError("body_iquat must contain only finite values")
+        if np.any(np.linalg.norm(body_iquat, axis=-1) <= 1e-8):
+            raise ValueError("body_iquat must contain normalizable (non-zero) quaternions")
+
+    @staticmethod
+    def _validate_joint_dof_field(
+        term: str,
+        values: np.ndarray,
+        base_dofs: np.ndarray,
+        defaults: np.ndarray,
+    ) -> None:
+        if not np.isfinite(values).all():
+            raise ValueError(f"{term} must contain only finite values")
+        if np.any(values < 0.0):
+            raise ValueError(f"{term} must contain only non-negative values")
+        if base_dofs.size:
+            expected = np.broadcast_to(defaults[base_dofs], (values.shape[0], base_dofs.size))
+            if not np.array_equal(values[:, base_dofs], expected):
+                raise ValueError(f"{term} must keep free-root DoF columns at construction defaults")
+
+    def _validate_geom_size_field(self, geom_size: np.ndarray) -> None:
+        if not np.isfinite(geom_size).all():
+            raise ValueError("geom_size must contain only finite values")
+        if not (geom_size[:, self._geom_size_required] > 0.0).all():
+            raise ValueError("geom_size required components must be positive")
+        if not (geom_size[:, ~self._geom_size_required] == 0.0).all():
+            raise ValueError("geom_size unused components must stay zero")
+
+    def _set_geom_size_overrides(self, data_slice, geom_size: np.ndarray) -> None:
+        if not self._supports_geom_size_override:
+            raise NotImplementedError("Motrix geom size override is not available")
+        self._validate_geom_size_field(geom_size)
+        unsupported_ids = sorted(set(self._geoms_by_id) - set(self._geom_size_override_ids))
+        if unsupported_ids and not np.allclose(
+            geom_size[:, unsupported_ids, :],
+            self._default_geom_size[None, unsupported_ids, :],
+        ):
+            raise ValueError(
+                "Motrix geom size override only supports primitive geoms; "
+                f"unsupported geom ids were modified: {unsupported_ids}"
+            )
+        for geom_id in self._geom_size_override_ids:
+            width = self._geom_size_widths[geom_id]
+            self._geoms_by_id[int(geom_id)].set_size_override(
+                data_slice,
+                np.ascontiguousarray(np.asarray(geom_size[:, geom_id, :width], dtype=np.float32)),
+            )
+
+    def _set_runtime_geom_size_overrides(
+        self, runtime: Any, data_slice, geom_size: np.ndarray
+    ) -> None:
+        if not self._supports_geom_size_override:
+            raise NotImplementedError("Motrix geom size override is not available")
+        self._validate_geom_size_field(geom_size)
+        assert runtime.default_geom_sizes is not None
+        unsupported_ids = sorted(set(runtime.geoms_by_id) - set(self._geom_size_override_ids))
+        if unsupported_ids and not np.allclose(
+            geom_size[:, unsupported_ids, :],
+            runtime.default_geom_sizes[None, unsupported_ids, :],
+        ):
+            raise ValueError(
+                "Motrix geom size override only supports primitive geoms; "
+                f"unsupported geom ids were modified: {unsupported_ids}"
+            )
+        for geom_id in self._geom_size_override_ids:
+            width = self._geom_size_widths[geom_id]
+            runtime.geoms_by_id[int(geom_id)].set_size_override(
+                data_slice,
+                np.ascontiguousarray(np.asarray(geom_size[:, geom_id, :width], dtype=np.float32)),
+            )
 
     def _set_gravity_override(self, data_slice, gravity: np.ndarray) -> None:
         if not getattr(self, "_supports_gravity_override", False):

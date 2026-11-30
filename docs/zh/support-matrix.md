@@ -4,15 +4,18 @@
 
 | 后端 | 公共类 | 安装与运行时边界 | 状态 |
 | --- | --- | --- | --- |
-| MuJoCo | `unisim.MuJoCoBackend` | `uv sync --extra mujoco`（mjbatch 运行时） | available |
+| MuJoCo | `unisim.MuJoCoBackend` | `uv sync --extra mujoco`（mjbatch-uni 0.3.3 运行时） | available |
 | Motrix | `unisim.MotrixBackend` | `uv sync --extra motrix` | available |
+| Motrix GPU | `unisim.MotrixGpuBackend` | `uv sync --extra motrix-gpu`, MotrixSim 1.0.0, Warp 1.17.0, Linux x86-64 NVIDIA CUDA | 可用 |
 | Drake | `unisim.DrakeBackend` | `uv sync --extra drake`（`drake-uni`）及其原生批处理扩展 | available |
-| MJWarp | `unisim.MjwarpBackend` | `uv sync --extra mjwarp`，CUDA | available |
+| MJWarp | `unisim.MjwarpBackend` | `uv sync --extra mjwarp`，CUDA，MuJoCo-Warp 4.0.1 | available |
 | Genesis | `unisim.GenesisBackend` | `uv sync --extra genesis`（`genesis-world==1.3.3`） | available（CPU state/playback profile；exact-`gs.cuda`/`gs.amdgpu` zero-copy tensor profile） |
 | Newton | `unisim.NewtonBackend` | `uv sync --extra newton`，Newton 1.5.1 与 MuJoCo-Warp 3.11.0 | available（CUDA） |
 | SuperDex | `unisim.SuperDexBackend` | `uv sync --extra superdex`，CPython 3.12 或 3.13，SuperDex 1.3.0 | 实验性 CPU；见[配置说明](superdex.md) |
 | IsaacGym | `unisim.IsaacGymBackend` | `uv sync --extra isaacgym`（空 extra）加专用 Python 3.8 worker | available |
 | IsaacSim | `unisim.IsaacSimBackend` | `uv sync --extra isaacsim`（空 extra）加专用 IsaacSim 或 IsaacLab worker | available |
+
+Motrix GPU（`motrix_gpu`）支持单机器人整体 MJCF 和任务片段训练，提供 CUDA Torch 状态、命名传感器、连杆跟踪、选行与 packed reset，并支持固定宽度重置掩码的外部 Torch CUDA Graph。常规步进通过 CUDA event 对专用 Warp stream 排序。选行重置会刷新运动学，姿态相关传感器随之更新，加速度和接触值来自上一个已求解子步。几何体对的 `data="found"` 接触传感器返回标量标志。根据模型可支持关节驱动增益、连杆质量和质心、几何体摩擦的重置随机化。暂不支持 portable entities、固定变体、生成地形或 host 控制回调。`motrix-gpu` extra 使用 Warp 1.17.0，可与任一 MuJoCo 版本线分别安装。
 
 基础 wheel 不导入以上任何 SDK。构造执行冷路径运行时发现，并在运行不可用时抛出适配器专属、可操作的错误。本矩阵是适配器与 API 支持声明，不是每台主机都具备每个厂商 SDK 或 GPU 能力的声明。
 
@@ -28,19 +31,19 @@ Issue #2387 将该 packed-reset 集合扩展到 Genesis、Newton、IsaacGym 与 
 
 `unisim.support.get_tensor_platform_profiles()` 为全部声明适配器提供这些已审查默认 tensor 边界的 SDK-free 视图。它不发现已安装 engine，也不提升 task owner；平台专属 lifecycle 字段保留 `SupportLevel` 值，包括 MuJoCo 需要运行时协商的 `unknown` reset randomization 与 fixed-variant 声明。
 
-MJWarp body-state tracking 在 factory 冷路径通过 `body_state_required=True` 加可选 `tracked_body_names` 选择。`None` 保持既有全部 named bodies 行为；非空且无重复的选择按调用方顺序注入，并可使用 flat、fragment 组合或最终 `entity/local-name` body 名称。空、重复、缺失或歧义名称会在 runtime 绑定前快速失败；即使 MjSpec 编译改变 body ID，sensor-to-body 身份也会在编译后重新绑定。随后 `get_tracked_body_views(body_names)` 可返回该已声明集合的任意子集或重排子集，单 sensor 名称与语义不变。MJWarp 有序 body-pair contact sensor 使用与 Newton 相同的 MJCF 声明（`body1`/`body2`、`data="found force pos"`、`num="1"`、`reduce="none"`）。`get_sensor_view(name)` 返回 `unisim.BodyPairContactData`；其他 reduce 模式、接触维度和 geom-pair 声明快速失败。adapter 在冷路径缓存不可变 geom/body 映射与固定容量接触 decode scratch，随后完全在 CUDA 设备端聚合原生 `contact.worldid`/`geom`/`pos`/`dist`/`frame` 与 `contact_force()`。`count` 是该有序 pair 上真实接触数，`position_w` 是第一 body witness 表面接触点的世界系算术平均，`force_w` 是第二 body 施加于第一 body 的世界系力和。inactive 行清零，数值对应最近完成子步；交换声明会反转力方向并选择另一 body 的 witness 点。精确 geom-pair found sensor 与其他 scalar/vector sensor 保持既有 tensor 行为。
+MJWarp body-state tracking 在 factory 冷路径通过 `body_state_required=True` 加可选 `tracked_body_names` 选择。`None` 保持既有全部 named bodies 行为；非空且无重复的选择按调用方顺序注入，并可使用 flat、fragment 组合或最终 `entity/local-name` body 名称。空、重复、缺失或歧义名称会在 runtime 绑定前快速失败；即使 MjSpec 编译改变 body ID，sensor-to-body 身份也会在编译后重新绑定。随后 `get_tracked_body_views(body_names)` 可返回该已声明集合的任意子集或重排子集，单 sensor 名称与语义不变。MJWarp 有序 body-pair contact sensor 仅在与 Newton 相同的 MJCF 声明（`body1`/`body2`、`data="found force pos"`、`num="1"`、`reduce="none"`）下由 `get_sensor_view(name)` 返回 `unisim.BodyPairContactData`。其他 MuJoCo 原生 contact 布局——包括 `num>1`、额外逐接触字段、`mindist`/`netforce` 归约的 body-pair 声明以及 geom 选择——保留编译后的原生 `sensordata` 切片，不进入聚合 decode，也不在 materialize 时快速失败。adapter 在冷路径缓存不可变 geom/body 映射与固定容量接触 decode scratch，随后完全在 CUDA 设备端聚合原生 `contact.worldid`/`geom`/`pos`/`dist`/`frame` 与 `contact_force()`。`count` 是该有序 pair 上真实接触数，`position_w` 是第一 body witness 表面接触点的世界系算术平均，`force_w` 是第二 body 施加于第一 body 的世界系力和。inactive 行清零，数值对应最近完成子步；交换声明会反转力方向并选择另一 body 的 witness 点。精确 geom-pair found sensor 与其他 scalar/vector sensor 保持既有 tensor 行为。
 
 MJWarp 热路径 tensor 操作数（`step_tensor` 的 ctrl、`set_generalized_force_tensor`，以及设备端 interval push、body wrench 与根速度增量）默认检查 NaN/Inf，每次调用会产生一次阻塞式 device-to-host 读取。当调用方已在设备端校验这些 tensor（例如以固定边界轮询的延迟 verdict）时，可在构造时传入 `validate_tensor_finite=False`（经 `create_backend` 时为 `mjwarp_validate_tensor_finite=False`），使步进保持异步。类型、形状、dtype、设备、连续性与 body-id 范围检查仍会执行，reset 路径的取值规则（`set_state_tensor*` 与 reset 随机化）不受影响。
 
 MJWarp 的 `set_generalized_force_tensor(joint_f=..., body_f=...)` 提供持久、设备驻留的广义力控制平面。`joint_f` 形状为 `(num_envs, nv)`，使用公共 qvel 列序，包括公共 free/distance root wrench 与 body-frame ball torque 列，并写入固定地址的原生 `qfrc_applied` 存储。`body_f` 形状为 `(num_envs, num_bodies, 6)`，使用公共 body 顺序；每行是世界系力和相对 COM 的力矩。`joint_f` 写入原生 `qfrc_applied`，而 `body_f` 保存在独立的固定地址适配器存储中，由适配器在每个公共 step 边界合成到原生 external-wrench 通道。两个通道在一次 step 的所有子步、后续 step、eager/CUDA graph 执行以及 host/tensor reset 后都持续生效，直到显式覆盖；写零清除通道，`None` 通道保持不变。写入是后端执行 stream 上的普通 Torch 设备写，因此可以跟随尚未 await 的异步 step，而不需要 host-cache 发布或 D2H 传输。它们与 actuator `ctrl` 可加组合。one-shot interval wrench 保持独立生命周期：被消费时，它在该公共 step 内与持久 `body_f` 相加，随后原生通道恢复为持久 `body_f`，已消费的 interval wrench 不留下跨步残留。
 
-MJWarp 同时声明 `TensorLifecycleCapabilities.batched_body_pair_contacts`。`bind_body_pair_contact_views(names)` 按调用方顺序绑定持久 `unisim.BodyPairContactBatch`；每个 slot 具有相同 `BodyPairContactData` 语义，step 在设备端整组刷新已绑定视图且没有 host transfer。`refresh_body_pair_contact_views()` 是显式刷新边界；不支持的名称与非 body-pair sensor 快速失败。
+MJWarp 同时声明 `TensorLifecycleCapabilities.batched_body_pair_contacts`。`bind_body_pair_contact_views(names)` 按调用方顺序绑定持久 `unisim.BodyPairContactBatch`；每个 slot 具有相同 `BodyPairContactData` 语义，step 在设备端整组刷新已绑定视图且没有 host transfer。`refresh_body_pair_contact_views()` 是显式刷新边界；不符合 body-pair 聚合契约的名称快速失败。
 
 MJWarp `set_state_tensor()` 与 `set_state_tensor_mask()` 为全部 authored frame/contact sensor 建立一致的 lazy freshness。选中行的 frame position/velocity sensor 由已提交 qpos/qvel 经 MuJoCo-Warp kinematic sensor pass 派生；由于尚无已完成物理子步，加速度/contact sensor 与 body-pair view 清为 inactive 零。未选中 sensor 行和全部广义状态完全不变。后续第一次 `get_sensor_view()` 或 `sensordata` 读取即可发布该状态，调用方无需设备 synchronize、host getter、整批传输或任务侧假状态。`full_refresh=True` 仍为 eager 等价路径；普通 step 保持 #85 的最终 body 运动学与最近子步接触力相位区分。
 
 execution、process topology、data plane 与 Torch device 边界直接使用枚举值声明。适配器 capability 测试会将真实 backend `get_tensor_capabilities()` 载荷与这些静态声明直接比较。
 
-SDK-free 的 portable MJCF compiler contract 可随基础包导入；实际冷路径编译按需要求 `unisim-core[scene-compiler]`（`mujoco~=3.11.0`，不包含 mjbatch executor）。Compiler 的 source/intent report 与内容身份本身不声明 native adapter 支持；每个 adapter 仍需自己的物化与读回证据。治理边界见[可移植 MJCF ADR](adr-portable-mjcf.md)。
+SDK-free 的 portable MJCF compiler contract 可随基础包导入；实际冷路径编译按需要求 `unisim-core[scene-compiler]`（`mujoco~=4.0.1`，Python >=3.11，不包含 mjbatch executor）。Compiler 的 source/intent report 与内容身份本身不声明 native adapter 支持；每个 adapter 仍需自己的物化与读回证据。治理边界见[可移植 MJCF ADR](adr-portable-mjcf.md)。
 
 IsaacSim 的 raw/role 派生 USD 缓存只是冷路径物化优化。它们不缓存原生场景、view、参数或 effective report；命中仍基于缓存 USD 物化并读回。缓存根目录、环境覆盖、身份输入、role 校验与原子发布行为见[实体场景执行](entity-scenes.md)。
 
@@ -56,9 +59,13 @@ mapped IsaacGym 场景支持局部环境 reset randomization，覆盖 actuator `
 
 IsaacGym profile 同样在两种场景 profile 下声明 physics-state playback（`supports_physics_state_playback`），使分离式 MuJoCo（viser）回放无需消费侧契约变更即可使用。worker 从其规范 MuJoCo 布局状态槽（wxyz 四元数、连杆原点线速度、body 系根角速度）一次性组装批量 `[qpos, qvel, (mocap_pos, mocap_quat)?]` 块，并通过 `GET_PHYSICS_STATE` 请求/响应帧返回；kinematic entity 的根作为 mocap 尾段加入快照，与组合回放 MJCF 编译出的 mocap body 对应，场景含 kinematic entity 时会声明 `get_playback_mocap_state`/`supports_mocap_playback`。由于 worker 协议不含仿真时钟，时间列由宿主机 per-env 累积器维护，在每个公开 step 路径推进 `nsteps * sim_dt`，并在状态重置时清零。raw-MJCF（model-file wire）场景在构造时对照源 MJCF 关节布局审计（共享 `extract_mjcf_joint_layout`）：多个 free 根、非单 DoF 或未命名关节均 fail closed；握手时校验 worker 上报的 dof 顺序与 MJCF 源序一致；固定基座场景或 free joint 不是首个关节的场景保留物理与原生渲染，但以上报原因的方式声明回放能力不可用。回放模型复用可加载源——raw 构造 MJCF、组合后的 entity-scene MJCF，或拥有多个物化源的 fixed-variant 场景中逐环境分配到的 variant 文件（要求显式 `env_index`）。
 
-MuJoCo 适配器的原生执行器是 [mjbatch](https://github.com/unilabsim/mjbatch_uni)，即 `kevinzakka/mjbatch` 的维护 fork；它为 Linux x86_64、aarch64 和 macOS（CPython 3.10 到 3.14t）提供预构建 wheel，并精确固定 `mujoco==3.11.0`。原生执行器不支持 Windows 和 musllinux，因此 Windows CI 作业只运行核心与导入边界子集。切换到当前执行器前后的数值结果不保证相同；漂移由已记录基线表征，而不是位级精确门禁。适配器支持构造时 `FixedVariantPlan` 目录及 `same_layout` 与 `uniform_public_layout` 保证。Same-layout 变体和可选命名 mesh-geom 槽位通过 `VariantPack` 合并到一个规范 mjbatch 执行器；异构公共拓扑快速失败。重置模型字段写入与逐世界编译器默认值使用 mjbatch `expand` 与 `set_const`，播放暴露逐环境独立编译的视觉 oracle。启用 body-state sensor 时，`tracked_body_names` 会在冷路径把生成的 tracking sensor 缩小到精确命名 body 集合（`None` 保留所有命名 body）；非法选择、缺少 body-state sensor 的请求、非 MuJoCo factory 用法以及读取被省略 body 都会快速失败。`chunk_size` 与 `adaptive_chunk_size` 是已弃用的 warn-and-ignore 参数；chunk 调度器已移除，mjbatch 的工作窃取线程池是调优机制。
+MuJoCo 适配器的原生执行器是 [mjbatch](https://github.com/unilabsim/mjbatch_uni)，即 `kevinzakka/mjbatch` 的维护 fork；它为 Linux x86_64、aarch64、macOS 和 Windows（CPython 3.11 到 3.14）提供预构建 wheel，并精确固定 `mujoco==4.0.1`。原生执行器不支持 musllinux；adapter 的原生 Windows profile 尚未在 CI 验证，因此 Windows CI 作业只运行核心与导入边界子集。切换到当前执行器前后的数值结果不保证相同；漂移由已记录基线表征，而不是位级精确门禁。适配器支持构造时 `FixedVariantPlan` 目录及 `same_layout` 与 `uniform_public_layout` 保证。Same-layout 变体和可选命名 mesh-geom 槽位通过 `VariantPack` 合并到一个规范 mjbatch 执行器；异构公共拓扑快速失败。重置模型字段写入与逐世界编译器默认值使用 mjbatch `expand` 与 `set_const`。执行器只重算所选行的派生常量，耗时与行数成正比；适配器仅在 commit 写入了某个常量所依赖的字段（质量、质心、惯性、几何尺寸）时才请求重算，摩擦、求解器参数、阻尼和执行器增益的写入不触发重算。重置 commit 不执行 reset 自带的 `mj_forward`（其结果会被 commit 写入状态后的那一次 forward 覆盖），因此每个被重置的行只 forward 一次；部分 reset 的耗时与行数成正比，而与 batch 的大小无关。播放暴露逐环境独立编译的视觉 oracle。启用 body-state sensor 时，`tracked_body_names` 会在冷路径把生成的 tracking sensor 缩小到精确命名 body 集合（`None` 保留所有命名 body）；非法选择、缺少 body-state sensor 的请求、非 MuJoCo factory 用法以及读取被省略 body 都会快速失败。`chunk_size` 与 `adaptive_chunk_size` 是已弃用的 warn-and-ignore 参数；chunk 调度器已移除，mjbatch 的工作窃取线程池是调优机制。
 
-MuJoCo 相关 extra 共享同一条版本线（MuJoCo 3.11、MuJoCo-Warp 3.11 和 warp-lang 1.16.0），可以联合安装。`mjwarp` 用 `mujoco-warp~=3.11.0` 跟踪该版本线，而 `newton` 保留与上游精确耦合的固定版本（`newton==1.5.1`、`mujoco-warp==3.11.0`、`mujoco==3.11.0`、`warp-lang==1.16.0`）。安装后运行 `uv run scripts/diagnostics/check_newton_runtime.py` 执行仅元数据探测；需要显式导入原生运行时时添加 `--import`。Newton 冷路径校准会采样求解器计数，并在 `nconmax` 或 `njmax` 过小时抛出显式容量错误；它绝不接受静默约束截断。
+使用 `body_state_required=True`（或直接 `add_body_sensors=True`）时，MuJoCo 的 `state.final_refresh` 覆盖 body getter、单个具名 sensor、绑定的 `SensorView` 批次与 packed host-bridge packet：注入的 tracked-body 位姿和速度在已完成的公开 step 边界根据最终 qpos/qvel 懒刷新。其它 authored 位置/速度 sensor 仍表示最近完成的 substep，force/contact sensor 保持 substep 求解值。Motrix 没有等价的最终状态刷新，因此将 `state.final_refresh` 声明为 unsupported。
+
+MuJoCo 与 MJWarp 另外提供显式可选的 `refresh_sensors(rows=None)` 边界，并声明 `state.sensor_refresh` 能力。该入口根据已提交 qpos/qvel 和当前原生 control/applied-force 通道执行完整 forward，重算位置、速度、加速度、contact 和 force sensor，不推进时间，也不改变 qpos/qvel/ctrl。`rows` 是一维且无重复的整数行选择；`None` 选择全批，空选择为 no-op。未选中行的每个公开 sensor 字段及 `qacc_warmstart` 逐字段保持完全不变；选中行接受本次 forward 求解写回的新 warmstart 和 tracked-body 状态。为下一 step 暂存的 wrench 会保留且不参与本次求解。MJWarp 复用其它显式 forward 边界所用的 eager 或后端自有 CUDA graph 路径。
+
+MuJoCo 相关 extra 分成两条版本线。`mujoco`（mjbatch-uni 0.3.3）、`mjwarp` 与 `scene-compiler` 跟踪 MuJoCo 4.0.1 版本线（`mujoco~=4.0.1` / `mujoco-warp~=4.0.1` / `warp-lang>=1.15`；MuJoCo core 4.0.1 以 `mujoco-core` 发行版形式提供，由 `mujoco` 元发行版精确固定），三者可以联合安装。`newton` 保留与上游精确耦合的固定版本，留在 MuJoCo 3.11 版本线（`newton==1.5.1`、`mujoco-warp==3.11.0`、`mujoco==3.11.0`、`warp-lang==1.17.0`）；`superdex` 保留 `mujoco~=3.11.0` 作为冷路径 MJCF 解析器。`[tool.uv]` conflicts 声明了所有跨线组合，共同选择时 resolver 会给出明确报错。MuJoCo 4.0 线要求 Python >=3.11，因此 4.0 线 extra 带有 `python_version >= '3.11'` 环境标记，在 Python 3.10 上 adapter 会以定向依赖诊断快速失败。安装后运行 `uv run scripts/diagnostics/check_newton_runtime.py` 执行仅元数据探测；需要显式导入原生运行时时添加 `--import`。Newton 冷路径校准会采样求解器计数，并在 `nconmax` 或 `njmax` 过小时抛出显式容量错误；它绝不接受静默约束截断。
 
 Newton 的 portable entity profile 有明确边界：它把独立的同布局 variant builder 物化到显式世界，并为每个物理实体绑定一个公开 articulation view。覆盖范围包含固定/浮动/物理 kinematic 根（含保留 free-root 状态并可碰撞的 kinematic support）、被动/静态实体、同 shape 类型的异构身份与力响应、局部状态 reset、带逐世界归因的具名 found contact，以及逐 variant playback。局部 reset 清空选中 control 并保留无关 control；`restore_default_controls` 与 keyframe control 恢复均快速失败。kinematic mirror 与混合 shape 类型 assignment 均快速失败。audit 与原生验证边界见[实体场景执行](entity-scenes.md)。
 
@@ -70,9 +77,11 @@ Genesis 的 portable entity profile 是有边界 MJCF 子集：独立固定/浮�
 
 Genesis profile 还在两种场景模式下声明 physics-state playback（`supports_physics_state_playback`），使分离式 MuJoCo（viser）回放无需消费侧契约变更即可使用。快照行采用契约 `[time, qpos, qvel]` 布局，取自宿主 qpos/qvel 缓存；Genesis 的 free-base 与 ball joint 四元数原生即为 wxyz，无需转换，时间列由后端累积器维护，在每个公开 step 路径推进 `nsteps * sim_dt`，并在状态重置时清零。Whole-MJCF 场景在物化时对照源 MJCF 关节顺序校验完整的原生广义状态顺序（含 free root 与多自由度关节），复用共享的 MJCF 关节布局清单，任何不一致均 fail-closed；回放通过经 fragment 展开的构造源进行。Portable 场景通过组合后的 MJCF 回放，拥有多个物化源的 fixed-variant 场景要求显式 `env_index` 并返回该行分配到的 variant 场景文件。Kinematic 镜像 mocap 回放仍属后续工作，因此快照不含 mocap 尾段（`nmocap=0`）。
 
-Motrix 的 whole-MJCF profile 在 packed `HOST_BRIDGE` 生命周期上支持不可变 `same_layout` fixed variants。构造时加载目录中的每个源，审计公开广义状态、body 父关系、geometry、actuator、site 与完整 sensor 身份，并为每个实际使用的 variant 创建一个原生 model/data context。按 assignment 的 scatter/gather 覆盖 control 与物理 step、canonical base 前缀 qpos/qvel/ctrl、完整和 selected/mask reset、body pose 以及具名 contact/touch sensor；验收将 packed rollout 与独立构造的逐 variant 后端对照。选中行 reset randomization 可将 body/base mass、body/base COM、碰撞 geom friction、gravity 与位置执行器 kp/kd 组合到逐环境原生 baseline 上。逐环境 physics-state playback 返回该行分配的源。`uniform_public_layout`、生成地形、原生渲染、interval wrench、site Jacobian，以及值不一致的无环境轴 getter 均快速失败。CPU 与 CUDA collector buffer 共用同一 CPU 权威桥接。
+Motrix 的 whole-MJCF profile 在 packed `HOST_BRIDGE` 生命周期上支持不可变 `same_layout` fixed variants。构造时加载目录中的每个源，审计公开广义状态、body 父关系、geometry、actuator、site 与完整 sensor 身份，并为每个实际使用的 variant 创建一个原生 model/data context。按 assignment 的 scatter/gather 覆盖 control 与物理 step、canonical base 前缀 qpos/qvel/ctrl、完整和 selected/mask reset、body pose 以及具名 contact/touch sensor；验收将 packed rollout 与独立构造的逐 variant 后端对照。选中行 reset randomization 可将 body/base mass、body/base COM、碰撞 geom friction、gravity、位置执行器 kp/kd、图元 geom size（仅必需分量）、标量 joint armature/friction-loss（free-root DOF 列保持构造默认值）与主轴 body 惯量/惯量主轴（规范升序主惯量与确定性 `wxyz` 主轴四元数，并针对 MotrixSim 的静默忽略规则预校验）组合到逐环境原生 baseline 上；payload 缺失的项在 reset 行上恢复构造默认值，`dof_damping`、`geom_solref` 与 `geom_solimp` 在上游提供 override API 前快速失败。逐环境 physics-state playback 返回该行分配的源。单一原生 context 上的 interval 项覆盖 push、绝对量的逐步 body force/body torque 暂存（MotrixSim 在下一次 `step()` 时消耗已暂存 wrench，因此每次提交都重暂存完整目标力而非增量）与 free-root 世界系线/角速度 kick（角速度 kick 旋转进存储的 body 系）；逐 variant context 通过所属 runtime 支持 interval push，其它 interval 项保持快速失败。`uniform_public_layout`、生成地形、原生渲染、site Jacobian，以及值不一致的无环境轴 getter 均快速失败。CPU 与 CUDA collector buffer 共用同一 CPU 权威桥接。
 
-Motrix 的 portable entity profile 是有边界 MJCF 子集，覆盖固定/浮动/被动/静态实体、不可变 same-layout fixed variants 与有边界完整 mesh 的 `uniform_public_layout` variants。Same-layout variants 为每个被使用的 variant 拥有一个原生 Motrix model/data context，公开状态与 control 会在这些 context 之间显式 scatter/gather。完整 mesh 的 uniform-public plan 在 MotrixSim Core 0.10.1 上使用一个规范 Motrix model/data context，把受影响的公开 geom 绑定到按 fixed-variant ordinal 排列的原生 mesh variant set，审计逐行原生 mesh ordinal 读回与 render offset，并暴露逐环境原生 playback。Optional 缺失 mesh slot 与非 mesh 的物理、材质、geometry 或惯量差异均快速失败。原生布局、逐行 mass/COM、实际 geometry 尺寸和 variant control 身份均被审计；由于 Motrix 不提供惯量读回，有效惯量通过原生响应验证。世界系 body force/torque 提交通过审计后的公开 body ID 与公开原生 Link API 映射，为即将到来的 step 加性累积，且 reset 取消范围限定在受影响 body。局部 entity reset 保留无关状态与 control；局部 control 恢复与完整默认 reset 使用冷路径捕获的原生构造/default-keyframe control 以及所选 keyframe qpos/qvel。选中行 body-mass/base-mass-delta、body-ipos/base-com-offset 与标量 hinge/slide joint armature/friction-loss randomization 会在公开列中预校验，并通过所属 variant data slice 与公开 Link/Joint override 提交；free-root DOF 列保持默认值且修改被拒绝，`dof_damping` 因 Motrix 0.8.2 没有公开运行时 joint-damping override 而快速失败。entity 内与场景级 fragment 世界系 site 位姿/运动 sensor 以及具名限定 site 的世界系 Jacobian 会通过审计后的 variant context 按 assignment gather。非一致公开 control 参数或 geometry 尺寸读取、缺失原生 wrench API、actuator activation state、entity 内 frame 运动、其他 site sensor 形式、terrain、其他 reset randomization 与 same-layout 原生播放均快速失败。原生证据使用 MotrixSim Core 0.10.1 与 MuJoCo 3.11.0；不声明超出已记录 CPU profile 验收的能力。见[实体场景执行](entity-scenes.md)。
+Motrix 的单 MJCF（model-file）profile 在冷路径保留所编写 MJCF 的执行器与传感器面，且不在源文件旁写入临时 XML。MSD 导入后、build 前，精确的 `<general input="pos">` 形式在内存中转换为原生位置执行器并保留 kp/kd override；model-file、生成地形、fragment 与 portable 物化共用该路径。所有 authored 具名传感器都会对照公开读取入口审计，缺失者按名称快速失败。标量 joint 的 `<jointactuatorfrc>` 按 MuJoCo 语义发布为各原生执行器力乘以 joint gear 后的和，覆盖多执行器 joint；无执行器或多自由度目标快速失败。后端在这些聚合及原生 contact、frame、joint、subtree、touch、actuator 组上提供有序名称、类别和共享传感器清单。Authored `solver="PGS"`/`"Newton"` 与 `tolerance` 在 build 前恢复到 MSD；`iterations` 默认保留导入值，仅由显式 `motrix_max_iterations` 覆盖。`get_import_report()` 为三种 profile 记录有效 solver、迭代数、容差及其它配置。积分器不可选择；`cone`、`impratio`、`ls_iterations` 与 `maxhullvert` 被导入器忽略。碰撞报告还明确 mesh cooking 可能丢弃网格（包括 `VolumeTooSmall`），而原生接口没有已丢弃网格清单查询。单 MJCF 的公开 qpos/qvel 是完整原生 MJCF 顺序状态，freejoint 四元数采用 wxyz，包含被动关节和每个浮动物体；根布局使用实际原生索引，固定基座支持 packed reset 与 device reset randomization，whole-model fixed-variant 与 portable 布局仍遵循各自独立契约。Fragment keyframe 通过内存 XML 字符串合并，并以源路径解析资产，只读源目录无需临时文件。显式 `refresh_sensors(rows)` 在选中行执行原生约束/传感器 step，在恢复 qpos/qvel/ctrl 前捕获数值，保留待处理外力与仿真时钟，且不改变未选中行。Portable 场景支持 interval push 与所配置浮动根的世界系线/角速度增量；whole-model fixed variant 支持 interval push。由于 MotrixSim 1.0.0 没有对应 API，运行时 joint damping 与 free-root DOF override 继续快速失败（Motphys/motrixsim#25）。
+
+Motrix 的 portable entity profile 是有边界 MJCF 子集，覆盖固定/浮动/被动/静态实体、不可变 same-layout fixed variants 与有边界完整 mesh 的 `uniform_public_layout` variants。Same-layout variants 为每个被使用的 variant 拥有一个原生 Motrix model/data context，公开状态与 control 会在这些 context 之间显式 scatter/gather。完整 mesh 的 uniform-public plan 在 MotrixSim Core 1.0.0 上使用一个规范 Motrix model/data context，把受影响的公开 geom 绑定到按 fixed-variant ordinal 排列的原生 mesh variant set，审计逐行原生 mesh ordinal 读回与 render offset，并暴露逐环境原生 playback。Optional 缺失 mesh slot 与非 mesh 的物理、材质、geometry 或惯量差异均快速失败。原生布局、逐行 mass/COM、实际 geometry 尺寸和 variant control 身份均被审计；由于 Motrix 不提供惯量读回，有效惯量通过原生响应验证。世界系 body force/torque 提交通过审计后的公开 body ID 与公开原生 Link API 映射，为即将到来的 step 加性累积，且 reset 取消范围限定在受影响 body。局部 entity reset 保留无关状态与 control；局部 control 恢复与完整默认 reset 使用冷路径捕获的原生构造/default-keyframe control 以及所选 keyframe qpos/qvel。选中行 body-mass/base-mass-delta、body-ipos/base-com-offset、标量 hinge/slide joint armature/friction-loss、collision-geom friction、gravity 与位置执行器 kp/kd randomization 会在公开列中预校验，并通过所属 variant data slice 与公开 Link/Joint/geom friction/model gravity/actuator gain override 提交；free-root DOF 列保持默认值且修改被拒绝，visual-only geom 保持构造默认值且修改被拒绝，`dof_damping` 因 Motrix 0.8.2 没有公开运行时 joint-damping override 而快速失败。entity 内与场景级 fragment 世界系 site 位姿/运动 sensor 以及具名限定 site 的世界系 Jacobian 会通过审计后的 variant context 按 assignment gather。非一致公开 control 参数或 geometry 尺寸读取、缺失原生 wrench API、actuator activation state、entity 内 frame 运动、其他 site sensor 形式、terrain、其他 reset randomization 与 same-layout 原生播放均快速失败。原生证据使用 MotrixSim Core 1.0.0 与 MuJoCo 3.11.0；不声明超出已记录 CPU profile 验收的能力。见[实体场景执行](entity-scenes.md)。
 
 Motrix profile 还接受场景级、world-referenced 限定 site 的 `FrameLinVel` / `FrameAngVel` fragment，并审计原生类型、site 对象、world-reference 身份、维度以及完整的 parent/local-pose site 身份。结果行按不可变 variant assignment gather；`FrameLinVel` 返回世界系 site 点速度，`FrameAngVel` 返回世界系角速度。entity 内 frame 运动与引用形式均快速失败。
 
@@ -113,55 +122,56 @@ Drake 适配器转发可选的引擎物理配置：`create_backend("drake", ...,
 下表由 `src/unisim/support.py` 中的 `get_adapter_capabilities()` 生成；运行 `uv run scripts/diagnostics/check_support.py --check-docs` 校验，或用 `--write-docs` 同步生成两种语言。这些是源码审查声明，不是真实运行验证。`exact` 仅针对所述子集；`approximate` 要求逐项授权，`unsupported` 拒绝对应请求，`unknown` 不承诺支持。`*` 表示必须满足声明中的配置条件；原因、条件和固定版本源码证据可从公共报告查询。当前只声明 default profile；未知 profile 保持未知。
 
 <!-- semantic-inventory:start -->
-| Feature | mujoco | motrix | drake | mjwarp | newton | superdex | genesis | isaacgym | isaacsim |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `asset.mjcf` | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `asset.urdf` | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unsupported | unsupported |
-| `entity.single_articulation` | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `entity.multiple` | exact* | exact* | exact* | exact* | exact* | exact* | exact* | exact* | exact* |
-| `entity.gravity_disable` | unsupported* | unknown | unknown | unsupported* | unknown | unknown | unknown | exact* | exact* |
-| `entity.joint_velocity_limit` | unsupported* | unknown | unknown | unsupported* | unknown | unknown | unknown | unsupported* | exact* |
-| `root.free` | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `root.fixed` | exact | exact | exact | exact | exact* | exact | exact* | exact* | exact* |
-| `joint.hinge` | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `joint.slide` | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `joint.ball` | exact | unknown | unknown | exact | exact* | unsupported | unknown | unknown | unknown |
-| `actuator.motor` | exact | unknown | unknown | exact | exact | exact | unsupported | unsupported | unsupported |
-| `actuator.position` | exact | exact | unknown | exact | unknown | unknown | exact | exact | exact |
-| `collision.rigid` | exact | exact | exact | exact | exact | approximate* | exact | exact | exact |
-| `collision.self` | exact* | unknown | unknown | exact* | unknown | unknown | unknown | exact* | exact* |
-| `collision.exclude` | exact* | unknown | unknown | exact* | exact* | unknown | unknown | unknown | unknown |
-| `contact.query` | exact | unknown | unknown | exact | exact | approximate* | approximate* | approximate* | approximate* |
-| `terrain.heightfield` | exact | exact | unknown | exact | unknown | unsupported | unknown | unknown | unknown |
-| `sensor.imu` | exact | unknown | unknown | exact | approximate | approximate | approximate | unsupported | unsupported |
-| `sensor.gyro` | unknown | unknown | unknown | unknown | unknown | unknown | unknown | approximate | approximate |
-| `reset.state` | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `dr.interval.body_force` | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
-| `state.final_refresh` | exact* | unknown | unknown | exact | unknown | unknown | unknown | unknown | unknown |
-| `state.callback_refresh` | exact* | unknown | unknown | exact | unknown | unknown | unknown | unknown | exact* |
-| `variant.same_layout` | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
-| `tensor.execution` | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `tensor.state_views` | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `tensor.state_fields` | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `tensor.sensor_views` | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `tensor.stepping` | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `tensor.generalized_force_injection` | unknown | unknown | unknown | exact | exact | unknown | unknown | unknown | unknown |
-| `tensor.actuator_gain_scaling` | unknown | unknown | unknown | exact | exact | unknown | unknown | unknown | unknown |
-| `tensor.selected_reset` | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `tensor.selected_reset_publication` | exact | exact | unknown | exact | unknown | unknown | unknown | exact | exact |
-| `tensor.reset_randomization` | unknown | unknown | unsupported | unsupported | exact | unsupported | exact | exact | exact |
-| `tensor.device_reset_randomization` | exact | exact | unsupported | exact | exact | unsupported | exact | exact | exact |
-| `tensor.packed_reset` | exact | exact | unknown | exact | exact | unknown | exact | exact | exact |
-| `tensor.packed_reset_mocap` | exact | unsupported | unknown | unsupported | unsupported | unknown | unsupported | unsupported | unsupported |
-| `tensor.fixed_variants` | unknown | unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
-| `tensor.host_pre_step_control` | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
-| `tensor.packed_host_bridge` | exact | exact | exact | unsupported | unsupported | exact | unsupported | unsupported | unsupported |
-| `tensor.process_topology` | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `tensor.data_plane` | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `tensor.stream_event_ownership` | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `tensor.torch_devices` | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `tensor.tracked_body_views` | unknown | unknown | unknown | exact | exact | unknown | unknown | unknown | exact |
-| `tensor.batched_body_pair_contacts` | unknown | unknown | unknown | exact | exact | unknown | unknown | unknown | unknown |
+| Feature | mujoco | motrix | motrix_gpu | drake | mjwarp | newton | superdex | genesis | isaacgym | isaacsim |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `asset.mjcf` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
+| `asset.urdf` | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unsupported | unsupported |
+| `entity.single_articulation` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
+| `entity.multiple` | exact* | exact* | unsupported | exact* | exact* | exact* | exact* | exact* | exact* | exact* |
+| `entity.gravity_disable` | unsupported* | unknown | unknown | unknown | unsupported* | unknown | unknown | unknown | exact* | exact* |
+| `entity.joint_velocity_limit` | unsupported* | unknown | unknown | unknown | unsupported* | unknown | unknown | unknown | unsupported* | exact* |
+| `root.free` | exact | exact* | exact | exact | exact | exact | exact | exact | exact | exact |
+| `root.fixed` | exact | exact* | exact | exact | exact | exact* | exact | exact* | exact* | exact* |
+| `joint.hinge` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
+| `joint.slide` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
+| `joint.ball` | exact | unknown | unknown | unknown | exact | exact* | unsupported | unknown | unknown | unknown |
+| `actuator.motor` | exact | unknown | exact | unknown | exact | exact | exact | unsupported | unsupported | unsupported |
+| `actuator.position` | exact | exact | unknown | unknown | exact | unknown | unknown | exact | exact | exact |
+| `collision.rigid` | exact | exact | exact | exact | exact | exact | approximate* | exact | exact | exact |
+| `collision.self` | exact* | unknown | unknown | unknown | exact* | unknown | unknown | unknown | exact* | exact* |
+| `collision.exclude` | exact* | unknown | unknown | unknown | exact* | exact* | unknown | unknown | unknown | unknown |
+| `contact.query` | exact | exact | unknown | unknown | exact | exact | approximate* | approximate* | approximate* | approximate* |
+| `terrain.heightfield` | exact | exact | unknown | unknown | exact | unknown | unsupported | unknown | unknown | unknown |
+| `sensor.imu` | exact | unknown | unknown | unknown | exact | approximate | approximate | approximate | unsupported | unsupported |
+| `sensor.gyro` | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | approximate | approximate |
+| `reset.state` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
+| `dr.interval.body_force` | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
+| `state.final_refresh` | exact* | unsupported | unknown | unknown | exact | unknown | unknown | unknown | unknown | unknown |
+| `state.sensor_refresh` | exact | exact | unknown | unknown | exact | unknown | unknown | unknown | unknown | unknown |
+| `state.callback_refresh` | exact* | unknown | unknown | unknown | exact | unknown | unknown | unknown | unknown | exact* |
+| `variant.same_layout` | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
+| `tensor.execution` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
+| `tensor.state_views` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
+| `tensor.state_fields` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
+| `tensor.sensor_views` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
+| `tensor.stepping` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
+| `tensor.generalized_force_injection` | unknown | unknown | unknown | unknown | exact | exact | unknown | unknown | unknown | unknown |
+| `tensor.actuator_gain_scaling` | unknown | unknown | unknown | unknown | exact | exact | unknown | unknown | unknown | unknown |
+| `tensor.selected_reset` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
+| `tensor.selected_reset_publication` | exact | exact | exact | unknown | exact | unknown | unknown | unknown | exact | exact |
+| `tensor.reset_randomization` | unknown | unknown | exact | unsupported | unsupported | exact | unsupported | exact | exact | exact |
+| `tensor.device_reset_randomization` | exact | exact | exact | unsupported | exact | exact | unsupported | exact | exact | exact |
+| `tensor.packed_reset` | exact | exact | exact | unknown | exact | exact | unknown | exact | exact | exact |
+| `tensor.packed_reset_mocap` | exact | unsupported | unsupported | unknown | unsupported | unsupported | unknown | unsupported | unsupported | unsupported |
+| `tensor.fixed_variants` | unknown | unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| `tensor.host_pre_step_control` | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| `tensor.packed_host_bridge` | exact | exact | unsupported | exact | unsupported | unsupported | exact | unsupported | unsupported | unsupported |
+| `tensor.process_topology` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
+| `tensor.data_plane` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
+| `tensor.stream_event_ownership` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
+| `tensor.torch_devices` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
+| `tensor.tracked_body_views` | unknown | unknown | exact | unknown | exact | exact | unknown | unknown | unknown | exact |
+| `tensor.batched_body_pair_contacts` | unknown | unknown | unknown | unknown | exact | exact | unknown | unknown | unknown | unknown |
 <!-- semantic-inventory:end -->
 
 DR、播放、body wrench 和 fixed-variant 能力仍由既有实例 API 提供权威信息。静态清单有意将依赖这些来源的项目保留为 unknown；`backend.get_capabilities()` 聚合实例权威声明。多个逻辑实体分区不代表任意多 articulation 组合。URDF 调研和未合并分支不构成当前支持。IsaacSim legacy 路径预留的零接触缓冲区既不代表有效接触查询，也不代表没有物理接触。映射场景把具名 geom-pair `contact data="force" reduce="netforce"` 声明近似为有序 rigid-body pair reporter 并路由到专用 PhysX 碰撞对力槽位：力报告在 source body 上，并跨其与 target body 的全部 collision shape 和 patch 聚合；塌缩到同一有序 body pair 的重复声明快速失败。Wildcard body-net force（省略 `geom2`）与 body-net `data="found"` 标志路由到批量逐 entity PhysX contact view；model-file 场景的一切 contact 声明均快速失败。Isaac worker 的传感器支持 gyro 重建，但拒绝 accelerometer。

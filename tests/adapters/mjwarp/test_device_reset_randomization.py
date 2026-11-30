@@ -32,6 +32,13 @@ COM_MODEL = """<mujoco model='unisim-test-mjwarp-device-dr-com'>
   <actuator><motor joint='slide' ctrlrange='-10 10'/></actuator>
 </mujoco>"""
 
+IPOS_SENSOR_MODEL = """<mujoco model='unisim-test-mjwarp-device-dr-ipos-sensor'>
+  <option timestep='0.01'/>
+  <worldbody><body name='base' simple='false'><joint name='hinge' type='hinge' axis='0 0 1'/>
+    <geom type='box' size='0.05 0.05 0.05'/></body></worldbody>
+  <sensor><framelinvel name='base_linvel' objtype='body' objname='base'/></sensor>
+</mujoco>"""
+
 
 def _make_backend(
     tmp_path: Path,
@@ -39,6 +46,7 @@ def _make_backend(
     *,
     num_envs: int = 3,
     add_body_sensors: bool = False,
+    defer_tensor_validation: bool = False,
 ) -> MjwarpBackend:
     warp.init()
     if not bool(warp.get_device().is_cuda):
@@ -50,6 +58,7 @@ def _make_backend(
         num_envs=num_envs,
         sim_dt=0.01,
         add_body_sensors=add_body_sensors,
+        defer_tensor_validation=defer_tensor_validation,
     )
 
 
@@ -62,6 +71,88 @@ def _rows_qpos_qvel(backend: MjwarpBackend, rows: list[int]) -> tuple:
     )
 
 
+def _cpu_framelinvel_reference(
+    backend: MjwarpBackend,
+    model_path: Path,
+    body_ipos: np.ndarray,
+    qpos: float,
+    qvel: float,
+) -> np.ndarray:
+    model = backend._mujoco.MjModel.from_xml_path(str(model_path))
+    model.body_ipos[:] = body_ipos
+    data = backend._mujoco.MjData(model)
+    backend._mujoco.mj_setConst(model, data)
+    data.qpos[0] = qpos
+    data.qvel[0] = qvel
+    backend._mujoco.mj_forward(model, data)
+    return np.asarray(data.sensor("base_linvel").data, dtype=np.float32).copy()
+
+
+def _select_refresh_mode(
+    backend: MjwarpBackend, monkeypatch: pytest.MonkeyPatch, graphs: bool
+) -> tuple[list, list[dict]]:
+    """Run the derived-constant refresh through graphs or eagerly, and record both.
+
+    Returns ``(graph_launches, set_const_calls)``: every graph handed to
+    ``warp.capture_launch`` and the keyword arguments of every eager
+    ``mujoco_warp.set_const`` call.
+    """
+    if graphs and not backend._cuda_graph_enabled:
+        reason = backend._cuda_graph_disable_reason or "unknown reason"
+        pytest.skip(f"test requires mjwarp CUDA graphs; graphs disabled: {reason}")
+    graph_launches: list = []
+    capture_launch = backend._warp.capture_launch
+    monkeypatch.setattr(
+        backend._warp,
+        "capture_launch",
+        lambda graph, *args, **kwargs: (
+            graph_launches.append(graph),
+            capture_launch(graph, *args, **kwargs),
+        )[1],
+    )
+    set_const_calls: list[dict] = []
+    set_const = backend._mujoco_warp.set_const
+    monkeypatch.setattr(
+        backend._mujoco_warp,
+        "set_const",
+        lambda *args, **kwargs: (set_const_calls.append(kwargs), set_const(*args, **kwargs))[1],
+    )
+    if not graphs:
+        backend._cuda_graph_enabled = False
+    return graph_launches, set_const_calls
+
+
+def _launched_constant_graphs(
+    backend: MjwarpBackend, graph_launches: list
+) -> list[tuple[int, bool]]:
+    """Refresh variants whose backend-owned graph was handed to ``capture_launch``."""
+    return [key for key, graph in backend._set_const_graphs.items() if graph in graph_launches]
+
+
+def _assert_derived_constant_refresh(
+    backend: MjwarpBackend,
+    graphs: bool,
+    graph_launches: list,
+    set_const_calls: list[dict],
+    level: int,
+    *,
+    restore: bool = False,
+) -> None:
+    """Exactly the ``level`` refresh ran, through its graph or through one eager pass."""
+    if graphs:
+        assert _launched_constant_graphs(backend, graph_launches) == [(level, restore)]
+        assert set_const_calls == []
+        return
+    groups = backend._mujoco_warp.SetConstGroup
+    assert _launched_constant_graphs(backend, graph_launches) == []
+    assert set_const_calls == [
+        {
+            "groups": groups.ALL if level == 2 else groups.KIN0 | groups.INERT0,
+            "restore": restore,
+        }
+    ]
+
+
 def test_device_reset_randomization_capability_and_diagnostics(tmp_path: Path) -> None:
     backend = _make_backend(tmp_path)
     capabilities = backend.get_tensor_capabilities()
@@ -71,17 +162,12 @@ def test_device_reset_randomization_capability_and_diagnostics(tmp_path: Path) -
     backend.close()
 
 
+@pytest.mark.parametrize("graphs", [True, False], ids=["graph", "eager"])
 def test_device_payload_scatter_selected_rows_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, graphs: bool
 ) -> None:
     backend = _make_backend(tmp_path)
-    set_const_calls = []
-    set_const = backend._mujoco_warp.set_const
-    monkeypatch.setattr(
-        backend._mujoco_warp,
-        "set_const",
-        lambda *args, **kwargs: (set_const_calls.append(kwargs), set_const(*args, **kwargs))[1],
-    )
+    graph_launches, set_const_calls = _select_refresh_mode(backend, monkeypatch, graphs)
 
     rows, qpos, qvel = _rows_qpos_qvel(backend, [2, 0])
     nbody = backend._nbody
@@ -120,10 +206,11 @@ def test_device_payload_scatter_selected_rows_only(
     np.testing.assert_array_equal(gainprm[1], backend._dr_actuator_gainprm[1])
     np.testing.assert_array_equal(biasprm[1], backend._dr_actuator_biasprm[1])
 
-    # Mass/COM scatters refresh derived constants eagerly, skipping the
-    # redundant restore passes (the lazy full-width refresh and the next
-    # forward recompute derived Data state before any consumer reads it).
-    assert set_const_calls == [{"restore": False}]
+    # Mass/COM scatters refresh derived constants before the reset replay,
+    # skipping the redundant restore passes (the lazy full-width refresh and
+    # the next forward recompute derived Data state before any consumer reads
+    # it).  Active backend graphs replace the eager pass with one launch.
+    _assert_derived_constant_refresh(backend, graphs, graph_launches, set_const_calls, 2)
 
     # Scattered mirrors stay stale until a host read refreshes them.
     assert backend._dr_mirror_stale == {
@@ -374,8 +461,54 @@ def test_device_payload_skips_scratch_sensor_publication(
     assert published == []
     assert backend._tracked_body_state_dirty is False  # no tracked bodies configured
 
+    # The committed model rows stay nonuniform, so a later state-only reset
+    # must keep using the full-model refresh too.
     backend.set_state_tensor(*_rows_qpos_qvel(backend, [1]))
-    assert len(published) == 1
+    assert published == []
+    backend.close()
+
+
+def test_pure_state_reset_after_body_ipos_randomization_uses_live_model_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _make_backend(tmp_path, xml=IPOS_SENSOR_MODEL, num_envs=1024)
+    assert backend._can_use_reset_scratch(1)
+    body_ipos = np.zeros((backend._nbody, 3), dtype=np.float32)
+    body_ipos[1, 0] = 0.2
+    rows, qpos, qvel = _rows_qpos_qvel(backend, [1])
+    payload = TensorResetRandomizationPayload(
+        body_ipos=torch.as_tensor(body_ipos[None], device="cuda")
+    )
+    backend.set_state_tensor(rows, qpos, qvel, payload)
+
+    qpos[0, 0] = 0.35
+    qvel[0, 0] = 1.75
+    backend.set_state_tensor(rows, qpos, qvel)
+    expected = _cpu_framelinvel_reference(
+        backend, tmp_path / "model.xml", body_ipos, 0.35, 1.75
+    )
+    np.testing.assert_allclose(
+        backend.get_sensor_view("base_linvel")[1].cpu().numpy(), expected, atol=1e-6
+    )
+
+    mask = torch.zeros(backend._num_envs, dtype=torch.bool, device="cuda")
+    mask[1] = True
+    full_qpos = torch.zeros((backend._num_envs, 1), dtype=torch.float32, device="cuda")
+    full_qvel = torch.zeros_like(full_qpos)
+    full_qpos[1, 0] = -0.2
+    full_qvel[1, 0] = -2.5
+    monkeypatch.setattr(
+        backend,
+        "_publish_selected_tensor_reset_sensors",
+        lambda rows: pytest.fail("mask reset must not use selected-row scratch publication"),
+    )
+    backend.set_state_tensor_mask(mask, full_qpos, full_qvel)
+    expected = _cpu_framelinvel_reference(
+        backend, tmp_path / "model.xml", body_ipos, -0.2, -2.5
+    )
+    np.testing.assert_allclose(
+        backend.get_sensor_view("base_linvel")[1].cpu().numpy(), expected, atol=1e-6
+    )
     backend.close()
 
 
@@ -403,22 +536,12 @@ def test_device_payload_tracked_refresh_matches_host_reference(tmp_path: Path) -
     host.close()
 
 
+@pytest.mark.parametrize("graphs", [True, False], ids=["graph", "eager"])
 def test_device_payload_extended_scatter_fields(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, graphs: bool
 ) -> None:
     backend = _make_backend(tmp_path)
-    set_const_calls = []
-    set_const_0_calls = []
-    monkeypatch.setattr(
-        backend._mujoco_warp,
-        "set_const",
-        lambda *args, **kwargs: set_const_calls.append(kwargs),
-    )
-    monkeypatch.setattr(
-        backend._mujoco_warp,
-        "set_const_0",
-        lambda *args, **kwargs: set_const_0_calls.append(kwargs),
-    )
+    graph_launches, set_const_calls = _select_refresh_mode(backend, monkeypatch, graphs)
     rows, qpos, qvel = _rows_qpos_qvel(backend, [2, 0])
     ngeom = int(backend._cpu_model.ngeom)
     nv = backend._nv
@@ -454,10 +577,11 @@ def test_device_payload_extended_scatter_fields(
     )
     np.testing.assert_allclose(backend._device_model.dof_frictionloss.numpy()[[2, 0]], 0.1)
 
-    # refresh=0 fields skip every derived-constant pass, and each scattered
-    # field marks its host mirror stale.
+    # refresh=0 fields skip every derived-constant pass, whether it would
+    # replay a graph or launch eagerly, and each scattered field marks its
+    # host mirror stale.
+    assert _launched_constant_graphs(backend, graph_launches) == []
     assert set_const_calls == []
-    assert set_const_0_calls == []
     assert backend._dr_mirror_stale == {
         "gravity",
         "geom_solref",
@@ -474,27 +598,12 @@ def test_device_payload_extended_scatter_fields(
     backend.close()
 
 
-def test_device_payload_refresh_level_one_uses_set_const_0(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("graphs", [True, False], ids=["graph", "eager"])
+def test_device_payload_refresh_level_one_uses_qpos0_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, graphs: bool
 ) -> None:
     backend = _make_backend(tmp_path)
-    set_const_calls = []
-    set_const_0_calls = []
-    set_const = backend._mujoco_warp.set_const
-    set_const_0 = backend._mujoco_warp.set_const_0
-    monkeypatch.setattr(
-        backend._mujoco_warp,
-        "set_const",
-        lambda *args, **kwargs: (set_const_calls.append(kwargs), set_const(*args, **kwargs))[1],
-    )
-    monkeypatch.setattr(
-        backend._mujoco_warp,
-        "set_const_0",
-        lambda *args, **kwargs: (
-            set_const_0_calls.append(kwargs),
-            set_const_0(*args, **kwargs),
-        )[1],
-    )
+    graph_launches, set_const_calls = _select_refresh_mode(backend, monkeypatch, graphs)
     rows, qpos, qvel = _rows_qpos_qvel(backend, [1])
     payload = TensorResetRandomizationPayload(
         body_inertia=torch.full((1, backend._nbody, 3), 0.01, dtype=torch.float32, device="cuda"),
@@ -504,31 +613,27 @@ def test_device_payload_refresh_level_one_uses_set_const_0(
 
     np.testing.assert_allclose(backend._device_model.body_inertia.numpy()[1], 0.01)
     np.testing.assert_allclose(backend._device_model.dof_armature.numpy()[1], 0.05)
-    # Inertia/armature rows need only the qpos0-dependent refresh, still
+    # Inertia/armature rows need only the qpos0-dependent groups, still
     # skipping the redundant restore passes.
-    assert set_const_calls == []
-    assert set_const_0_calls == [{"restore": False}]
+    _assert_derived_constant_refresh(backend, graphs, graph_launches, set_const_calls, 1)
     assert "body_inertia" in backend._dr_mirror_stale
     assert "dof_armature" in backend._dr_mirror_stale
     backend.close()
 
 
-def test_device_payload_body_iquat_scatter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("graphs", [True, False], ids=["graph", "eager"])
+def test_device_payload_body_iquat_scatter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, graphs: bool
+) -> None:
     backend = _make_backend(tmp_path)
-    set_const_calls = []
-    set_const = backend._mujoco_warp.set_const
-    monkeypatch.setattr(
-        backend._mujoco_warp,
-        "set_const",
-        lambda *args, **kwargs: (set_const_calls.append(kwargs), set_const(*args, **kwargs))[1],
-    )
+    graph_launches, set_const_calls = _select_refresh_mode(backend, monkeypatch, graphs)
     rows, qpos, qvel = _rows_qpos_qvel(backend, [0])
     iquat = torch.zeros((1, backend._nbody, 4), dtype=torch.float32, device="cuda")
     iquat[..., 0] = 1.0
     backend.set_state_tensor(rows, qpos, qvel, TensorResetRandomizationPayload(body_iquat=iquat))
     np.testing.assert_allclose(backend._device_model.body_iquat.numpy()[0], iquat[0].cpu().numpy())
     # Inertial orientation is a refresh=2 field, with restore passes skipped.
-    assert set_const_calls == [{"restore": False}]
+    _assert_derived_constant_refresh(backend, graphs, graph_launches, set_const_calls, 2)
     assert "body_iquat" in backend._dr_mirror_stale
     backend.close()
 
@@ -617,4 +722,147 @@ def test_device_payload_rejects_non_unit_body_iquat(tmp_path: Path) -> None:
             rows, qpos, qvel, TensorResetRandomizationPayload(body_iquat=iquat)
         )
     assert not backend._dr_mirror_stale
+    backend.close()
+class _RecordingExecutionStream:
+    """Proxy for the backend execution stream that records ``wait_stream`` calls."""
+
+    def __init__(self, stream: torch.cuda.Stream) -> None:
+        self._stream = stream
+        self.wait_stream_calls: list[torch.cuda.Stream] = []
+
+    def wait_stream(self, stream: torch.cuda.Stream) -> None:
+        self.wait_stream_calls.append(stream)
+        self._stream.wait_stream(stream)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._stream, name)
+
+
+def _record_execution_stream(
+    backend: MjwarpBackend, monkeypatch: pytest.MonkeyPatch
+) -> _RecordingExecutionStream:
+    """Wrap ``_torch_execution_stream`` so its ``wait_stream`` calls are counted."""
+    execution_stream = backend._torch_execution_stream
+    device = backend._stable_tensor_field_view("qpos").device
+    recorder = _RecordingExecutionStream(execution_stream(device))
+    monkeypatch.setattr(backend, "_torch_execution_stream", lambda device: recorder)
+    return recorder
+
+
+def _count_stream_synchronize(monkeypatch: pytest.MonkeyPatch) -> list[torch.cuda.Stream]:
+    """Record every ``torch.cuda.Stream.synchronize`` call without failing."""
+    calls: list[torch.cuda.Stream] = []
+
+    def _recorded(self: torch.cuda.Stream) -> None:
+        calls.append(self)
+
+    monkeypatch.setattr(torch.cuda.Stream, "synchronize", _recorded)
+    return calls
+
+
+def _mask_qpos_qvel(backend: MjwarpBackend) -> tuple:
+    return (
+        torch.tensor([False, True, True], dtype=torch.bool, device="cuda"),
+        backend.get_state_views(("qpos",))["qpos"].clone(),
+        backend.get_state_views(("qvel",))["qvel"].clone(),
+    )
+
+
+@pytest.mark.parametrize("graphs", [True, False], ids=["graph", "eager"])
+def test_mask_reset_randomization_orders_streams_without_blocking_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, graphs: bool
+) -> None:
+    """Deferred mask resets must order scatter/refresh without a host sync.
+
+    Regression coverage for Motphys/UniLab#2623: the device payload scatter used
+    to drain the caller's Torch stream with ``torch.cuda.current_stream(device).
+    synchronize()`` on every reset; it must now enqueue a single cross-stream
+    event wait instead.
+    """
+    backend = _make_backend(tmp_path, defer_tensor_validation=True)
+    synchronize_calls = _count_stream_synchronize(monkeypatch)
+    recorder = _record_execution_stream(backend, monkeypatch)
+    graph_launches, set_const_calls = _select_refresh_mode(backend, monkeypatch, graphs)
+
+    mask, qpos, qvel = _mask_qpos_qvel(backend)
+    full_mass = torch.zeros_like(backend._model_torch_view("body_mass"))
+    full_mass[mask] = torch.tensor([[5.0, 7.0], [6.0, 8.0]], device="cuda")
+    before_mass = backend._device_model.body_mass.numpy().copy()
+    backend.set_state_tensor_mask(
+        mask, qpos, qvel, TensorResetRandomizationPayload(body_mass=full_mass)
+    )
+
+    assert synchronize_calls == []
+    assert len(recorder.wait_stream_calls) == 1
+    mass = backend._device_model.body_mass.numpy()
+    np.testing.assert_array_equal(mass[1], [5.0, 7.0])
+    np.testing.assert_array_equal(mass[2], [6.0, 8.0])
+    np.testing.assert_array_equal(mass[0], before_mass[0])
+    _assert_derived_constant_refresh(backend, graphs, graph_launches, set_const_calls, 2)
+    backend.close()
+
+
+@pytest.mark.parametrize("graphs", [True, False], ids=["graph", "eager"])
+def test_mask_reset_randomization_gain_only_skips_refresh_but_still_avoids_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, graphs: bool
+) -> None:
+    """Eager validation keeps its fused read; gain-only payloads skip the refresh."""
+    backend = _make_backend(tmp_path)
+    synchronize_calls = _count_stream_synchronize(monkeypatch)
+    recorder = _record_execution_stream(backend, monkeypatch)
+    graph_launches, set_const_calls = _select_refresh_mode(backend, monkeypatch, graphs)
+
+    mask, qpos, qvel = _mask_qpos_qvel(backend)
+    payload = TensorResetRandomizationPayload(
+        kp=torch.where(
+            mask[:, None],
+            torch.full((3, backend._nu), 11.0, device="cuda"),
+            backend._model_torch_view("actuator_gainprm")[:, :, 0],
+        ),
+        kd=torch.where(
+            mask[:, None],
+            torch.full((3, backend._nu), 0.5, device="cuda"),
+            -backend._model_torch_view("actuator_biasprm")[:, :, 2],
+        ),
+    )
+    backend.set_state_tensor_mask(mask, qpos, qvel, payload)
+
+    assert synchronize_calls == []
+    assert len(recorder.wait_stream_calls) == 1
+    assert _launched_constant_graphs(backend, graph_launches) == []
+    assert set_const_calls == []
+    gainprm = backend._device_model.actuator_gainprm.numpy()
+    biasprm = backend._device_model.actuator_biasprm.numpy()
+    np.testing.assert_allclose(gainprm[[1, 2], :, 0], 11.0)
+    np.testing.assert_allclose(biasprm[[1, 2], :, 1], -11.0)
+    np.testing.assert_allclose(biasprm[[1, 2], :, 2], -0.5)
+    np.testing.assert_array_equal(gainprm[0, :, 0], backend._dr_actuator_gainprm[0, :, 0])
+    backend.close()
+
+
+def test_mask_reset_randomization_under_external_capture_skips_stream_ordering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inside an external capture the shared bridged stream is the only ordering."""
+    from unisim.backend.graph_capture import ExternalGraphCapture
+
+    backend = _make_backend(tmp_path, defer_tensor_validation=True)
+    synchronize_calls = _count_stream_synchronize(monkeypatch)
+    recorder = _record_execution_stream(backend, monkeypatch)
+    capture = ExternalGraphCapture(torch_stream=None)
+    backend._external_capture = capture
+
+    mask, qpos, qvel = _mask_qpos_qvel(backend)
+    full_mass = torch.zeros_like(backend._model_torch_view("body_mass"))
+    full_mass[mask] = torch.tensor([[5.0, 7.0], [6.0, 8.0]], device="cuda")
+    backend.set_state_tensor_mask(
+        mask, qpos, qvel, TensorResetRandomizationPayload(body_mass=full_mass)
+    )
+
+    assert synchronize_calls == []
+    assert recorder.wait_stream_calls == []
+    assert "mjwarp.reset_randomization.mirrors" in capture.host_transition_names
+    mass = backend._device_model.body_mass.numpy()
+    np.testing.assert_array_equal(mass[1], [5.0, 7.0])
+    np.testing.assert_array_equal(mass[2], [6.0, 8.0])
     backend.close()

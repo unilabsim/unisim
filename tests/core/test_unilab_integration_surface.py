@@ -22,6 +22,8 @@ UNILAB_STABLE_MODULES = (
     "unisim.backend.mjwarp.runtime",
     "unisim.backend.playback",
     "unisim.backend.mujoco.playback",
+    "unisim.visualization.mujoco_geom",
+    "unisim.visualization.debug_primitives",
 )
 
 UNILAB_STABLE_SYMBOLS = {
@@ -34,6 +36,14 @@ UNILAB_STABLE_SYMBOLS = {
     "unisim.backend.mjwarp.runtime": ("bind_mjwarp_process_device",),
     "unisim.backend.playback": ("write_playback_video",),
     "unisim.backend.mujoco.playback": ("resolve_render_play_model_files",),
+    "unisim.visualization.mujoco_geom": (
+        "geom_mesh",
+    ),
+    "unisim.visualization.debug_primitives": (
+        "append_debug_primitives",
+        "quat_from_z_axis",
+        "segment_arrow",
+    ),
 }
 
 ENGINE_SDK_ROOTS = (

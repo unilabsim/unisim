@@ -12,6 +12,7 @@ from typing import Any, Optional, cast
 import mjbatch
 import mujoco
 import numpy as np
+from mjbatch import RecomputeLevel
 from mjbatch._bindings import Batch as _RawMjBatch
 from mjbatch.variants import VariantPack
 
@@ -59,6 +60,7 @@ from unisim.entity_state import (
     prepare_scene_reset,
     rotate_vector,
     row_columns,
+    selected_state_rows,
 )
 from unisim.inspection import (
     ConfigurationField,
@@ -86,6 +88,7 @@ from ..base import (
     PublicStateWidths,
     RootStateLayout,
     SelectedResetPublication,
+    SensorCategory,
     SimBackend,
     TensorDataPlane,
     TensorExecution,
@@ -105,6 +108,7 @@ from ..ray_scene import (
 from ..reset_impact import bind_reset_impacts
 from ..scene_cleanup import remove_temporary_file
 from .playback import run_mujoco_playback
+from .sensor_metadata import classify_mujoco_sensor
 from .state_commit import MocapWrite, ModelWrite, StateCommitPlan, selected_rows, state_values
 
 _MUJOCO_RESET_TERMS = frozenset(
@@ -808,6 +812,7 @@ class MuJoCoBackend(SimBackend):
             None if position_actuator_gains is None else dict(position_actuator_gains)
         )
         self._tracked_sensor_copyout_range: tuple[int, int] | None = None
+        self._native_sensor_view: np.ndarray | None = None
         self._tracked_sensor_slices: tuple[slice, ...] = ()
         self._tracked_sensor_ranges: tuple[int, ...] = ()
         self._native_tracked_sensor_refresh = False
@@ -829,6 +834,9 @@ class MuJoCoBackend(SimBackend):
         )
 
         self._pool: mjbatch.Batch | None = None
+        # Model fields whose write makes a commit recompute derived constants,
+        # classified by the executor when the pool is materialized.
+        self._set_const_fields: frozenset[str] | None = None
         if scene.fixed_variant_plan is not None:
             # Complete variant sources are the authoritative cold-path inputs;
             # do not compile and initialize a canonical scene merely to discard it.
@@ -1515,21 +1523,29 @@ class MuJoCoBackend(SimBackend):
             )
         )
 
-    def _commit_state(self, plan: StateCommitPlan) -> None:
-        """The only native state reset/write/forward path for both reset intents."""
+    def _commit_state(self, plan: StateCommitPlan) -> float:
+        """The only native state reset/write/forward path for both reset intents.
+
+        Returns the seconds spent uploading the plan's model fields and
+        recomputing the constants they change, 0.0 for a commit without any.
+        """
         self._require_entity_healthy()
         pool = self._pool
         if pool is None:
             raise RuntimeError("state commit requires a materialized MuJoCo backend")
         rows = plan.rows
         if not rows.size:
-            return
+            return 0.0
         native_rows = np.sort(rows)
         try:
             if plan.reset_world:
                 # Reset first so mjbatch's write-diff detector compares the
                 # overlay with reset defaults, including same-value uploads.
-                pool.reset(native_rows)
+                # This commit writes state and forwards once below, so the
+                # reset's own forward is skipped: nothing reads a derived view
+                # in between, and that forward only warmed the solver start of
+                # the second one.
+                pool.reset(native_rows, forward=False)
                 # Explicitly clear persistent bindings as well: unsent dirty
                 # views can otherwise resurrect their pre-reset values during
                 # forward's CopyIn after mj_resetData cleared native storage.
@@ -1539,14 +1555,18 @@ class MuJoCoBackend(SimBackend):
                 self._xfrc_view[rows] = 0
                 self._warm_view[rows] = 0
                 self._entity_qfrc_view[rows] = 0
-            for write in plan.model_writes:
-                target = pool.expand(write.field)
-                if write.column is None:
-                    target[rows] = write.values
-                else:
-                    target[rows, :, write.column] = write.values
+            model_update = 0.0
             if plan.model_writes:
-                pool.set_const(native_rows)
+                model_update_started = time.perf_counter()
+                for write in plan.model_writes:
+                    target = pool.expand(write.field)
+                    if write.column is None:
+                        target[rows] = write.values
+                    else:
+                        target[rows, :, write.column] = write.values
+                if self._needs_set_const(plan.model_writes):
+                    pool.set_const(native_rows)
+                model_update = time.perf_counter() - model_update_started
             self._qpos_view[row_columns(rows, plan.qpos_columns)] = plan.qpos
             self._qvel_view[row_columns(rows, plan.qvel_columns)] = plan.qvel
             for mocap_write in plan.mocap:
@@ -1574,10 +1594,26 @@ class MuJoCoBackend(SimBackend):
             pending = self._pending_xfrc_applied.reshape(self._num_envs, self._model.nbody, 6)
             pending[row_columns(rows, plan.force_body_clear)] = 0
             pool.forward(native_rows)
+            self._sync_sensor_mirror()
             self._tracked_body_state_dirty[rows] = False
         except BaseException:
             self._entity_faulted = True
             raise
+        return model_update
+
+    def _needs_set_const(self, writes: tuple[ModelWrite, ...]) -> bool:
+        """Whether model writes change a constant ``mj_setConst`` derives.
+
+        Mass, center of mass, inertia and geometry size do. Friction, solver
+        parameters, damping and actuator gains do not, yet the executor
+        recomputes every group that any expanded field of the batch feeds, so a
+        commit of theirs alone skips the call. The executor classifies each
+        model field; unclassified ones are recomputed.
+        """
+        if not writes:
+            return False
+        fields = self._set_const_fields
+        return fields is None or any(write.field in fields for write in writes)
 
     def cleanup_scene_assets(self) -> None:
         super().cleanup_scene_assets()
@@ -1712,7 +1748,12 @@ class MuJoCoBackend(SimBackend):
         self._qvel_view = qvel
         # Fresh batches start with zero act; no host upload exists for it.
         self._act_view = batch.bind("act", dtype)
-        self._ctrl_view = batch.bind("ctrl", dtype)
+        # mjbatch 0.3.3's callback-driven step (the pre-step control hook and
+        # the substep sensor copyout) re-binds ctrl natively for the live
+        # callback views and rejects a float32 binding, so ctrl is bound in
+        # the native dtype; the one public snapshot casts back to the
+        # configured dtype.
+        self._ctrl_view = batch.bind("ctrl")
         self._entity_qfrc_view = batch.bind("qfrc_applied")
         if self._entity_layout is not None:
             self._act_view[:] = self._entity_defaults["act"]
@@ -1725,9 +1766,12 @@ class MuJoCoBackend(SimBackend):
         # Staging parity: the wrench and warmstart reach the sim unrounded.
         self._xfrc_view = batch.bind("xfrc_applied")
         self._warm_view = batch.bind("qacc_warmstart")
-        sensordata = batch.bind("sensordata", dtype)
-        sensordata[:] = self._sensor_data
-        self._sensor_data = sensordata
+        # sensordata carries the same native-binding requirement (the substep
+        # copyout and refresh_sensor_ranges write the bound view), so public
+        # reads stay on a mirror in the configured dtype that
+        # ``_sync_sensor_mirror`` refreshes after every executor call.
+        self._native_sensor_view = batch.bind("sensordata")
+        self._sensor_data = np.asarray(self._native_sensor_view, dtype=dtype)
         self._site_body_pos_w = batch.bind("xpos")
         self._site_body_quat_w = batch.bind("xquat")
         self._rebuild_derived_views()
@@ -1737,6 +1781,7 @@ class MuJoCoBackend(SimBackend):
         if self._tracked_sensor_slices:
             self._kinematics_scratch_data = mujoco.MjData(self._model)
         batch.forward()
+        self._sync_sensor_mirror()
         self._tracked_body_state_dirty.fill(False)
 
     def _load_base_model(self) -> mujoco.MjModel:
@@ -2353,7 +2398,7 @@ class MuJoCoBackend(SimBackend):
             result["qvel"] = self._qvel_view.copy()
         if "ctrl" in requested:
             result["ctrl"] = (
-                self._ctrl_view.copy()
+                np.array(self._ctrl_view, dtype=self._np_dtype, copy=True)
                 if self._pool is not None
                 else self._entity_defaults["ctrl"].copy()
                 if self._entity_layout is not None
@@ -2830,6 +2875,7 @@ class MuJoCoBackend(SimBackend):
 
         t0 = time.perf_counter()
         self._pool.step(nstep=nsteps)  # type: ignore[union-attr]
+        self._sync_sensor_mirror()
         physics_ms = (time.perf_counter() - t0) * 1000.0
         self._pending_xfrc_applied.fill(0.0)
         self._tracked_body_state_dirty.fill(bool(self._tracked_sensor_slices))
@@ -2904,6 +2950,7 @@ class MuJoCoBackend(SimBackend):
                 callback=_callback,
                 substep_sensor_copyout=sensor_copyout,
             )
+            self._sync_sensor_mirror()
         finally:
             self._pre_step_control_active = False
             self._tracked_body_state_dirty.fill(bool(self._tracked_sensor_slices))
@@ -2999,7 +3046,7 @@ class MuJoCoBackend(SimBackend):
             return {"timing": timing}
         timing["set_state_qpos_convert_ms"] = (time.perf_counter() - outer_t0) * 1000.0
         start = time.perf_counter()
-        self._commit_state(
+        model_update = self._commit_state(
             StateCommitPlan(
                 rows=rows,
                 qpos=positions,
@@ -3012,6 +3059,7 @@ class MuJoCoBackend(SimBackend):
             )
         )
         timing["set_state_pool_reset_ms"] = (time.perf_counter() - start) * 1000.0
+        timing["set_state_reset_rand_ms"] = model_update * 1000.0
         return {"timing": timing}
 
     def set_state_tensor(
@@ -3333,6 +3381,11 @@ class MuJoCoBackend(SimBackend):
         try:
             self._pool = self._build_pool()
             self._bind_views(self._pool)
+            self._set_const_fields = frozenset(
+                name
+                for name, spec in self._pool.model_field_specs().items()
+                if spec.recompute != RecomputeLevel.NONE
+            )
         except BaseException:
             if self._entity_layout is not None:
                 self._entity_faulted = True
@@ -3493,7 +3546,19 @@ class MuJoCoBackend(SimBackend):
         self._warm_view[active_rows] = 0.0
         # active_rows comes from flatnonzero: sorted and unique, as required.
         self._pool.forward(ids=active_rows)
+        self._sync_sensor_mirror()
         self._tracked_body_state_dirty[active_rows] = False
+
+    def _sync_sensor_mirror(self) -> None:
+        """Refresh the public sensor mirror from the native bound sensordata view.
+
+        mjbatch 0.3.3 writes the bound sensordata view in the native dtype
+        (per-call copy-out, substep copyout, and ``refresh_sensor_ranges``);
+        the configured-dtype mirror that backs the public sensor views is
+        re-synced after every executor call that can touch sensordata.
+        """
+        if self._native_sensor_view is not None:
+            self._sensor_data[:] = self._native_sensor_view
 
     def _sync_tracked_body_state(self, env_ids: np.ndarray | None = None) -> None:
         """Refresh tracked-body kinematics on the first read after a step.
@@ -3519,6 +3584,7 @@ class MuJoCoBackend(SimBackend):
             self._pool.refresh_sensor_ranges(  # type: ignore[union-attr]
                 rows, self._tracked_sensor_ranges
             )
+            self._sync_sensor_mirror()
             self._tracked_body_state_dirty[rows] = False
             return
 
@@ -3824,8 +3890,43 @@ class MuJoCoBackend(SimBackend):
     # Sensors                                                            #
     # ------------------------------------------------------------------ #
 
+    def refresh_sensors(self, rows: Sequence[int] | np.ndarray | None = None) -> None:
+        """Run a complete selected-row forward without advancing simulation time."""
+        self._require_entity_healthy()
+        if self._pre_step_control_active:
+            raise RuntimeError("MuJoCo refresh_sensors cannot run inside a pre-step callback")
+        pool = self._pool
+        if pool is None:
+            raise RuntimeError("MuJoCo sensor refresh requires a materialized backend")
+        selected = selected_state_rows(rows, self._num_envs)
+        if not selected.size:
+            return
+        native_rows = np.sort(selected)
+        try:
+            pool.forward(ids=native_rows)
+            self._sync_sensor_mirror()
+            self._tracked_body_state_dirty[selected] = False
+        except BaseException:
+            self._entity_faulted = True
+            raise
+
+    def get_sensor_names(self) -> tuple[str, ...]:
+        """Return every public named sensor in lexicographic order, matching MJWarp."""
+        return tuple(sorted(self._sensor_views))
+
+    def _get_sensor_category(self, name: str) -> SensorCategory:
+        sensor_id = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_SENSOR, name)
+        if sensor_id < 0:
+            raise KeyError(f"Unknown MuJoCo sensor {name!r}")
+        sensor_type = mujoco.mjtSensor(int(self._model.sensor_type[sensor_id]))
+        return classify_mujoco_sensor(sensor_type.name)
+
+    def _get_sensor_shape(self, name: str) -> tuple[int, ...]:
+        return tuple(self._host_read_sensor(name).shape)
+
     def _host_read_sensor(self, name: str) -> np.ndarray:
         self._require_entity_healthy()
+        self._sync_tracked_body_state()
         try:
             return self._sensor_views[name]
         except KeyError as exc:
@@ -3836,13 +3937,16 @@ class MuJoCoBackend(SimBackend):
 
     def _host_read_sensor_rows(self, name: str, env_ids: np.ndarray) -> np.ndarray:
         self._require_entity_healthy()
-        return self._sensor_views[name][np.asarray(env_ids, dtype=np.intp)]
+        rows = np.asarray(env_ids, dtype=np.intp)
+        self._sync_tracked_body_state(rows)
+        return self._sensor_views[name][rows]
 
     def _host_read_sensor_batch(self, names: Sequence[str]) -> np.ndarray:
         self._require_entity_healthy()
         sensor_names = tuple(names)
         if not sensor_names:
             return np.empty((self._num_envs, 0), dtype=self._np_dtype)
+        self._sync_tracked_body_state()
         values = [self._sensor_views[name].reshape(self._num_envs, -1) for name in sensor_names]
         return np.concatenate(values, axis=1)
 
@@ -3858,6 +3962,7 @@ class MuJoCoBackend(SimBackend):
 
         def read() -> np.ndarray:
             self._require_entity_healthy()
+            self._sync_tracked_body_state()
             views = tuple(
                 self._sensor_views[name].reshape(self._num_envs, -1) for name in sensor_names
             )

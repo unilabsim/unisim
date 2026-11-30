@@ -164,6 +164,11 @@ def _create_backend(
         mjwarp_validate_tensor_finite, bool
     ):
         raise TypeError("mjwarp_validate_tensor_finite must be bool or None")
+    mjwarp_defer_tensor_validation = kwargs.pop("mjwarp_defer_tensor_validation", None)
+    if mjwarp_defer_tensor_validation is not None and not isinstance(
+        mjwarp_defer_tensor_validation, bool
+    ):
+        raise TypeError("mjwarp_defer_tensor_validation must be bool or None")
     newton_device = kwargs.pop("newton_device", None)
     newton_nconmax = kwargs.pop("newton_nconmax", None)
     newton_njmax = kwargs.pop("newton_njmax", None)
@@ -258,6 +263,27 @@ def _create_backend(
         if cpu_ids is not None:
             kwargs["cpu_ids"] = cpu_ids
         return MotrixBackend(cast(SceneCfg, scene), num_envs, sim_dt, **kwargs)
+    if backend_type == "motrix_gpu":
+        from .backend.motrix_gpu.backend import MotrixGpuBackend
+
+        kwargs.pop("add_body_sensors", None)
+        if motrix_max_iterations is not None:
+            kwargs["max_iterations"] = motrix_max_iterations
+        if position_actuator_gains is not None:
+            raise ValueError(
+                "motrix_gpu imports the MJCF position-actuator gains directly; "
+                "position_actuator_gains has no MotrixSim GPU equivalent."
+            )
+        _warn_ignored_mujoco_options(
+            "motrix_gpu",
+            post_step_forward_sensor=post_step_forward_sensor,
+            iterations=iterations,
+            chunk_size=chunk_size,
+            adaptive_chunk_size=adaptive_chunk_size,
+            cpu_ids=cpu_ids,
+            bench_nsteps=bench_nsteps,
+        )
+        return MotrixGpuBackend(cast(SceneCfg, scene), num_envs, sim_dt, **kwargs)
     if backend_type == "drake":
         from .backend.drake.backend import DrakeBackend
 
@@ -303,6 +329,8 @@ def _create_backend(
         # ``None`` keeps the adapter default (blocking hot-path finite checks).
         if mjwarp_validate_tensor_finite is not None:
             kwargs["validate_tensor_finite"] = mjwarp_validate_tensor_finite
+        if mjwarp_defer_tensor_validation is not None:
+            kwargs["defer_tensor_validation"] = mjwarp_defer_tensor_validation
         return MjwarpBackend(cast(SceneCfg, scene), num_envs, sim_dt, **kwargs)
     if backend_type == "newton":
         from .backend.newton.backend import NewtonBackend

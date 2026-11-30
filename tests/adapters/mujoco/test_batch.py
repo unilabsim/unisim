@@ -584,6 +584,122 @@ def test_set_state_dr_roundtrip(backend: MuJoCoBackend) -> None:
     np.testing.assert_allclose(pool.expand("gravity")[ids], payload.gravity, rtol=1e-12)
 
 
+def _record_native_calls(pool, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, np.ndarray]]:
+    """Log the executor calls a commit makes, each with the rows it was given."""
+    calls: list[tuple[str, np.ndarray]] = []
+    for name in ("reset", "set_const", "forward"):
+        native = getattr(pool, name)
+
+        def recorded(ids, _native=native, _name=name, **kwargs):
+            calls.append((_name, np.array(ids, copy=True)))
+            return _native(ids, **kwargs)
+
+        monkeypatch.setattr(pool, name, recorded)
+    return calls
+
+
+def test_set_state_recomputes_constants_only_for_terms_a_constant_reads(
+    backend: MuJoCoBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = backend._pool
+    model = backend.model
+    calls = _record_native_calls(pool, monkeypatch)
+    ids = np.array([3, 1])
+    n = len(ids)
+    qpos = np.broadcast_to(backend.get_default_qpos(), (n, backend.nq))
+    qvel = np.zeros((n, backend.nv))
+    friction = backend.get_geom_friction()
+
+    # No constant derives from friction, damping or actuator gains: the commit
+    # writes them and forwards, and the executor recomputes nothing.
+    result = backend._host_set_state(
+        ids,
+        qpos,
+        qvel,
+        randomization=_reset_payload(
+            geom_friction=np.broadcast_to(friction, (n, model.ngeom, 3)) * 1.5,
+            dof_damping=np.broadcast_to(model.dof_damping, (n, backend.nv)) * 1.1,
+            kp=np.broadcast_to(backend.get_actuator_gains()[0], (n, model.nu)) * 1.2,
+        ),
+    )
+    np.testing.assert_allclose(
+        pool.expand("geom_friction")[ids], np.broadcast_to(friction, (n, model.ngeom, 3)) * 1.5,
+        rtol=1e-12,
+    )
+    assert [name for name, _ in calls] == ["reset", "forward"]
+    np.testing.assert_array_equal(calls[0][1], [1, 3])
+    assert result["timing"]["set_state_reset_rand_ms"] >= 0.0
+
+    # Mass reaches the derived constants: one recompute, on the same sorted
+    # rows, between the reset and the forward.
+    base = backend._base_body_id
+    before = pool.expand("body_subtreemass")[ids, base].copy()
+    calls.clear()
+    result = backend._host_set_state(
+        ids, qpos, qvel, randomization=_reset_payload(base_mass_delta=np.array([1.0, 2.0]))
+    )
+    assert [name for name, _ in calls] == ["reset", "set_const", "forward"]
+    np.testing.assert_array_equal(calls[1][1], [1, 3])
+    np.testing.assert_allclose(
+        pool.expand("body_subtreemass")[ids, base] - before, [1.0, 2.0], rtol=1e-12
+    )
+    assert result["timing"]["set_state_reset_rand_ms"] > 0.0
+
+
+def test_set_state_without_recompute_keeps_the_rows_derived_constants(
+    backend: MuJoCoBackend,
+) -> None:
+    pool = backend._pool
+    model = backend.model
+    ids = np.array([1, 3])
+    qpos = np.broadcast_to(backend.get_default_qpos(), (len(ids), backend.nq))
+    qvel = np.zeros((len(ids), backend.nv))
+    backend._host_set_state(
+        ids, qpos, qvel, randomization=_reset_payload(base_mass_delta=np.array([1.0, 2.0]))
+    )
+    base = backend._base_body_id
+    subtree = pool.expand("body_subtreemass")[ids].copy()
+    assert np.all(subtree[:, base] != model.body_subtreemass[base])
+
+    friction = backend.get_geom_friction()
+    backend._host_set_state(
+        ids,
+        qpos,
+        qvel,
+        randomization=_reset_payload(
+            geom_friction=np.broadcast_to(friction, (len(ids), model.ngeom, 3)) * 0.5
+        ),
+    )
+    np.testing.assert_array_equal(pool.expand("body_subtreemass")[ids], subtree)
+    # A commit without model writes reports no model-update time.
+    result = backend._host_set_state(ids, qpos, qvel)
+    assert result["timing"]["set_state_reset_rand_ms"] == 0.0
+
+
+def test_set_state_tensor_mask_reports_the_model_update_time(backend: MuJoCoBackend) -> None:
+    torch = pytest.importorskip("torch")
+    ids = np.array([1, 3])
+    mask = torch.zeros(backend.num_envs, dtype=torch.bool)
+    mask[torch.from_numpy(ids.astype(np.int64))] = True
+    qpos = torch.from_numpy(
+        np.ascontiguousarray(
+            np.broadcast_to(backend.get_default_qpos(), (backend.num_envs, backend.nq)),
+            dtype=np.float32,
+        )
+    )
+    qvel = torch.zeros((backend.num_envs, backend.nv), dtype=torch.float32)
+    delta = np.zeros(backend.num_envs)
+    delta[ids] = [1.0, 2.0]
+    result = backend.set_state_tensor_mask(
+        mask,
+        qpos,
+        qvel,
+        TensorResetRandomizationPayload(base_mass_delta=torch.from_numpy(delta)),
+    )
+    assert result is not None
+    assert result["timing"]["set_state_tensor_model_update_ms"] > 0.0
+
+
 def test_set_state_empty_indices_returns_timing(backend: MuJoCoBackend) -> None:
     result = backend._host_set_state(
         np.array([], dtype=np.int32), np.zeros((0, backend.nq)), np.zeros((0, backend.nv))
@@ -1185,6 +1301,72 @@ def test_body_state_matches_final_state_after_step(
         np.testing.assert_allclose(
             backend._host_get_body_ang_vel_w(bodies)[0], expected_vel[:, :3], rtol=0, atol=1e-10
         )
+
+
+@pytest.mark.parametrize("reader", ["single", "rows", "batch", "bound", "tensor"])
+def test_tracked_sensor_reads_match_final_state_after_step(
+    tmp_path: Path, reader: str
+) -> None:
+    backend = MuJoCoBackend(
+        SceneCfg(model_file=_write(tmp_path, _issue90_model("Euler"))),
+        num_envs=3,
+        sim_dt=1 / 120,
+        base_name="root",
+        add_body_sensors=True,
+        tracked_body_names=("root",),
+        np_dtype=np.float64,
+    )
+    backend.materialize()
+    bound = (
+        backend.bind_sensor_data(("track_pos_w_root", "track_linvel_w_root"))
+        if reader == "bound"
+        else None
+    )
+    qpos, qvel = _episode_start_state(backend)
+    qvel[:, 0] = 1.0
+    backend._host_set_state(np.arange(3, dtype=np.int32), qpos, qvel)
+    backend._host_step(np.zeros((3, backend.num_actuators)), nsteps=4)
+
+    rows = np.array([2, 0], dtype=np.int32)
+    if reader == "single":
+        actual_pos = backend._host_read_sensor("track_pos_w_root")
+        actual_lin_vel = backend._host_read_sensor("track_linvel_w_root")
+    elif reader == "rows":
+        actual_pos = backend._host_read_sensor_rows("track_pos_w_root", rows)
+        actual_lin_vel = backend._host_read_sensor_rows("track_linvel_w_root", rows)
+    elif reader == "batch":
+        actual = backend._host_read_sensor_batch(("track_pos_w_root", "track_linvel_w_root"))
+        actual_pos, actual_lin_vel = actual[:, :3], actual[:, 3:]
+    elif reader == "bound":
+        assert bound is not None
+        actual = bound.read()
+        actual_pos, actual_lin_vel = actual[:, :3], actual[:, 3:]
+    else:
+        pytest.importorskip("torch")
+        actual_pos = backend.get_sensor_view("track_pos_w_root", device="cpu").numpy()
+        actual_lin_vel = backend.get_sensor_view("track_linvel_w_root", device="cpu").numpy()
+
+    state = backend._host_get_state(("qpos", "qvel"))
+    expected_pos = np.empty((3, 3), dtype=np.float64)
+    expected_lin_vel = np.empty((3, 3), dtype=np.float64)
+    reference = mujoco.MjData(backend.model)
+    root_id = mujoco.mj_name2id(backend.model, mujoco.mjtObj.mjOBJ_BODY, "root")
+    velocity = np.zeros(6, dtype=np.float64)
+    for env in range(3):
+        reference.qpos[:] = state["qpos"][env]
+        reference.qvel[:] = state["qvel"][env]
+        mujoco.mj_forward(backend.model, reference)
+        mujoco.mj_objectVelocity(
+            backend.model, reference, mujoco.mjtObj.mjOBJ_XBODY, root_id, velocity, False
+        )
+        expected_pos[env] = reference.xpos[root_id]
+        expected_lin_vel[env] = velocity[3:]
+
+    if reader == "rows":
+        expected_pos = expected_pos[rows]
+        expected_lin_vel = expected_lin_vel[rows]
+    np.testing.assert_allclose(actual_pos, expected_pos, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(actual_lin_vel, expected_lin_vel, rtol=0, atol=1e-10)
 
 
 def test_body_state_refresh_preserves_last_substep_force_sensor(tmp_path: Path) -> None:

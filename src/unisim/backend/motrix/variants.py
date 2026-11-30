@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,11 @@ from unisim.dr.types import FixedVariantLayout
 from unisim.scene import SceneCfg
 
 from ..mjcf_layout import extract_mjcf_joint_layout
-from .scene import materialize_scene_with_full_sensor_inventory
+from .reset_writes import MotrixResetWriteProgram
+from .scene import (
+    _read_joint_actuator_force_sensor,
+    materialize_scene_with_full_sensor_inventory,
+)
 
 
 @dataclass
@@ -25,11 +30,14 @@ class MotrixWholeModelRuntime:
     data: Any
     sensor_names: tuple[str, ...]
     sensor_signatures: tuple[tuple[str, str, str], ...]
+    sensor_categories: Mapping[str, str] | None
     frame_quat_sensor_names: frozenset[str]
     found_contact_geom_pairs: dict[str, tuple[int, int]]
     body: Any
     body_link: Any
     position_actuators: tuple[Any, ...]
+    world: Any = None
+    joint_actuator_force_sensors: Mapping[str, tuple[Any, ...]] = field(default_factory=dict)
     default_public_qpos: np.ndarray | None = None
     default_public_qvel: np.ndarray | None = None
     default_native_qpos: np.ndarray | None = None
@@ -40,8 +48,14 @@ class MotrixWholeModelRuntime:
     default_actuator_kd: np.ndarray | None = None
     default_gravity: np.ndarray | None = None
     default_geom_sizes: np.ndarray | None = None
+    default_dof_armature: np.ndarray | None = None
+    default_dof_frictionloss: np.ndarray | None = None
+    default_body_inertia: np.ndarray | None = None
+    default_body_iquat: np.ndarray | None = None
+    reset_write_program: MotrixResetWriteProgram | None = None
     links_by_id: dict[int, Any] = field(default_factory=dict)
     geoms_by_id: dict[int, Any] = field(default_factory=dict)
+    joints_by_native_dof: dict[int, Any] = field(default_factory=dict)
 
     def local_rows(self, public_rows: np.ndarray) -> np.ndarray:
         return np.searchsorted(self.rows, public_rows)
@@ -162,7 +176,7 @@ def materialize_whole_model_variants(
     sim_dt: float,
     base_name: str,
     add_body_sensors: bool,
-    max_iterations: int,
+    max_iterations: int | None,
 ) -> tuple[MotrixWholeModelRuntime, ...]:
     """Load and audit every source, then bind runtimes for the assigned variants."""
     import motrixsim as mtx
@@ -189,14 +203,15 @@ def materialize_whole_model_variants(
 
     for variant, descriptor in enumerate(plan.variants):
         source = str(Path(descriptor.model_file).resolve())
-        model, inventory = materialize_scene_with_full_sensor_inventory(
+        model, inventory, world = materialize_scene_with_full_sensor_inventory(
             model_file=source,
             fragment_files=scene.fragment_files,
             add_body_sensors=add_body_sensors,
             base_name=base_name,
         )
         model.options.timestep = float(sim_dt)
-        model.options.max_iterations = int(max_iterations)
+        if max_iterations is not None:
+            model.options.max_iterations = int(max_iterations)
         signature = _layout_signature(model)
         joint_layout = extract_mjcf_joint_layout(source)
         if canonical_signature is None:
@@ -232,12 +247,17 @@ def materialize_whole_model_variants(
 
         rows = np.flatnonzero(assignment == variant).astype(np.intp, copy=False)
         data = mtx.SceneData(model, batch=[int(rows.size) if variant in used else 1])
-        expected_dimensions = {
-            name: int(np.asarray(model.get_sensor_value(name, data)).shape[-1])
-            for name in inventory.names
-        }
+        def read_sensor(name: str) -> np.ndarray:
+            sources = inventory.joint_actuator_force_sensors.get(name)
+            return np.asarray(
+                model.get_sensor_value(name, data)
+                if sources is None
+                else _read_joint_actuator_force_sensor(model, data, sources)
+            )
+
+        expected_dimensions = {name: int(read_sensor(name).shape[-1]) for name in inventory.names}
         for name, width in expected_dimensions.items():
-            values = np.asarray(model.get_sensor_value(name, data))
+            values = read_sensor(name)
             if values.ndim != 2 or values.shape != (int(data.dof_pos.shape[0]), width):
                 raise RuntimeError(
                     f"Motrix fixed variant source {source!r} sensor {name!r} "
@@ -250,8 +270,13 @@ def materialize_whole_model_variants(
         for identity in inventory.contact_identities:
             if not identity.reports_found:
                 continue
-            geom1 = model.get_geom_index(identity.geom1)
-            geom2 = model.get_geom_index(identity.geom2)
+            if identity.match_variant != "geom_pair":
+                raise NotImplementedError(
+                    f"Motrix whole-MJCF fixed variants support only geom-pair contact "
+                    f"filters; sensor {identity.name!r} uses {identity.match_variant!r}"
+                )
+            geom1 = model.get_geom_index(identity.value[0])
+            geom2 = model.get_geom_index(identity.value[1])
             if geom1 is None or geom2 is None:
                 raise RuntimeError(
                     f"Motrix fixed variant source {source!r} contact sensor "
@@ -272,6 +297,7 @@ def materialize_whole_model_variants(
                 data=data,
                 sensor_names=inventory.names,
                 sensor_signatures=inventory.signatures,
+                sensor_categories=dict(inventory.categories or {}),
                 frame_quat_sensor_names=frozenset(
                     identity.name
                     for identity in inventory.frame_identities
@@ -283,8 +309,15 @@ def materialize_whole_model_variants(
                 position_actuators=tuple(
                     actuator for actuator in model.actuators if actuator.typ == "position"
                 ),
+                world=world,
+                joint_actuator_force_sensors=inventory.joint_actuator_force_sensors,
                 links_by_id={int(link.index): link for link in model.links},
                 geoms_by_id={int(geom.index): geom for geom in model.geoms},
+                joints_by_native_dof={
+                    int(joint.dof_vel_index): joint
+                    for joint in model.joints
+                    if int(getattr(joint, "num_dof_vel", 1)) == 1
+                },
             )
         )
 
