@@ -183,9 +183,11 @@ def test_positive_kd_payload_preserves_mujoco_position_actuator_sign(backend) ->
 
     device_gain = backend._device_model.actuator_gainprm.numpy()
     device_bias = backend._device_model.actuator_biasprm.numpy()
-    np.testing.assert_allclose(device_gain[1, :, 0], requested_kp[0])
-    np.testing.assert_allclose(device_bias[1, :, 1], -requested_kp[0])
-    np.testing.assert_allclose(device_bias[1, :, 2], -requested_kd[0])
+    np.testing.assert_array_equal(device_gain[1, 0], backend._cpu_model.actuator_gainprm[0])
+    np.testing.assert_array_equal(device_bias[1, 0], backend._cpu_model.actuator_biasprm[0])
+    np.testing.assert_allclose(device_gain[1, 1, 0], requested_kp[0, 1])
+    np.testing.assert_allclose(device_bias[1, 1, 1], -requested_kp[0, 1])
+    np.testing.assert_allclose(device_bias[1, 1, 2], -requested_kd[0, 1])
     np.testing.assert_allclose(device_bias[[0, 2], :, 2], np.broadcast_to(-kd, (2, kd.size)))
 
 

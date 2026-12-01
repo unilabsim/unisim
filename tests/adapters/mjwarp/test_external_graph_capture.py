@@ -198,6 +198,15 @@ def test_captured_step_and_mask_reset_match_eager(tmp_path: Path) -> None:
 
     # Warm every captured operation eagerly, identically on both backends.
     for backend, inputs in ((eager, eager_inputs), (graphed, graph_inputs)):
+        device = backend._persistent_joint_f.device
+        joint_f = torch.zeros(
+            (NUM_ENVS, backend.get_public_state_widths().nv), device=device
+        )
+        joint_f[:, 0] = 0.04
+        body_f = torch.zeros((NUM_ENVS, backend._nbody, 6), device=device)
+        body_f[:, 1, 0] = 0.03
+        body_f[:, 1, 4] = -0.02
+        backend.set_generalized_force_tensor(joint_f=joint_f, body_f=body_f)
         inputs.load(0)
         _cycle(backend, inputs)
     graph_inputs.load(1)
@@ -228,6 +237,92 @@ def test_captured_step_and_mask_reset_match_eager(tmp_path: Path) -> None:
     assert graphed._authored_sensor_state_dirty == eager._authored_sensor_state_dirty
     assert graphed._tracked_body_state_dirty == eager._tracked_body_state_dirty
     assert graphed._host_cache_stale == eager._host_cache_stale
+    torch.testing.assert_close(graphed._persistent_joint_f, eager._persistent_joint_f)
+    torch.testing.assert_close(graphed._persistent_body_f, eager._persistent_body_f)
+    torch.testing.assert_close(
+        graphed._stable_device_xfrc_view(), eager._stable_device_xfrc_view()
+    )
+    assert graphed._persistent_joint_f[:, 0].min().item() == pytest.approx(0.04)
+    assert graphed._persistent_body_f[:, 1, 0].min().item() == pytest.approx(0.03)
+
+
+@pytest.mark.parametrize("channel", ["joint_f", "body_f"])
+def test_capture_before_first_persistent_force_replays_reset_save_restore(
+    tmp_path: Path, channel: str
+) -> None:
+    eager = _backend(tmp_path, f"eager-first-{channel}")
+    graphed = _backend(tmp_path, f"graphed-first-{channel}")
+    eager_inputs, graph_inputs = _Inputs(eager), _Inputs(graphed)
+
+    # Neither force channel has ever been enabled when the reset is captured.
+    for backend, inputs in ((eager, eager_inputs), (graphed, graph_inputs)):
+        inputs.load(0)
+        _cycle(backend, inputs)
+    graph_inputs.load(1)
+    graph, _ = _capture_cycle(graphed, graph_inputs)
+
+    device = graphed._persistent_joint_f.device
+    joint_f = torch.zeros(
+        (NUM_ENVS, graphed.get_public_state_widths().nv), dtype=torch.float32, device=device
+    )
+    joint_f[:, 0] = 0.08
+    body_f = torch.zeros((NUM_ENVS, graphed._nbody, 6), device=device)
+    body_f[:, 1, 0] = 0.06
+    body_f[:, 1, 4] = -0.03
+    force = joint_f if channel == "joint_f" else body_f
+
+    graphed.set_generalized_force_tensor(**{channel: force})
+    graph.replay()
+    eager.set_generalized_force_tensor(**{channel: force})
+    eager_inputs.load(1)
+    _cycle(eager, eager_inputs)
+    torch.cuda.synchronize()
+
+    for name, expected in _state(eager).items():
+        torch.testing.assert_close(_state(graphed)[name], expected, rtol=0, atol=0)
+    torch.testing.assert_close(graphed._persistent_joint_f, eager._persistent_joint_f)
+    torch.testing.assert_close(graphed._persistent_body_f, eager._persistent_body_f)
+    torch.testing.assert_close(
+        graphed._stable_device_xfrc_view(), eager._stable_device_xfrc_view()
+    )
+    expected_force = joint_f if channel == "joint_f" else body_f
+    actual_force = (
+        graphed._persistent_joint_f if channel == "joint_f" else graphed._persistent_body_f
+    )
+    torch.testing.assert_close(actual_force, expected_force, rtol=0, atol=0)
+
+
+def test_non_default_stream_orders_force_update_before_external_graph_replay(
+    tmp_path: Path,
+) -> None:
+    eager = _backend(tmp_path, "eager-stream-replay")
+    graphed = _backend(tmp_path, "graphed-stream-replay")
+    device = graphed._persistent_joint_f.device
+    ctrl = torch.zeros((NUM_ENVS, 1), dtype=torch.float32, device=device)
+    for backend in (eager, graphed):
+        backend.step_tensor(ctrl, nsteps=8)["completion"].wait_before_read()
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        with graphed.torch_graph_capture_scope():
+            graphed.step_tensor(ctrl, nsteps=8)
+
+    joint_f = torch.zeros(
+        (NUM_ENVS, graphed.get_public_state_widths().nv), dtype=torch.float32, device=device
+    )
+    joint_f[:, 0] = 0.12
+    stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(stream):
+        graphed.set_generalized_force_tensor(joint_f=joint_f)
+        graph.replay()
+    stream.synchronize()
+
+    eager.set_generalized_force_tensor(joint_f=joint_f)
+    eager.step_tensor(ctrl, nsteps=8)["completion"].wait_before_read()
+    for name, expected in _state(eager).items():
+        torch.testing.assert_close(_state(graphed)[name], expected, rtol=0, atol=0)
+    torch.testing.assert_close(graphed._persistent_joint_f, joint_f, rtol=0, atol=0)
 
 
 def test_capture_defers_value_checks_into_device_verdicts(tmp_path: Path) -> None:

@@ -20,6 +20,11 @@ from unisim import (
 from unisim.backend.base import PlayCapabilities
 from unisim.dr.types import DomainRandomizationCapabilities, FixedVariantLayout
 from unisim.support import get_adapter_capabilities
+from unisim.validation import (
+    SemanticRequirements,
+    SemanticValidationError,
+    validate_semantic_requirements,
+)
 
 
 def runtime_scope() -> CapabilityScope:
@@ -203,6 +208,12 @@ def assert_aggregate_matches_sources(backend: FakeBackend) -> None:
         assert (
             report.get("play." + field.name.removeprefix("supports_")).support is SupportLevel.EXACT
         ) == getattr(play, field.name)
+    force_declaration = report.get("tensor.generalized_force_injection")
+    assert force_declaration.support is (
+        SupportLevel.EXACT
+        if backend.get_tensor_capabilities().generalized_force_injection
+        else SupportLevel.UNSUPPORTED
+    )
     assert all(not item.runtime_verified(report.scope) for item in report.declarations)
 
 
@@ -300,6 +311,19 @@ def test_mujoco_state_refresh_declarations_follow_actual_flags(tmp_path, trackin
 def test_motrix_final_refresh_is_explicitly_unsupported() -> None:
     declaration = get_adapter_capabilities("motrix").get("state.final_refresh")
     assert declaration.support is SupportLevel.UNSUPPORTED
+
+
+def test_motrix_generalized_force_static_declaration_fails_closed() -> None:
+    report = get_adapter_capabilities("motrix")
+    declaration = report.get("tensor.generalized_force_injection")
+    assert declaration.support is SupportLevel.UNKNOWN
+    assert "free roots" in declaration.reason
+    assert "Link external force/torque APIs" in declaration.reason
+    with pytest.raises(SemanticValidationError, match="generalized_force_injection"):
+        validate_semantic_requirements(
+            report,
+            SemanticRequirements(features=("tensor.generalized_force_injection",)),
+        )
 
 
 def test_complete_sensor_refresh_is_declared_only_where_implemented() -> None:

@@ -13,6 +13,7 @@ import numpy as np
 from .contract import BackendCapability, SimBackend
 from .dr.types import RESET_TERM_SPECS, TensorResetRandomizationPayload
 from .errors import BackendError, UnsupportedCapabilityError
+from .floating_root_servo import FloatingRootServoConfig, FloatingRootServoGainRandomization
 from .ray_query import (
     RayCaster,
     RayGeomType,
@@ -299,6 +300,112 @@ def assert_ray_caster_conformance(caster: RayCaster) -> None:
     expect_raises(BackendError, lambda: caster.trace(down_origin, down_direction, 10.0))
 
 
+def assert_floating_root_servo_conformance(backend: SimBackend, body_name: str) -> None:
+    """Exercise declaration, persistent writes, stepping, and selected reset.
+
+    The named body must be a free root or a canonical three-slide-plus-ball
+    root. This check mutates the backend and therefore runs on a dedicated
+    fixture, not a scene shared with numerical acceptance tests.
+    """
+    supported = backend.get_tensor_capabilities().floating_root_servo
+    config = FloatingRootServoConfig(
+        body_name,
+        reset_randomization=FloatingRootServoGainRandomization(
+            kp_t=(1.0, 1.0), kd_t=(1.0, 1.0), kp_r=(1.0, 1.0), kd_r=(1.0, 1.0)
+        ),
+    )
+    if not supported:
+        try:
+            backend.configure_floating_root_servo(config)
+        except NotImplementedError:
+            return
+        raise AssertionError("an undeclared backend accepted a floating-root servo")
+    backend.configure_floating_root_servo(config)
+    backend.set_floating_root_servo_target(body_name, [0, 0, 0, 1, 0, 0, 0])
+    backend.set_floating_root_servo_gains(body_name, kp_t=0, kd_t=0, kp_r=0, kd_r=0)
+    try:
+        import torch
+    except ImportError:
+        return
+    capabilities = backend.get_tensor_capabilities()
+    if "cpu" in capabilities.torch_devices:
+        device = torch.device("cpu")
+    elif any(label.startswith("cuda") for label in capabilities.torch_devices):
+        if not torch.cuda.is_available():
+            return
+        device = torch.device("cuda", index=torch.cuda.current_device())
+    else:
+        return
+    result = backend.step_tensor(
+        torch.zeros((backend.num_envs, backend.num_actuators), dtype=torch.float32, device=device)
+    )
+    if result is not None and "completion" in result:
+        result["completion"].wait_before_read()
+    wrench = backend.get_floating_root_servo_wrench(body_name)
+    np.testing.assert_array_equal(wrench.force, 0.0)
+    np.testing.assert_array_equal(wrench.torque, 0.0)
+
+    rows = torch.tensor([0], dtype=torch.int64, device=device)
+    qpos = np.asarray(backend.get_default_qpos(), dtype=np.float32)
+    qvel = np.asarray(backend.get_init_qvel(), dtype=np.float32)
+    backend.set_state_tensor(
+        rows,
+        torch.as_tensor(qpos[None], device=device).contiguous(),
+        torch.as_tensor(qvel[None], device=device).contiguous(),
+    )
+    gains = backend.get_floating_root_servo_gains(body_name)
+    for name in ("kp_t", "kd_t", "kp_r", "kd_r"):
+        values = np.asarray(getattr(gains, name))
+        np.testing.assert_array_equal(values[0], 1.0)
+        if backend.num_envs > 1:
+            np.testing.assert_array_equal(values[1:], 0.0)
+
+
+def assert_generalized_force_conformance(backend: SimBackend) -> None:
+    """Exercise the declared persistent joint_f lifecycle with a zero wrench.
+
+    Engine-owned tests cover nonzero dynamics, coordinate conversion, channel
+    addition, and reset persistence. This public check verifies only the common
+    tensor shape, stepping, selected-reset, and explicit-clear boundaries without
+    assuming that every adapter supports nonzero forces on every joint type.
+    """
+    capabilities = backend.get_tensor_capabilities()
+    assert capabilities.generalized_force_injection
+    try:
+        import torch
+    except ImportError:
+        return
+    if "cpu" in capabilities.torch_devices:
+        device = torch.device("cpu")
+    elif any(
+        label.split(":", maxsplit=1)[0] == "cuda" for label in capabilities.torch_devices
+    ):
+        if not torch.cuda.is_available():
+            return
+        device = torch.device("cuda", index=torch.cuda.current_device())
+    else:
+        return
+
+    widths = backend.get_public_state_widths()
+    joint_f = torch.zeros((backend.num_envs, widths.nv), dtype=torch.float32, device=device)
+    ctrl = torch.zeros(
+        (backend.num_envs, backend.num_actuators), dtype=torch.float32, device=device
+    )
+    backend.set_generalized_force_tensor(joint_f=joint_f)
+    backend.step_tensor(ctrl)
+
+    rows = torch.tensor([0], dtype=torch.int64, device=device)
+    qpos = torch.as_tensor(
+        np.asarray(backend.get_default_qpos(), dtype=np.float32)[None], device=device
+    ).contiguous()
+    qvel = torch.as_tensor(
+        np.asarray(backend.get_init_qvel(), dtype=np.float32)[None], device=device
+    ).contiguous()
+    backend.set_state_tensor(rows, qpos, qvel)
+    backend.step_tensor(ctrl)
+    backend.set_generalized_force_tensor(joint_f=torch.zeros_like(joint_f))
+
+
 def assert_backend_conformance(backend: SimBackend) -> None:
     """Run cheap shape/lifecycle checks against a materialized backend."""
     # Adapters may defer pool/worker allocation until the explicit cold-path
@@ -313,6 +420,8 @@ def assert_backend_conformance(backend: SimBackend) -> None:
     assert BackendCapability.STATE_READ in backend.capability_flags
     if backend.get_play_capabilities().supports_physics_state_playback:
         assert_physics_state_playback_conformance(backend)
+    if backend.get_tensor_capabilities().generalized_force_injection:
+        assert_generalized_force_conformance(backend)
     if backend.get_tensor_capabilities().packed_reset:
         assert_packed_reset_conformance(backend)
     assert_reset_randomization_conformance(backend)
@@ -368,16 +477,25 @@ def assert_reset_randomization_conformance(backend: SimBackend) -> None:
     rows = torch.tensor([0], dtype=torch.int64, device=device)
     backend.set_state_tensor(rows, qpos, qvel, TensorResetRandomizationPayload(**{term: values}))
 
-    expected = torch.as_tensor(written, dtype=torch.float32)
     if tensor_capabilities.packed_reset:
         transaction = backend.bind_packed_reset(device=device)
         baseline = transaction.baseline(term)
         assert baseline.shape[0] == backend.num_envs
-        torch.testing.assert_close(baseline[0].detach().cpu(), expected, rtol=1e-4, atol=1e-5)
-        return
-    refreshed = np.asarray(backend.get_reset_term_default(term), dtype=np.float32)
-    read_row = refreshed if refreshed.ndim == tail_ndim else refreshed[0]
-    np.testing.assert_allclose(read_row, written, rtol=1e-4, atol=1e-5)
+        read_row = baseline[0].detach().cpu().numpy()
+    else:
+        refreshed = np.asarray(backend.get_reset_term_default(term), dtype=np.float32)
+        read_row = refreshed if refreshed.ndim == tail_ndim else refreshed[0]
+    expected = written
+    if term in {"kp", "kd"} and capabilities.supports_actuator_gain_masks:
+        target_mask = backend.get_reset_term_target_mask(term)
+        if target_mask is not None:
+            mask = np.asarray(target_mask, dtype=bool)
+            if mask.shape != row.shape:
+                raise AssertionError(
+                    f"{term} target mask shape {mask.shape} does not match reset row {row.shape}"
+                )
+            expected = np.where(mask, written, row)
+    np.testing.assert_allclose(read_row, expected, rtol=1e-4, atol=1e-5)
 
 
 def assert_packed_reset_conformance(backend: SimBackend) -> None:

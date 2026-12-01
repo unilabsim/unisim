@@ -16,10 +16,11 @@ import numpy as np
 import pytest
 
 # ruff: noqa: E402
-from unisim import MjwarpBackend
+from unisim import FloatingRootServoConfig, MjwarpBackend
 from unisim.dr.interval import TensorIntervalPayload
 from unisim.dr.types import (
     INTERVAL_TERM_BODY_FORCE,
+    INTERVAL_TERM_BODY_TORQUE,
     IntervalRandomizationPlan,
     IntervalTermOp,
 )
@@ -46,6 +47,20 @@ _HINGE_MODEL = """
     </body>
   </worldbody>
   <actuator><motor name="hinge_motor" joint="hinge" ctrlrange="-1 1"/></actuator>
+</mujoco>
+"""
+
+_OFFSET_FREE_MODEL = """
+<mujoco model="unisim-mjwarp-offset-free-force">
+  <option timestep="0.005" gravity="0 0 0"/>
+  <worldbody>
+    <body name="root" pos="0.2 -0.1 0.3"
+          quat="0.18257418583505536 0.3651483716701107 0.5477225575051661 0.7302967433402214">
+      <freejoint name="root_joint"/>
+      <inertial pos="0.03 -0.02 0.04" mass="2" diaginertia="0.02 0.03 0.04"/>
+      <geom name="root_geom" type="sphere" size="0.05" mass="0" contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
 </mujoco>
 """
 
@@ -179,6 +194,60 @@ def test_joint_and_body_channels_use_public_coordinates_and_compose_with_ctrl(
         assert views["qvel"][:, :3].abs().max().item() < 1e-5
     finally:
         backend.close()
+
+
+def test_offset_free_root_matches_mujoco_and_analytic_qacc(tmp_path: Path) -> None:
+    import mujoco
+
+    from unisim import MuJoCoBackend
+
+    gpu = _mjwarp(tmp_path / "gpu", _OFFSET_FREE_MODEL, "offset.xml")
+    cpu = MuJoCoBackend(
+        SceneCfg(
+            model_file=_write_model(tmp_path / "cpu", "offset.xml", _OFFSET_FREE_MODEL)
+        ),
+        num_envs=_NUM_ENVS,
+        sim_dt=_DT,
+    )
+    cpu.materialize()
+    try:
+        values = np.array(
+            [[1.2, -0.7, 0.4, 0.15, -0.1, 0.2], [-0.3, 0.8, 0.5, -0.2, 0.25, 0.1]],
+            dtype=np.float32,
+        )
+        views = gpu.get_state_views()
+        device = views["qpos"].device
+        gpu_force = torch.zeros(
+            (_NUM_ENVS, gpu.get_public_state_widths().nv), dtype=torch.float32, device=device
+        )
+        gpu_force[:, :6] = torch.as_tensor(values, device=device)
+        gpu.set_generalized_force_tensor(joint_f=gpu_force)
+        cpu_force = torch.zeros((_NUM_ENVS, cpu.nv), dtype=torch.float32)
+        cpu_force[:, :6] = torch.as_tensor(values)
+        cpu.set_generalized_force_tensor(joint_f=cpu_force)
+        gpu.step_tensor(_ctrl(gpu, device))
+        cpu.step_tensor(_ctrl(cpu, cpu_force.device))
+
+        gpu_qvel = gpu.get_state_views()["qvel"].cpu().numpy()
+        cpu_qvel = cpu.get_state_views("qvel")["qvel"].numpy()
+        np.testing.assert_allclose(gpu_qvel, cpu_qvel, rtol=4e-5, atol=4e-6)
+
+        model = mujoco.MjModel.from_xml_path(
+            _write_model(tmp_path, "native.xml", _OFFSET_FREE_MODEL)
+        )
+        initial_qpos = cpu.get_default_qpos()
+        expected = []
+        for row in range(_NUM_ENVS):
+            data = mujoco.MjData(model)
+            data.qpos[:] = initial_qpos
+            data.qfrc_applied[:] = values[row]
+            mujoco.mj_forward(model, data)
+            expected.append(data.qacc.copy() * _DT)
+        np.testing.assert_allclose(gpu_qvel, expected, rtol=4e-5, atol=4e-6)
+        np.testing.assert_allclose(cpu_qvel, expected, rtol=4e-5, atol=4e-6)
+    finally:
+        gpu.close()
+        cpu.close()
 
 
 def test_distance_root_and_ball_joint_coordinates(tmp_path: Path) -> None:
@@ -503,6 +572,151 @@ def test_non_default_stream_orders_async_force_rewrites(tmp_path: Path) -> None:
 
         torch.testing.assert_close(backend._persistent_joint_f, strong)
         assert backend.get_state_views()["qvel"][:, _HINGE_QVEL].abs().max().item() > 0.01
+    finally:
+        backend.close()
+
+
+def test_non_default_stream_accumulates_device_force_and_torque(tmp_path: Path) -> None:
+    backend = _mjwarp(tmp_path, base_name="base")
+    try:
+        device = backend._persistent_joint_f.device
+        body_id = backend._push_body_id
+        body_f = torch.zeros((_NUM_ENVS, backend._nbody, 6), device=device)
+        body_f[:, body_id, :3] = torch.tensor([0.2, -0.1, 0.05], device=device)
+        body_f[:, body_id, 3:] = torch.tensor([0.03, 0.04, -0.02], device=device)
+        force = torch.tensor([[[0.4, -0.2, 0.1]], [[-0.3, 0.5, 0.2]]], device=device)
+        torque = torch.tensor([[[0.06, -0.08, 0.09]], [[0.1, 0.02, -0.04]]], device=device)
+        body_ids = torch.tensor([body_id], dtype=torch.int64, device=device)
+        expected = body_f.clone()
+        expected[:, body_id, :3] += force[:, 0]
+        expected[:, body_id, 3:] += torque[:, 0]
+        torch.cuda.synchronize()
+
+        backend.set_generalized_force_tensor(body_f=body_f)
+        stream = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(stream):
+            backend.apply_interval_randomization(
+                IntervalRandomizationPlan(
+                    ops=(
+                        IntervalTermOp(
+                            INTERVAL_TERM_BODY_FORCE, force, body_ids=body_ids
+                        ),
+                        IntervalTermOp(
+                            INTERVAL_TERM_BODY_TORQUE, torque, body_ids=body_ids
+                        ),
+                    )
+                )
+            )
+        stream.synchronize()
+        torch.cuda.synchronize()
+
+        torch.testing.assert_close(
+            backend._stable_device_xfrc_view(), expected, rtol=0, atol=0
+        )
+        torch.testing.assert_close(backend._persistent_body_f, body_f, rtol=0, atol=0)
+        assert backend._device_xfrc_pending
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("mask_reset", [False, True], ids=["selected", "mask"])
+@pytest.mark.parametrize("graphs", [True, False], ids=["graph", "eager"])
+def test_non_default_stream_orders_force_reset_and_step(
+    tmp_path: Path, mask_reset: bool, graphs: bool
+) -> None:
+    backend = _mjwarp(tmp_path)
+    try:
+        if not graphs:
+            backend._cuda_graph_enabled = False
+        views = backend.get_state_views()
+        device = views["qpos"].device
+        rows = torch.arange(_NUM_ENVS, dtype=torch.int64, device=device)
+        initial_qvel = torch.zeros_like(views["qvel"])
+        initial_qvel[:, _HINGE_QVEL] = 2.0
+        backend.set_state_tensor(rows, views["qpos"].clone(), initial_qvel)
+        scratch_pointer = backend._persistent_joint_f_scratch.data_ptr()
+        stream = torch.cuda.Stream(device=device)
+
+        with torch.cuda.stream(stream):
+            joint_f = torch.zeros(
+                (_NUM_ENVS, backend.get_public_state_widths().nv),
+                dtype=torch.float32,
+                device=device,
+            )
+            joint_f[:, _HINGE_QVEL] = 0.08
+            body_f = torch.zeros((_NUM_ENVS, backend._nbody, 6), device=device)
+            body_f[:, 1, 0] = 0.03
+            body_f[:, 1, 4] = 0.02
+            backend.set_generalized_force_tensor(joint_f=joint_f, body_f=body_f)
+            reset_qpos = views["qpos"].clone()
+            reset_qvel = torch.zeros_like(views["qvel"])
+            if mask_reset:
+                backend.set_state_tensor_mask(
+                    torch.ones(_NUM_ENVS, dtype=torch.bool, device=device),
+                    reset_qpos,
+                    reset_qvel,
+                )
+            else:
+                backend.set_state_tensor(rows, reset_qpos, reset_qvel)
+            completion = backend.step_tensor(_ctrl(backend, device), nsteps=4)["completion"]
+            completion.wait_before_read(stream)
+        stream.synchronize()
+
+        final_qvel = backend.get_state_views()["qvel"][:, _HINGE_QVEL]
+        assert 1e-5 < final_qvel.abs().max().item() < 2.0
+        torch.testing.assert_close(backend._persistent_joint_f, joint_f, rtol=0, atol=0)
+        torch.testing.assert_close(backend._persistent_body_f, body_f, rtol=0, atol=0)
+        torch.testing.assert_close(backend._stable_device_xfrc_view(), body_f, rtol=0, atol=0)
+        assert backend._persistent_joint_f_scratch.data_ptr() == scratch_pointer
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("with_servo", [False, True], ids=["plain", "servo"])
+@pytest.mark.parametrize("graphs", [True, False], ids=["graph", "eager"])
+def test_push_adds_persistent_force_and_restores_after_one_shot(
+    tmp_path: Path, with_servo: bool, graphs: bool
+) -> None:
+    backend = _mjwarp(tmp_path, base_name="base")
+    try:
+        if with_servo:
+            backend.configure_floating_root_servo(FloatingRootServoConfig("base"))
+        if not graphs:
+            backend._cuda_graph_enabled = False
+        device = backend._persistent_joint_f.device
+        body_id = backend._push_body_id
+        body_f = torch.zeros((_NUM_ENVS, backend._nbody, 6), device=device)
+        body_f[:, body_id, :3] = torch.tensor([0.2, -0.1, 0.05], device=device)
+        body_f[:, body_id, 3:] = torch.tensor([0.03, 0.04, -0.02], device=device)
+        backend.set_generalized_force_tensor(body_f=body_f)
+        first_push = torch.full((_NUM_ENVS, 3), 0.4, device=device)
+        last_push = (
+            torch.tensor([0.07, -0.08, 0.09], device=device)
+            .expand(_NUM_ENVS, -1)
+            .contiguous()
+        )
+        backend.push_robots(TensorIntervalPayload(push_force=first_push))
+        backend.push_robots(TensorIntervalPayload(push_force=last_push))
+
+        expected = body_f.clone()
+        expected[:, body_id, :3] += last_push
+        torch.testing.assert_close(
+            backend._stable_device_xfrc_view(), expected, rtol=0, atol=0
+        )
+        torch.testing.assert_close(backend._persistent_body_f, body_f, rtol=0, atol=0)
+
+        backend.step_tensor(_ctrl(backend, device), nsteps=2)["completion"].wait_before_read()
+        torch.testing.assert_close(
+            backend._stable_device_xfrc_view(), body_f, rtol=0, atol=0
+        )
+        before = backend.get_state_views()["qvel"].clone()
+        backend.step_tensor(_ctrl(backend, device))["completion"].wait_before_read()
+        after = backend.get_state_views()["qvel"]
+        assert (after - before).abs().max().item() > 1e-5
+        torch.testing.assert_close(
+            backend._stable_device_xfrc_view(), body_f, rtol=0, atol=0
+        )
+        torch.testing.assert_close(backend._persistent_body_f, body_f, rtol=0, atol=0)
     finally:
         backend.close()
 

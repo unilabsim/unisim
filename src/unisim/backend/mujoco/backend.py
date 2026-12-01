@@ -20,6 +20,7 @@ from unisim.backend.model_index import CompiledModelIndex
 from unisim.capabilities import CapabilityReport, SupportLevel
 from unisim.dr._host import interval_payload_to_host, reset_payload_to_host_dict
 from unisim.dr.types import (
+    ACTUATOR_GAIN_MASK_FIELDS,
     INTERVAL_TERM_BODY_ANGULAR_VELOCITY_DELTA,
     INTERVAL_TERM_BODY_FORCE,
     INTERVAL_TERM_BODY_LINEAR_VELOCITY_DELTA,
@@ -61,6 +62,14 @@ from unisim.entity_state import (
     rotate_vector,
     row_columns,
     selected_state_rows,
+)
+from unisim.floating_root_servo import (
+    FLOATING_ROOT_SERVO_GAINS,
+    FloatingRootServo,
+    FloatingRootServoConfig,
+    FloatingRootServoGainBatch,
+    FloatingRootServoWrench,
+    selected_servo_rows,
 )
 from unisim.inspection import (
     ConfigurationField,
@@ -106,7 +115,9 @@ from ..ray_scene import (
     ray_site_frames_from_mujoco_model,
 )
 from ..reset_impact import bind_reset_impacts
+from ..root_servo import resolve_floating_root_servo_layout
 from ..scene_cleanup import remove_temporary_file
+from .actuators import mujoco_servo_actuator_masks, resolve_actuator_gain_target_mask
 from .playback import run_mujoco_playback
 from .sensor_metadata import classify_mujoco_sensor
 from .state_commit import MocapWrite, ModelWrite, StateCommitPlan, selected_rows, state_values
@@ -273,8 +284,12 @@ def _assert_position_actuator_targets(model, actuator_ids=slice(None)) -> None:
     ids = _actuator_ids_from_selector(model, actuator_ids)
     if ids.size == 0:
         return
-    affine_bias = int(mujoco.mjtBias.mjBIAS_AFFINE)
-    invalid = ids[np.asarray(model.actuator_biastype[ids], dtype=np.int32) != affine_bias]
+    position, _ = mujoco_servo_actuator_masks(
+        model,
+        fixed_gain=int(mujoco.mjtGain.mjGAIN_FIXED),
+        affine_bias=int(mujoco.mjtBias.mjBIAS_AFFINE),
+    )
+    invalid = ids[~position[ids]]
     if invalid.size == 0:
         return
     names = [
@@ -673,6 +688,8 @@ class MuJoCoBackend(SimBackend):
     """
 
     _fixed_variant_build: _FixedVariantBuild | None = None
+    _floating_root_servos: dict[str, FloatingRootServo] = {}
+    _servo_body_ipos: np.ndarray | None = None
 
     def __init__(
         self,
@@ -763,6 +780,8 @@ class MuJoCoBackend(SimBackend):
         affected_geom_prefixes: tuple[str, ...] | None = None,
     ):
         require_scene_composition_support(scene, "mujoco")
+        self._floating_root_servos: dict[str, FloatingRootServo] = {}
+        self._servo_body_ipos: np.ndarray | None = None
         if not isinstance(refresh_pre_step_body_state, bool):
             raise TypeError("refresh_pre_step_body_state must be bool")
         if tracked_body_names is not None and (
@@ -866,6 +885,7 @@ class MuJoCoBackend(SimBackend):
         self._num_dof_pos = self.nq - self._root_qpos_dim
         self._num_dof_vel = self.nv - self._root_qvel_dim
         self._interval_root_velocity_qvel_ids = self._resolve_interval_root_velocity_qvel_ids()
+        self._persistent_joint_f = np.zeros((num_envs, self.nv), dtype=np.float64)
 
         # Host-side state storage, replaced by the batch's bound views at
         # materialize().  Until then these arrays answer getter calls (cold
@@ -1084,7 +1104,7 @@ class MuJoCoBackend(SimBackend):
         model: mujoco.MjModel, data: mujoco.MjData, body: int
     ) -> dict[str, list[float]]:
         """Read a cold compiled default/key state at a top-level root link."""
-        from unisim.mjcf_compiler import _composite_floating_base_joints
+        from unisim.mjcf_compiler import composite_floating_base_joints
 
         joint = int(model.body_jntadr[body])
         mocap = int(model.body_mocapid[body])
@@ -1101,7 +1121,7 @@ class MuJoCoBackend(SimBackend):
         elif mocap >= 0:
             pose = np.concatenate((data.mocap_pos[mocap], data.mocap_quat[mocap]))
         else:
-            composite = _composite_floating_base_joints(model, body)
+            composite = composite_floating_base_joints(model, body)
             if isinstance(composite, tuple):
                 # Composite 3-slide+ball base: root state lives in the chain
                 # columns with the same layout as a free joint.
@@ -1258,9 +1278,9 @@ class MuJoCoBackend(SimBackend):
             # effective staged values correctly contain no joints/controls/act.
             # Composite-base chain joints carry the root state, so they are
             # excluded exactly like a root free joint.
-            from unisim.mjcf_compiler import _composite_floating_base_joints
+            from unisim.mjcf_compiler import composite_floating_base_joints
 
-            base = _composite_floating_base_joints(source, 1)
+            base = composite_floating_base_joints(source, 1)
             base_ids = frozenset(base) if isinstance(base, tuple) else frozenset()
             source_joints = tuple(
                 source.joint(i).name
@@ -1498,6 +1518,7 @@ class MuJoCoBackend(SimBackend):
             for index, entity in enumerate(layout.entities)
             if entity.root_mode == "kinematic" and prepared.root_mask[index, 0]
         )
+        self._randomize_floating_root_servos(ids)
         self._commit_state(
             StateCommitPlan(
                 rows=ids,
@@ -1554,7 +1575,7 @@ class MuJoCoBackend(SimBackend):
                 self._time_view[rows] = 0
                 self._xfrc_view[rows] = 0
                 self._warm_view[rows] = 0
-                self._entity_qfrc_view[rows] = 0
+                self._entity_qfrc_view[rows] = self._persistent_joint_f[rows]
             model_update = 0.0
             if plan.model_writes:
                 model_update_started = time.perf_counter()
@@ -1588,8 +1609,11 @@ class MuJoCoBackend(SimBackend):
                 self._act_view[row_columns(rows, plan.activation_clear)] = (
                     0 if plan.activation_values is None else plan.activation_values
                 )
-                self._entity_qfrc_view[row_columns(rows, plan.force_dof_clear)] = 0
-                self._warm_view[row_columns(rows, plan.force_dof_clear)] = 0
+                selected_force_dofs = row_columns(rows, plan.force_dof_clear)
+                self._entity_qfrc_view[selected_force_dofs] = self._persistent_joint_f[
+                    selected_force_dofs
+                ]
+                self._warm_view[selected_force_dofs] = 0
                 self._xfrc_view[row_columns(rows, plan.force_body_clear)] = 0
             pending = self._pending_xfrc_applied.reshape(self._num_envs, self._model.nbody, 6)
             pending[row_columns(rows, plan.force_body_clear)] = 0
@@ -1755,6 +1779,7 @@ class MuJoCoBackend(SimBackend):
         # configured dtype.
         self._ctrl_view = batch.bind("ctrl")
         self._entity_qfrc_view = batch.bind("qfrc_applied")
+        self._entity_qfrc_view[:] = self._persistent_joint_f
         if self._entity_layout is not None:
             self._act_view[:] = self._entity_defaults["act"]
             self._ctrl_view[:] = self._entity_defaults["ctrl"]
@@ -1765,6 +1790,8 @@ class MuJoCoBackend(SimBackend):
             self._entity_mocap_quat[:] = self._entity_defaults["mocap_quat"]
         # Staging parity: the wrench and warmstart reach the sim unrounded.
         self._xfrc_view = batch.bind("xfrc_applied")
+        if self._floating_root_servos:
+            self._servo_body_ipos = batch.expand("body_ipos")
         self._warm_view = batch.bind("qacc_warmstart")
         # sensordata carries the same native-binding requirement (the substep
         # copyout and refresh_sensor_ranges write the bound view), so public
@@ -2148,6 +2175,7 @@ class MuJoCoBackend(SimBackend):
         self._num_dof_pos = self.nq - self._root_qpos_dim
         self._num_dof_vel = self.nv - self._root_qvel_dim
         self._interval_root_velocity_qvel_ids = self._resolve_interval_root_velocity_qvel_ids()
+        self._persistent_joint_f = np.zeros((self._num_envs, self.nv), dtype=np.float64)
 
         self._time_view = np.zeros((self._num_envs,), dtype=self._np_dtype)
         self._qpos_view = np.asarray(build.default_qpos[assignment], dtype=self._np_dtype).copy()
@@ -2423,6 +2451,8 @@ class MuJoCoBackend(SimBackend):
             state_fields=frozenset({"qpos", "qvel", "ctrl"}),
             sensor_views=True,
             stepping=True,
+            generalized_force_injection=True,
+            floating_root_servo=True,
             selected_reset=True,
             reset_randomization=bool(dr.supported_reset_terms),
             device_reset_randomization=bool(packed_fields),
@@ -2570,6 +2600,7 @@ class MuJoCoBackend(SimBackend):
                 ),
                 self._num_envs,
             )
+            self._randomize_floating_root_servos(ids)
             self._commit_state(
                 StateCommitPlan(
                     rows=ids,
@@ -2825,6 +2856,55 @@ class MuJoCoBackend(SimBackend):
             self._entity_faulted = True
             raise
 
+    def set_generalized_force_tensor(
+        self,
+        *,
+        joint_f: Any | None = None,
+        body_f: Any | None = None,
+    ) -> None:
+        """Set persistent public-qvel-order generalized forces on the host bridge.
+
+        Free-joint columns are dual to public qvel: world force at the body
+        origin followed by body-frame torque. MuJoCo consumes the same native
+        coordinates through ``qfrc_applied``. The adapter-owned copy restores
+        that channel after native resets. Persistent ``body_f`` is not
+        implemented; the existing one-shot interval wrench remains separate.
+        """
+        import torch
+
+        self._require_entity_healthy()
+        self._reject_wrench_write_inside_pre_step_control("set_generalized_force_tensor")
+        if joint_f is None and body_f is None:
+            raise ValueError("MuJoCo generalized-force injection requires joint_f or body_f")
+        if body_f is not None:
+            raise NotImplementedError(
+                "MuJoCo persistent generalized-force injection supports joint_f only; "
+                "body_f is not implemented"
+            )
+        assert joint_f is not None
+        if not isinstance(joint_f, torch.Tensor):
+            raise TypeError("MuJoCo tensor joint_f must be a torch.Tensor")
+        expected = (self._num_envs, self.nv)
+        if tuple(joint_f.shape) != expected:
+            raise ValueError(
+                f"MuJoCo tensor joint_f must have shape {expected}, got {tuple(joint_f.shape)}"
+            )
+        if joint_f.dtype != torch.float32 or not bool(joint_f.is_contiguous()):
+            raise TypeError("MuJoCo tensor joint_f must be contiguous float32")
+        validate_torch_device(
+            self.get_tensor_capabilities().torch_devices,
+            joint_f.device,
+            label="MuJoCo tensor joint_f",
+        )
+        if not bool(torch.isfinite(joint_f).all()):
+            raise ValueError("MuJoCo tensor joint_f must contain finite values")
+        if joint_f.is_cuda:
+            torch.cuda.current_stream(joint_f.device).synchronize()
+        values = joint_f.detach().cpu().numpy()
+        self._persistent_joint_f[:] = values
+        if self._pool is not None:
+            self._entity_qfrc_view[:] = self._persistent_joint_f
+
     def step_tensor(self, ctrl: Any, nsteps: int = 1) -> dict | None:
         """Bridge an accelerator control tensor to CPU physics."""
         import torch
@@ -2855,6 +2935,93 @@ class MuJoCoBackend(SimBackend):
         # return, so it emits no completion receipt (async step receipts only).
         return {"timing": timing}
 
+    def configure_floating_root_servo(self, config: FloatingRootServoConfig) -> None:
+        self._require_entity_healthy()
+        if not isinstance(config, FloatingRootServoConfig):
+            raise TypeError("config must be a FloatingRootServoConfig")
+        if config.body_name in self._floating_root_servos:
+            raise ValueError(f"floating-root servo {config.body_name!r} is already declared")
+        body_id, qpos_ids, qvel_ids, initial_pose = resolve_floating_root_servo_layout(
+            self,
+            config.body_name,
+            self._qpos_view,
+            model=self._model,
+            entity_layout=self._entity_layout,
+        )
+        servo = FloatingRootServo(
+            config,
+            num_envs=self._num_envs,
+            body_id=body_id,
+            qpos_indices=qpos_ids,
+            qvel_indices=qvel_ids,
+            initial_pose=initial_pose,
+            dtype=self._np_dtype,
+        )
+        if self._pool is not None:
+            self._servo_body_ipos = self._pool.expand("body_ipos")
+        self._floating_root_servos[config.body_name] = servo
+
+    def _floating_root_servo(self, body_name: str) -> FloatingRootServo:
+        try:
+            return self._floating_root_servos[body_name]
+        except KeyError:
+            raise ValueError(f"floating-root servo {body_name!r} is not declared") from None
+
+    def set_floating_root_servo_target(
+        self, body_name: str, pose: Any, env_ids: Any = None
+    ) -> None:
+        servo = self._floating_root_servo(body_name)
+        rows = selected_servo_rows(env_ids, self._num_envs)
+        servo.set_target(rows, pose)
+
+    def set_floating_root_servo_gains(
+        self,
+        body_name: str,
+        *,
+        kp_t: Any = None,
+        kd_t: Any = None,
+        kp_r: Any = None,
+        kd_r: Any = None,
+        env_ids: Any = None,
+    ) -> None:
+        servo = self._floating_root_servo(body_name)
+        rows = selected_servo_rows(env_ids, self._num_envs)
+        values = {
+            name: value
+            for name, value in zip(
+                FLOATING_ROOT_SERVO_GAINS, (kp_t, kd_t, kp_r, kd_r), strict=True
+            )
+            if value is not None
+        }
+        if not values:
+            raise ValueError("floating-root servo gain write requires at least one gain")
+        servo.set_gains(rows, values)
+
+    def get_floating_root_servo_gains(self, body_name: str) -> FloatingRootServoGainBatch:
+        return self._floating_root_servo(body_name).gain_batch()
+
+    def get_floating_root_servo_wrench(self, body_name: str) -> FloatingRootServoWrench:
+        return self._floating_root_servo(body_name).wrench()
+
+    def _randomize_floating_root_servos(self, rows: np.ndarray) -> None:
+        for servo in self._floating_root_servos.values():
+            servo.randomize(rows)
+
+    def _apply_floating_root_servos(self, xfrc: np.ndarray) -> None:
+        if not self._floating_root_servos:
+            return
+        if self._servo_body_ipos is None:
+            raise RuntimeError(
+                "floating-root servo stepping requires a materialized MuJoCo backend"
+            )
+        wrenches = xfrc.reshape(self._num_envs, self._model.nbody, 6)
+        for servo in self._floating_root_servos.values():
+            _, _, force, torque_world = servo.evaluate(
+                self._qpos_view, self._qvel_view, self._servo_body_ipos
+            )
+            wrenches[:, servo.body_id, 0:3] += force
+            wrenches[:, servo.body_id, 3:6] += torque_world
+
     def _step_native(self, ctrl: np.ndarray, nsteps: int = 1) -> dict | None:
         """Step all envs with a constant control (zero-order hold).
 
@@ -2863,7 +3030,7 @@ class MuJoCoBackend(SimBackend):
         identical to broadcasting the same trajectory the whole way through.
         """
         self._require_entity_healthy()
-        if self._pre_step_control_fn is not None:
+        if self._pre_step_control_fn is not None or self._floating_root_servos:
             return self._step_with_pre_step_control(ctrl, nsteps)
 
         t0 = time.perf_counter()
@@ -2897,9 +3064,9 @@ class MuJoCoBackend(SimBackend):
         # state comes from the callback's state rows, and the tracked
         # world-frame sensor views are refreshed by the executor's split-
         # substep copyout at every substep boundary (including substep 0) at
-        # memcpy cost.  xfrc_applied is recomposed and written absolutely
-        # before every substep as the sum of the staged interval wrench and the
-        # callback's dynamic wrench.
+        # memcpy cost. xfrc_applied is recomposed and written absolutely before
+        # every substep as the sum of the staged interval wrench, the callback's
+        # dynamic wrench, and any declared floating-root servo wrench.
         set_ctrl_ms = 0.0
         refresh_cache_ms = 0.0
         layout = self._state_layout
@@ -2940,6 +3107,7 @@ class MuJoCoBackend(SimBackend):
                         xfrc_view[:, self._resolve_push_body_torque_slice(int(body_id))] += (
                             output.torque[:, body_offset, :]
                         )
+            self._apply_floating_root_servos(xfrc_view)
             set_ctrl_ms += (time.perf_counter() - t0) * 1000.0
 
         t0 = time.perf_counter()
@@ -2980,9 +3148,11 @@ class MuJoCoBackend(SimBackend):
             )
         if randomization.is_empty():
             return {}
-        validate_tensor_reset_payload(randomization)
-        first = getattr(randomization, sorted(randomization.requested_terms())[0])
-        validate_tensor_reset_payload(randomization, device=first.device)
+        validate_tensor_reset_payload(randomization, allow_actuator_gain_masks=True)
+        first = getattr(randomization, sorted(randomization.requested_fields())[0])
+        validate_tensor_reset_payload(
+            randomization, device=first.device, allow_actuator_gain_masks=True
+        )
         unsupported = self.get_dr_capabilities().get_unsupported_reset_terms(
             randomization.requested_terms()
         )
@@ -3042,6 +3212,7 @@ class MuJoCoBackend(SimBackend):
         positions = state_values(qpos, (rows.size, self.nq), self._np_dtype, "qpos")
         velocities = state_values(qvel, (rows.size, self.nv), self._np_dtype, "qvel")
         writes = self._prepare_reset_randomization(host_randomization, rows)
+        self._randomize_floating_root_servos(rows)
         if not rows.size:
             return {"timing": timing}
         timing["set_state_qpos_convert_ms"] = (time.perf_counter() - outer_t0) * 1000.0
@@ -3186,21 +3357,22 @@ class MuJoCoBackend(SimBackend):
                     "MuJoCo tensor mask reset randomization must be a "
                     "TensorResetRandomizationPayload or None"
                 )
-            for field in randomization.requested_terms():
-                value = getattr(randomization, field)
-                if not isinstance(value, torch.Tensor):
-                    raise TypeError(f"MuJoCo tensor mask reset {field} must be a torch.Tensor")
-                if value.device != source_device:
-                    raise ValueError("MuJoCo tensor mask reset values must share one device")
-            # Rows are selected on the payload's device; the host NumPy
-            # conversion happens once at the _host_set_state boundary.
-            selected_randomization = TensorResetRandomizationPayload(
-                **{
-                    field: value.index_select(0, selected_rows_tensor)
-                    for field in randomization.requested_terms()
-                    if (value := getattr(randomization, field)) is not None
-                }
+            validate_tensor_reset_payload(
+                randomization,
+                device=source_device,
+                allow_actuator_gain_masks=True,
             )
+            # Numeric tables follow selected rows; actuator-column masks remain
+            # full-model one-dimensional selectors on the source device.
+            selected_values = {
+                field: getattr(randomization, field).index_select(0, selected_rows_tensor)
+                for field in randomization.requested_terms()
+            }
+            for field in ("kp_mask", "kd_mask"):
+                value = getattr(randomization, field)
+                if value is not None:
+                    selected_values[field] = value
+            selected_randomization = TensorResetRandomizationPayload(**selected_values)
         timing: dict[str, float] = {
             "set_state_tensor_mask_ms": (time.perf_counter() - started) * 1000.0,
             "set_state_tensor_commit_forward_ms": 0.0,
@@ -3257,6 +3429,7 @@ class MuJoCoBackend(SimBackend):
             ),
             supports_per_env_playback=self._fixed_variant_build is not None,
             supported_interval_terms=interval_terms,
+            supports_actuator_gain_masks=True,
         )
 
     @staticmethod
@@ -4128,6 +4301,23 @@ class MuJoCoBackend(SimBackend):
             return cast(np.ndarray, arr.reshape(num_reset, flat_tail).copy())
         raise ValueError(f"{name} must have shape {flat_shape} or {shaped}, got {arr.shape}")
 
+    def _reset_servo_actuator_masks(self) -> tuple[np.ndarray, np.ndarray]:
+        cached = getattr(self, "_reset_servo_actuator_mask_cache", None)
+        if cached is None:
+            cached = mujoco_servo_actuator_masks(
+                self._model,
+                fixed_gain=int(mujoco.mjtGain.mjGAIN_FIXED),
+                affine_bias=int(mujoco.mjtBias.mjBIAS_AFFINE),
+            )
+            self._reset_servo_actuator_mask_cache = cached
+        return cached
+
+    def get_reset_term_target_mask(self, term: str) -> np.ndarray | None:
+        if term not in {"kp", "kd"}:
+            return super().get_reset_term_target_mask(term)
+        position, velocity = self._reset_servo_actuator_masks()
+        return position if term == "kp" else position | velocity
+
     def _prepare_reset_randomization(
         self,
         randomization: Mapping[str, np.ndarray] | None,
@@ -4136,7 +4326,9 @@ class MuJoCoBackend(SimBackend):
         """Validate and prepare every model update before native state mutation."""
         if not randomization:
             return ()
-        unsupported = self.get_dr_capabilities().get_unsupported_reset_terms(randomization)
+        unsupported = self.get_dr_capabilities().get_unsupported_reset_terms(
+            name for name in randomization if name not in ACTUATOR_GAIN_MASK_FIELDS
+        )
         if unsupported:
             raise NotImplementedError(
                 f"MuJoCo reset randomization does not support terms: {sorted(unsupported)}"
@@ -4300,27 +4492,71 @@ class MuJoCoBackend(SimBackend):
             writes.append(ModelWrite("dof_frictionloss", dof_frictionloss))
 
         kp_field = randomization.get("kp")
-        if kp_field is not None:
-            kp = self._coerce_reset_field(
-                kp_field,
-                name="kp",
-                num_reset=num_reset,
-                shaped_tail=(self._model.nu,),
-            )
-            # Mirrors _apply_position_actuator_gains_to_mj_model.
-            writes.extend(
-                (ModelWrite("actuator_gainprm", kp, 0), ModelWrite("actuator_biasprm", -kp, 1))
-            )
-
         kd_field = randomization.get("kd")
-        if kd_field is not None:
-            kd = self._coerce_reset_field(
-                kd_field,
-                name="kd",
-                num_reset=num_reset,
-                shaped_tail=(self._model.nu,),
-            )
-            writes.append(ModelWrite("actuator_biasprm", -kd, 2))
+        if kp_field is not None or kd_field is not None:
+            pool = self._pool
+            assert pool is not None
+            position, velocity = self._reset_servo_actuator_masks()
+            gain0 = None
+            bias1 = None
+            bias2 = None
+            if kp_field is not None:
+                kp = self._coerce_reset_field(
+                    kp_field,
+                    name="kp",
+                    num_reset=num_reset,
+                    shaped_tail=(self._model.nu,),
+                )
+                if not np.isfinite(kp).all():
+                    raise ValueError("computed kp must be finite")
+                targets = resolve_actuator_gain_target_mask(
+                    "kp",
+                    randomization.get("kp_mask"),
+                    position=position,
+                    velocity=velocity,
+                )
+                if np.any(targets):
+                    gain0 = np.array(
+                        pool.expand("actuator_gainprm")[env_indices, :, 0], copy=True
+                    )
+                    bias1 = np.array(
+                        pool.expand("actuator_biasprm")[env_indices, :, 1], copy=True
+                    )
+                    gain0[:, targets] = kp[:, targets]
+                    bias1[:, targets] = -kp[:, targets]
+            if kd_field is not None:
+                kd = self._coerce_reset_field(
+                    kd_field,
+                    name="kd",
+                    num_reset=num_reset,
+                    shaped_tail=(self._model.nu,),
+                )
+                if not np.isfinite(kd).all():
+                    raise ValueError("computed kd must be finite")
+                targets = resolve_actuator_gain_target_mask(
+                    "kd",
+                    randomization.get("kd_mask"),
+                    position=position,
+                    velocity=velocity,
+                )
+                velocity_targets = targets & velocity
+                if np.any(targets):
+                    bias2 = np.array(
+                        pool.expand("actuator_biasprm")[env_indices, :, 2], copy=True
+                    )
+                    bias2[:, targets] = -kd[:, targets]
+                if np.any(velocity_targets):
+                    if gain0 is None:
+                        gain0 = np.array(
+                            pool.expand("actuator_gainprm")[env_indices, :, 0], copy=True
+                        )
+                    gain0[:, velocity_targets] = kd[:, velocity_targets]
+            if gain0 is not None:
+                writes.append(ModelWrite("actuator_gainprm", gain0, 0))
+            if bias1 is not None:
+                writes.append(ModelWrite("actuator_biasprm", bias1, 1))
+            if bias2 is not None:
+                writes.append(ModelWrite("actuator_biasprm", bias2, 2))
         for write in writes:
             if not np.isfinite(write.values).all():
                 raise ValueError(f"computed {write.field} must be finite")

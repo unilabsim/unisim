@@ -24,13 +24,17 @@ UniLab 拥有 task/env/manager 生命周期、Hydra owner YAML、机器人资产
 
 区间域随机化是声明式的：UniSim 的 manager 从 `unisim.dr.interval` 定义的 `IntervalTermOp` 描述符构建 `IntervalRandomizationPlan.ops`（项名称、torch-first 载荷——Torch tensor 或 `TensorIntervalPayload`——以及可选的 torch-first body ID；payload 字段保持 `Any` 注解与惰性 torch 校验，使该模块维持仅依赖 NumPy 的打包契约，跨 spawn collector 进程的 plan 携带采样范围而不是 tensor）。每个后端拥有统一的 `supported_interval_terms` 能力声明和冷路径构建的 `_interval_term_handlers()` 表；通用 `SimBackend.apply_interval_randomization` 分发会用内建项规格校验每个 op，路由到匹配 handler，并对后端未声明的项以 `NotImplementedError` 快速失败。payload 设备校验与任何 host/device 转换均保持 adapter 私有。自定义项是由注册后端拥有的自由字符串，只根据该后端的能力集校验。
 
-重置时的模型字段写入使用 `TensorResetRandomizationPayload` 上的精选字段——它是唯一公开的 reset payload；`supported_reset_terms` 同样独立于 payload 设备声明后端完整的 term 支持。调用者绝不独立提交几何包围盒等由编译器派生的字段。适配器通过 `SimBackend.get_reset_term_default(term)` 暴露权威默认值：单模型后端返回规范表，固定变体建立不同基线时返回逐环境表。默认值查询绝不随 reset 随机化改变。
+重置时的模型字段写入使用 `TensorResetRandomizationPayload` 上的精选字段——它是唯一公开的 reset payload；`supported_reset_terms` 同样独立于 payload 设备声明后端完整的 term 支持。在 MuJoCo 与 MJWarp 上，执行器增益使用严格的规范位置/速度伺服识别：`kp` 不改写速度或直接执行器，`kd` 对速度伺服同时更新 gain 与 bias。独立的 `(nu,)` 布尔 `kp_mask` / `kd_mask` 字段按列选择，无需调用方回填名义值；false 列逐位不变，显式选择不兼容列会快速失败，`supports_actuator_gain_masks` 暴露该能力。调用者绝不独立提交几何包围盒等由编译器派生的字段。适配器通过 `SimBackend.get_reset_term_default(term)` 暴露权威默认值：单模型后端返回规范表，固定变体建立不同基线时返回逐环境表。该查询为 packed transaction 提供 baseline；返回编译源规范表还是实时提交的逐环境值，取决于适配器与物化模式。
 
 body 质心偏移（`body_ipos`，即质心在各 body 局部坐标系中的位置，单位为米）有两种明确的查询形式。不带参数的 `SimBackend.get_body_ipos()` 在任何模式下都返回形状为 `(nbody, 3)` 的规范模型默认表；`get_body_ipos(env_ids=...)` 返回当前生效的逐环境值，形状为 `(len(env_ids), nbody, 3)`，顺序与 `env_ids` 一致，反映迄今为止应用的所有 reset 随机化（包括与 `base_com_offset` 的组合），局部 reset 未触及的环境保持之前的值。索引必须是一维整数序列；保留顺序、重复项和空选择，小数、布尔、多维及越界索引以 `ValueError` 失败。MuJoCo 与 MJWarp 适配器实现两种形式；mapped IsaacSim 的规范形式来自编译源，选择形式来自已校验的原生物化记录，其 model-file 路径快速失败。
 
 逐环境重力是 MuJoCo 与 MJWarp 两个适配器上的一等 reset 项。MJWarp 在与其模型字段相同的冷路径扩展中铺开逐世界的 `opt.gravity` 向量；每个消费内核都按 world 索引它，因此一次 reset 行写入会在该世界的 reset 后 forward 中生效，并持续到下一次显式更新。
 
 外部 body wrench 在支持该能力的适配器上保持同一生命周期。`apply_body_force()` 接受可选的世界系力矩通道（力与力矩作用于目标 body 的质心，与 MuJoCo `xfrc_applied` 语义一致），`body_force` 与 `body_torque` 区间项共享同一暂存区，同一控制步内的多次提交可叠加，暂存 wrench 会作用于下一次 `step()` 调用的每个子步，随后被消费。新的 plan 会替换尚未消费的旧 plan，局部 reset 只清理被 reset 世界的暂存行。Mapped IsaacSim entity scene 使用 IsaacLab 外部 wrench 缓冲实现该固定区间生命周期，并可与下述动态 callback wrench 叠加合成。
+
+持久广义力控制不同于上述一次性 body wrench 生命周期。声明该能力的后端通过 `set_generalized_force_tensor(joint_f=...)` 接受 `(num_envs, nv)` 张量，其列与公共 qvel 对偶：free/distance 根依次是作用于 body 原点的世界系力与本体系力矩，ball 列是本体系力矩。该值在每个子步、后续 step 与 reset 后持续生效，直到被覆盖；写零清除，并与执行器控制及暂存 body wrench 相加。MuJoCo/MJBatch 实现此 `joint_f` 通道，对持久 `body_f` 快速失败；MJWarp 与 Newton 还支持 `body_f`。Newton 在注入时转换其原生 free 根质心/世界系对偶，MuJoCo 与 MJWarp 则直接使用公共 free-joint 坐标。
+
+声明式浮动根 SE(3) 位姿伺服在 MuJoCo 与 MJWarp 上提供了固定程序，替代调用方自行编写逐子步 callback。持续的世界位置/wxyz 目标、四个各向同性增益、可选范数限幅、selected reset 随机化和最近子步 wrench 读回共享同一公共契约；MJWarp 在固定地址设备 kernel 中执行该程序。详见[浮动根伺服契约](floating-root-servo.md)。
 
 `SimBackend.set_pre_step_control()` 在每个物理子步前转换策略控制。回调还可以额外返回携带动态 body wrench 的 `PreStepControlOutput`：wrench 每个子步从头重算（绝不跨子步或跨控制步累积），与暂存的区间 wrench 叠加合成，并在 `step()` 调用结束时一并清理。支持 wrench 的适配器会在 callback 路径内把 tracked-body 世界状态刷新到子步起始状态——MuJoCo 上使用 mjbatch 的 split-substep 传感器增量拷出（`mjbatch-uni >= 0.2.1`，硬性执行器要求），在每个子步边界以 memcpy 代价刷新 tracked 世界系传感器视图；在回调内部调用区间/力暂存 API 会快速失败，回调必须改为返回自己的 wrench。仅支持 ctrl 的适配器对 wrench 返回值抛出 `NotImplementedError`，而不是静默降级为只取 `ctrl` 分量。
 

@@ -27,7 +27,7 @@ from unisim.backend.body_pose_packet import (
     pack_body_pose_packet_block,
     validate_known_body_names,
 )
-from unisim.dr.types import TensorResetRandomizationPayload
+from unisim.dr.types import TensorResetRandomizationPayload, validate_tensor_reset_payload
 
 if TYPE_CHECKING:
     import torch
@@ -57,6 +57,7 @@ def tensor_capabilities(backend: MotrixBackend) -> TensorLifecycleCapabilities:
         state_fields=_SUPPORTED_STATE_FIELDS,
         sensor_views=True,
         stepping=True,
+        generalized_force_injection=backend._supports_generalized_force_injection,
         selected_reset=True,
         reset_randomization=bool(reset_terms),
         device_reset_randomization=bool(packed_fields),
@@ -606,12 +607,7 @@ def set_state_tensor(
                 "MotrixSim tensor reset randomization must be a "
                 "TensorResetRandomizationPayload or None"
             )
-        for field in randomization.requested_terms():
-            value = getattr(randomization, field)
-            if not isinstance(value, torch.Tensor):
-                raise TypeError(f"MotrixSim tensor reset {field} must be a torch.Tensor")
-            if value.device != source_device:
-                raise ValueError("MotrixSim tensor reset values must share one device")
+        validate_tensor_reset_payload(randomization, device=source_device)
         _synchronize_device(env_indices)
         rows = env_indices.detach().cpu().numpy()
         positions = qpos.detach().cpu().numpy()
@@ -712,12 +708,7 @@ def set_state_tensor_mask(
                 "MotrixSim tensor mask reset randomization must be a "
                 "TensorResetRandomizationPayload or None"
             )
-        for field in randomization.requested_terms():
-            value = getattr(randomization, field)
-            if not isinstance(value, torch.Tensor):
-                raise TypeError(f"MotrixSim tensor mask reset {field} must be a torch.Tensor")
-            if value.device != source_device:
-                raise ValueError("MotrixSim tensor mask reset values must share one device")
+        validate_tensor_reset_payload(randomization, device=source_device)
         # Rows are selected on the payload's device; the host NumPy conversion
         # happens once at the _host_set_state boundary.
         selected_randomization = TensorResetRandomizationPayload(

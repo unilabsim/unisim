@@ -15,7 +15,11 @@ from .capabilities import (
     SupportLevel,
     get_adapter_capabilities,
 )
-from .conformance import assert_backend_conformance, assert_ray_caster_conformance
+from .conformance import (
+    assert_backend_conformance,
+    assert_floating_root_servo_conformance,
+    assert_ray_caster_conformance,
+)
 from .contract import (
     COMPLETION_CONTRACT_VERSION,
     COMPLETION_OPERATIONS,
@@ -29,6 +33,9 @@ from .contract import (
     CompletionToken,
     DebugOverlayGetter,
     DebugPrimitive,
+    FloatingRootServoConfig,
+    FloatingRootServoGainBatch,
+    FloatingRootServoWrench,
     HostBridgeTransferPlan,
     PackedResetTransaction,
     PhysicsStateLayout,
@@ -57,6 +64,7 @@ from .entities import (
 from .factory import create_backend, create_ray_caster
 from .fake import FakeBackend
 from .fake_ray import FakeRayCaster
+from .floating_root_servo import FloatingRootServoGainRandomization
 from .inspection import (
     ConfigurationField,
     ConfigurationProvenance,
@@ -127,6 +135,10 @@ __all__ = [
     "CameraCfg",
     "DebugOverlayGetter",
     "DebugPrimitive",
+    "FloatingRootServoConfig",
+    "FloatingRootServoGainBatch",
+    "FloatingRootServoGainRandomization",
+    "FloatingRootServoWrench",
     "PhysicsStateLayout",
     "PhysicsStateParts",
     "PhysicsStepTensorDataView",
@@ -166,6 +178,7 @@ __all__ = [
     "UnsupportedCapabilityError",
     "torch_device_matches",
     "assert_backend_conformance",
+    "assert_floating_root_servo_conformance",
     "assert_ray_caster_conformance",
     "adapter_spec",
     "create_backend",
