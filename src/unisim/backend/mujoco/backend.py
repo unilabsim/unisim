@@ -62,6 +62,14 @@ from unisim.entity_state import (
     row_columns,
     selected_state_rows,
 )
+from unisim.floating_root_servo import (
+    FLOATING_ROOT_SERVO_GAINS,
+    FloatingRootServo,
+    FloatingRootServoConfig,
+    FloatingRootServoGainBatch,
+    FloatingRootServoWrench,
+    selected_servo_rows,
+)
 from unisim.inspection import (
     ConfigurationField,
     ConfigurationProvenance,
@@ -106,6 +114,7 @@ from ..ray_scene import (
     ray_site_frames_from_mujoco_model,
 )
 from ..reset_impact import bind_reset_impacts
+from ..root_servo import resolve_floating_root_servo_layout
 from ..scene_cleanup import remove_temporary_file
 from .playback import run_mujoco_playback
 from .sensor_metadata import classify_mujoco_sensor
@@ -673,6 +682,8 @@ class MuJoCoBackend(SimBackend):
     """
 
     _fixed_variant_build: _FixedVariantBuild | None = None
+    _floating_root_servos: dict[str, FloatingRootServo] = {}
+    _servo_body_ipos: np.ndarray | None = None
 
     def __init__(
         self,
@@ -763,6 +774,8 @@ class MuJoCoBackend(SimBackend):
         affected_geom_prefixes: tuple[str, ...] | None = None,
     ):
         require_scene_composition_support(scene, "mujoco")
+        self._floating_root_servos: dict[str, FloatingRootServo] = {}
+        self._servo_body_ipos: np.ndarray | None = None
         if not isinstance(refresh_pre_step_body_state, bool):
             raise TypeError("refresh_pre_step_body_state must be bool")
         if tracked_body_names is not None and (
@@ -1499,6 +1512,7 @@ class MuJoCoBackend(SimBackend):
             for index, entity in enumerate(layout.entities)
             if entity.root_mode == "kinematic" and prepared.root_mask[index, 0]
         )
+        self._randomize_floating_root_servos(ids)
         self._commit_state(
             StateCommitPlan(
                 rows=ids,
@@ -1770,6 +1784,8 @@ class MuJoCoBackend(SimBackend):
             self._entity_mocap_quat[:] = self._entity_defaults["mocap_quat"]
         # Staging parity: the wrench and warmstart reach the sim unrounded.
         self._xfrc_view = batch.bind("xfrc_applied")
+        if self._floating_root_servos:
+            self._servo_body_ipos = batch.expand("body_ipos")
         self._warm_view = batch.bind("qacc_warmstart")
         # sensordata carries the same native-binding requirement (the substep
         # copyout and refresh_sensor_ranges write the bound view), so public
@@ -2430,6 +2446,7 @@ class MuJoCoBackend(SimBackend):
             sensor_views=True,
             stepping=True,
             generalized_force_injection=True,
+            floating_root_servo=True,
             selected_reset=True,
             reset_randomization=bool(dr.supported_reset_terms),
             device_reset_randomization=bool(packed_fields),
@@ -2577,6 +2594,7 @@ class MuJoCoBackend(SimBackend):
                 ),
                 self._num_envs,
             )
+            self._randomize_floating_root_servos(ids)
             self._commit_state(
                 StateCommitPlan(
                     rows=ids,
@@ -2911,6 +2929,89 @@ class MuJoCoBackend(SimBackend):
         # return, so it emits no completion receipt (async step receipts only).
         return {"timing": timing}
 
+    def configure_floating_root_servo(self, config: FloatingRootServoConfig) -> None:
+        self._require_entity_healthy()
+        if not isinstance(config, FloatingRootServoConfig):
+            raise TypeError("config must be a FloatingRootServoConfig")
+        if config.body_name in self._floating_root_servos:
+            raise ValueError(f"floating-root servo {config.body_name!r} is already declared")
+        body_id, qpos_ids, qvel_ids, initial_pose = resolve_floating_root_servo_layout(
+            self, config.body_name, self._qpos_view
+        )
+        servo = FloatingRootServo(
+            config,
+            num_envs=self._num_envs,
+            body_id=body_id,
+            qpos_indices=qpos_ids,
+            qvel_indices=qvel_ids,
+            initial_pose=initial_pose,
+            dtype=self._np_dtype,
+        )
+        if self._pool is not None:
+            self._servo_body_ipos = self._pool.expand("body_ipos")
+        self._floating_root_servos[config.body_name] = servo
+
+    def _floating_root_servo(self, body_name: str) -> FloatingRootServo:
+        try:
+            return self._floating_root_servos[body_name]
+        except KeyError:
+            raise ValueError(f"floating-root servo {body_name!r} is not declared") from None
+
+    def set_floating_root_servo_target(
+        self, body_name: str, pose: Any, env_ids: Any = None
+    ) -> None:
+        servo = self._floating_root_servo(body_name)
+        rows = selected_servo_rows(env_ids, self._num_envs)
+        servo.set_target(rows, pose)
+
+    def set_floating_root_servo_gains(
+        self,
+        body_name: str,
+        *,
+        kp_t: Any = None,
+        kd_t: Any = None,
+        kp_r: Any = None,
+        kd_r: Any = None,
+        env_ids: Any = None,
+    ) -> None:
+        servo = self._floating_root_servo(body_name)
+        rows = selected_servo_rows(env_ids, self._num_envs)
+        values = {
+            name: value
+            for name, value in zip(
+                FLOATING_ROOT_SERVO_GAINS, (kp_t, kd_t, kp_r, kd_r), strict=True
+            )
+            if value is not None
+        }
+        if not values:
+            raise ValueError("floating-root servo gain write requires at least one gain")
+        servo.set_gains(rows, values)
+
+    def get_floating_root_servo_gains(self, body_name: str) -> FloatingRootServoGainBatch:
+        return self._floating_root_servo(body_name).gain_batch()
+
+    def get_floating_root_servo_wrench(self, body_name: str) -> FloatingRootServoWrench:
+        return self._floating_root_servo(body_name).wrench()
+
+    def _randomize_floating_root_servos(self, rows: np.ndarray) -> None:
+        for servo in self._floating_root_servos.values():
+            servo.randomize(rows)
+
+    def _apply_floating_root_servos(self, xfrc: np.ndarray) -> None:
+        if not self._floating_root_servos:
+            return
+        if self._servo_body_ipos is None:
+            raise RuntimeError(
+                "floating-root servo stepping requires a materialized MuJoCo backend"
+            )
+        wrenches = xfrc.reshape(self._num_envs, self._model.nbody, 6)
+        for servo in self._floating_root_servos.values():
+            _, _, force, torque_world = servo.evaluate(
+                self._qpos_view, self._qvel_view, self._servo_body_ipos
+            )
+            wrenches[:, servo.body_id, 0:3] += force
+            wrenches[:, servo.body_id, 3:6] += torque_world
+
     def _step_native(self, ctrl: np.ndarray, nsteps: int = 1) -> dict | None:
         """Step all envs with a constant control (zero-order hold).
 
@@ -2919,7 +3020,7 @@ class MuJoCoBackend(SimBackend):
         identical to broadcasting the same trajectory the whole way through.
         """
         self._require_entity_healthy()
-        if self._pre_step_control_fn is not None:
+        if self._pre_step_control_fn is not None or self._floating_root_servos:
             return self._step_with_pre_step_control(ctrl, nsteps)
 
         t0 = time.perf_counter()
@@ -2953,9 +3054,9 @@ class MuJoCoBackend(SimBackend):
         # state comes from the callback's state rows, and the tracked
         # world-frame sensor views are refreshed by the executor's split-
         # substep copyout at every substep boundary (including substep 0) at
-        # memcpy cost.  xfrc_applied is recomposed and written absolutely
-        # before every substep as the sum of the staged interval wrench and the
-        # callback's dynamic wrench.
+        # memcpy cost. xfrc_applied is recomposed and written absolutely before
+        # every substep as the sum of the staged interval wrench, the callback's
+        # dynamic wrench, and any declared floating-root servo wrench.
         set_ctrl_ms = 0.0
         refresh_cache_ms = 0.0
         layout = self._state_layout
@@ -2996,6 +3097,7 @@ class MuJoCoBackend(SimBackend):
                         xfrc_view[:, self._resolve_push_body_torque_slice(int(body_id))] += (
                             output.torque[:, body_offset, :]
                         )
+            self._apply_floating_root_servos(xfrc_view)
             set_ctrl_ms += (time.perf_counter() - t0) * 1000.0
 
         t0 = time.perf_counter()
@@ -3098,6 +3200,7 @@ class MuJoCoBackend(SimBackend):
         positions = state_values(qpos, (rows.size, self.nq), self._np_dtype, "qpos")
         velocities = state_values(qvel, (rows.size, self.nv), self._np_dtype, "qvel")
         writes = self._prepare_reset_randomization(host_randomization, rows)
+        self._randomize_floating_root_servos(rows)
         if not rows.size:
             return {"timing": timing}
         timing["set_state_qpos_convert_ms"] = (time.perf_counter() - outer_t0) * 1000.0

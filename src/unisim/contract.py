@@ -14,6 +14,9 @@ from .backend.base import (
     CompletionToken,
     DebugOverlayGetter,
     DebugPrimitive,
+    FloatingRootServoConfig,
+    FloatingRootServoGainBatch,
+    FloatingRootServoWrench,
     HostBridgeTransferPlan,
     PhysicsStateLayout,
     PhysicsStateParts,
@@ -36,6 +39,7 @@ from .backend.packed_reset import (
     PackedResetTransaction,
 )
 from .errors import BackendCapability, BackendError, UnsupportedCapabilityError
+from .floating_root_servo import FloatingRootServoGainRandomization
 
 __all__ = [
     "BackendCapability",
@@ -45,6 +49,10 @@ __all__ = [
     "CameraCfg",
     "DebugOverlayGetter",
     "DebugPrimitive",
+    "FloatingRootServoConfig",
+    "FloatingRootServoGainBatch",
+    "FloatingRootServoGainRandomization",
+    "FloatingRootServoWrench",
     "COMPLETION_CONTRACT_VERSION",
     "COMPLETION_OPERATIONS",
     "CompletionToken",

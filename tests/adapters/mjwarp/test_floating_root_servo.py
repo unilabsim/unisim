@@ -1,0 +1,294 @@
+"""Real-CUDA MJWarp floating-root servo acceptance tests (#582)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+from unisim import (
+    FloatingRootServoConfig,
+    FloatingRootServoGainRandomization,
+    assert_floating_root_servo_conformance,
+    create_backend,
+)
+from unisim.scene import SceneCfg
+from unisim.utils.math import np_quat_from_angle_axis
+
+pytest.importorskip("mujoco_warp")
+torch = pytest.importorskip("torch")
+warp = pytest.importorskip("warp")
+
+_DT = 0.001
+_FREE_XML = """
+<mujoco>
+  <option gravity="0 0 0"/>
+  <worldbody>
+    <body name="root">
+      <freejoint name="root_free"/>
+      <inertial mass="1" pos="0.2 0 0.1" diaginertia="0.01 0.02 0.03"/>
+      <geom type="sphere" size="0.05" mass="0"/>
+      <body name="finger" pos="0 0 0.1">
+        <joint name="hinge" type="hinge" axis="0 1 0"/>
+        <inertial mass="0.1" pos="0 0 0" diaginertia="0.001 0.001 0.001"/>
+        <geom type="sphere" size="0.01" mass="0"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator><motor name="finger_motor" joint="hinge"/></actuator>
+</mujoco>
+"""
+_COMPOSITE_XML = _FREE_XML.replace(
+    '<body name="root">\n      <freejoint name="root_free"/>',
+    '<body name="mount_x"><joint name="px" type="slide" axis="1 0 0"/>'
+    '<inertial mass="0.0001" pos="0 0 0" diaginertia="0.000001 0.000001 0.000001"/>'
+    '<body name="mount_y"><joint name="py" type="slide" axis="0 1 0"/>'
+    '<inertial mass="0.0001" pos="0 0 0" diaginertia="0.000001 0.000001 0.000001"/>'
+    '<body name="mount_z"><joint name="pz" type="slide" axis="0 0 1"/>'
+    '<inertial mass="0.0001" pos="0 0 0" diaginertia="0.000001 0.000001 0.000001"/>'
+    '<body name="root"><joint name="root_ball" type="ball"/>',
+).replace(
+    "</body>\n  </worldbody>",
+    "</body></body></body></body>\n  </worldbody>",
+)
+
+
+def _backend(tmp_path: Path, kind="mjwarp", xml=_FREE_XML, name="model.xml", num_envs=2):
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(xml)
+    if kind == "mjwarp":
+        warp.init()
+        if not bool(warp.get_device().is_cuda):
+            pytest.skip("floating-root servo acceptance requires real CUDA")
+    kwargs = {"np_dtype": np.float64} if kind == "mujoco" else {"nconmax": 32, "njmax": 32}
+    backend = create_backend(
+        kind, SceneCfg(model_file=str(path)), num_envs=num_envs, sim_dt=_DT, **kwargs
+    )
+    backend.materialize()
+    return backend
+
+
+def _configure(backend, body_name="root", **kwargs) -> None:
+    values = {"kp_t": 12.0, "kd_t": 3.0, "kp_r": 2.0, "kd_r": 0.4, **kwargs}
+    backend.configure_floating_root_servo(FloatingRootServoConfig(body_name, **values))
+
+
+def _target(angle=1.2) -> np.ndarray:
+    axis = np.array([1.0, -2.0, 0.5])
+    axis /= np.linalg.norm(axis)
+    return np.concatenate((np.array([0.1, -0.05, 0.08]), np_quat_from_angle_axis(angle, axis)))
+
+
+def _ctrl(backend, value=0.0):
+    return torch.full(
+        (backend.num_envs, backend.num_actuators),
+        value,
+        dtype=torch.float32,
+        device=backend._persistent_joint_f.device,
+    )
+
+
+def test_mujoco_parity_nsteps_and_eager_graph_parity(tmp_path) -> None:
+    cpu = _backend(tmp_path, "mujoco", name="cpu.xml")
+    batched = _backend(tmp_path / "batch", name="batched.xml")
+    singles = _backend(tmp_path / "singles", name="singles.xml")
+    eager = _backend(tmp_path / "eager", name="eager.xml")
+    try:
+        for backend in (cpu, batched, singles, eager):
+            _configure(backend)
+            backend.set_floating_root_servo_target("root", _target(4.5))
+        eager._cuda_graph_enabled = False
+        batched._host_step(np.zeros((2, 1)), nsteps=12)
+        eager._host_step(np.zeros((2, 1)), nsteps=12)
+        cpu._host_step(np.zeros((2, 1)), nsteps=12)
+        for _ in range(12):
+            singles._host_step(np.zeros((2, 1)), nsteps=1)
+        np.testing.assert_allclose(batched._qpos_cache, singles._qpos_cache, atol=0, rtol=0)
+        np.testing.assert_allclose(batched._qvel_cache, singles._qvel_cache, atol=0, rtol=0)
+        np.testing.assert_allclose(batched._qpos_cache, eager._qpos_cache, atol=0, rtol=0)
+        np.testing.assert_allclose(batched._qvel_cache, eager._qvel_cache, atol=0, rtol=0)
+        np.testing.assert_allclose(batched._qpos_cache, cpu._qpos_view, atol=2e-5, rtol=2e-5)
+        np.testing.assert_allclose(batched._qvel_cache, cpu._qvel_view, atol=2e-5, rtol=2e-5)
+        for field in ("force", "torque"):
+            np.testing.assert_allclose(
+                getattr(batched.get_floating_root_servo_wrench("root"), field),
+                getattr(cpu.get_floating_root_servo_wrench("root"), field),
+                atol=2e-5,
+                rtol=2e-5,
+            )
+    finally:
+        for backend in (cpu, batched, singles, eager):
+            backend.close()
+
+
+def test_tensor_targets_gains_readback_and_selected_device_reset(tmp_path) -> None:
+    backend = _backend(tmp_path)
+    try:
+        randomization = FloatingRootServoGainRandomization(
+            kp_t=(8.0, 8.0), kd_t=(2.0, 2.0), kp_r=(4.0, 4.0), kd_r=(1.0, 1.0)
+        )
+        backend.configure_floating_root_servo(
+            FloatingRootServoConfig("root", reset_randomization=randomization)
+        )
+        device = backend._persistent_joint_f.device
+        gains = torch.tensor([[3.0, 5.0, 6.0, 7.0]], device=device).expand(2, -1).contiguous()
+        backend.set_floating_root_servo_gains_tensor("root", gains)
+        targets = torch.tensor(
+            [[0.1, 0, 0, 1, 0, 0, 0], [0.2, 0, 0, 1, 0, 0, 0]],
+            dtype=torch.float32,
+            device=device,
+        )
+        rows = torch.tensor([1], dtype=torch.int64, device=device)
+        backend.set_floating_root_servo_target_tensor("root", targets[1:], rows)
+        backend.set_floating_root_servo_target_tensor(
+            "root", targets[:1], torch.tensor([0], device=device)
+        )
+        backend.set_floating_root_servo_gains("root", kp_t=9.0, env_ids=[1])
+        with (
+            patch.object(backend, "_refresh_host_cache", side_effect=AssertionError("D2H leaked")),
+            patch.object(backend, "_sync_host_cache", side_effect=AssertionError("sync leaked")),
+        ):
+            receipt = backend.step_tensor(_ctrl(backend), nsteps=1)["completion"]
+        receipt.wait_before_read()
+        wrench = backend.get_floating_root_servo_wrench_tensor("root")
+        assert wrench.force is backend._floating_root_servos["root"].applied_force
+        np.testing.assert_allclose(wrench.force[:, 0].cpu(), [0.3, 1.8], atol=2e-5, rtol=2e-5)
+
+        views = backend.get_state_views(("qpos", "qvel"))
+        backend.set_state_tensor(rows, views["qpos"][rows].clone(), views["qvel"][rows].clone())
+        current = backend.get_floating_root_servo_gains("root")
+        np.testing.assert_array_equal(current.kp_t, [3, 8])
+        np.testing.assert_array_equal(current.kd_t, [5, 2])
+        np.testing.assert_array_equal(current.kp_r, [6, 4])
+        np.testing.assert_array_equal(current.kd_r, [7, 1])
+        mask = torch.tensor([True, False], dtype=torch.bool, device=device)
+        views = backend.get_state_views(("qpos", "qvel"))
+        backend.set_state_tensor_mask(mask, views["qpos"].clone(), views["qvel"].clone())
+        np.testing.assert_array_equal(backend.get_floating_root_servo_gains("root").kp_t, [8, 8])
+    finally:
+        backend.close()
+
+
+def test_generalized_body_actuator_and_interval_channels_stay_additive(tmp_path) -> None:
+    servo = _backend(tmp_path / "servo", name="servo.xml")
+    reference = _backend(tmp_path / "reference", name="reference.xml")
+    try:
+        servo.configure_floating_root_servo(FloatingRootServoConfig("root", kp_t=10))
+        servo.set_floating_root_servo_target("root", [0.1, 0, 0, 1, 0, 0, 0])
+        for index, backend in enumerate((servo, reference)):
+            device = backend._persistent_joint_f.device
+            joint_f = torch.zeros((2, backend._nv), dtype=torch.float32, device=device)
+            joint_f[:, 0] = 0.2
+            body_f = torch.zeros((2, backend._nbody, 6), dtype=torch.float32, device=device)
+            if index == 1:
+                body_f[:, 1, 0] = 1.0
+                body_f[:, 1, 4] = -0.1
+            backend.set_generalized_force_tensor(joint_f=joint_f, body_f=body_f)
+            backend.apply_body_force(
+                np.array([1]), np.tile(np.array([0.3, 0, 0], dtype=np.float32), (2, 1, 1))
+            )
+        servo._host_step(np.full((2, 1), 0.04, dtype=np.float32))
+        reference._host_step(np.full((2, 1), 0.04, dtype=np.float32))
+        np.testing.assert_allclose(servo._qpos_cache, reference._qpos_cache, atol=2e-6, rtol=2e-6)
+        np.testing.assert_allclose(servo._qvel_cache, reference._qvel_cache, atol=2e-6, rtol=2e-6)
+        np.testing.assert_array_equal(
+            servo._persistent_joint_f[:, 0].cpu(), np.full(2, 0.2, dtype=np.float32)
+        )
+        np.testing.assert_array_equal(servo._persistent_body_f.cpu(), 0.0)
+    finally:
+        servo.close()
+        reference.close()
+
+
+def test_free_composite_and_exact_180_sign_equivalence(tmp_path) -> None:
+    free = _backend(tmp_path / "free", name="free.xml")
+    composite = _backend(tmp_path / "composite", xml=_COMPOSITE_XML, name="composite.xml")
+    try:
+        for backend, body_name in ((free, "root"), (composite, "mount_x")):
+            _configure(backend, body_name)
+            backend.set_floating_root_servo_target(body_name, _target(2.2))
+        free._host_step(np.zeros((2, 1)), nsteps=3)
+        composite._host_step(np.zeros((2, 1)), nsteps=3)
+        np.testing.assert_allclose(free._qpos_cache[:, :7], composite._qpos_cache[:, :7], atol=3e-5)
+        np.testing.assert_allclose(free._qvel_cache[:, :6], composite._qvel_cache[:, :6], atol=3e-4)
+
+        axis = np.array([1.0, -2.0, 0.5])
+        axis /= np.linalg.norm(axis)
+        quaternion = np_quat_from_angle_axis(np.pi, axis)
+        device = free._persistent_joint_f.device
+        rows = torch.arange(2, dtype=torch.int64, device=device)
+        torques = []
+        for sign in (1.0, -1.0):
+            views = free.get_state_views(("qpos", "qvel"))
+            qpos = torch.zeros_like(views["qpos"])
+            qpos[:, 3] = 1.0
+            free.set_state_tensor(rows, qpos, torch.zeros_like(views["qvel"]))
+            target = np.concatenate((np.zeros(3), sign * quaternion))
+            free.set_floating_root_servo_target("root", target)
+            free._host_step(np.zeros((2, 1)))
+            torques.append(free.get_floating_root_servo_wrench("root").torque)
+        np.testing.assert_allclose(torques[0], torques[1], atol=2e-6, rtol=2e-6)
+        np.testing.assert_allclose(np.linalg.norm(torques[0], axis=-1), 2 * np.pi, atol=2e-5)
+    finally:
+        free.close()
+        composite.close()
+
+
+def test_public_conformance_helper(tmp_path) -> None:
+    backend = _backend(tmp_path)
+    try:
+        assert_floating_root_servo_conformance(backend, "root")
+    finally:
+        backend.close()
+
+
+def test_force_and_torque_limits_match_mujoco(tmp_path) -> None:
+    cpu = _backend(tmp_path, "mujoco", name="cpu.xml")
+    device_backend = _backend(tmp_path / "cuda", name="cuda.xml")
+    try:
+        for backend in (cpu, device_backend):
+            backend.configure_floating_root_servo(
+                FloatingRootServoConfig(
+                    "root", kp_t=10, kp_r=2, max_force=0.75, max_torque=1.0
+                )
+            )
+            backend.set_floating_root_servo_target("root", [0.1, 0, 0, 1, 0, 0, 0])
+        cpu._host_step(np.zeros((2, 1)))
+        device_backend._host_step(np.zeros((2, 1)))
+        np.testing.assert_allclose(
+            np.linalg.norm(cpu.get_floating_root_servo_wrench("root").force, axis=-1),
+            0.75,
+        )
+        np.testing.assert_allclose(
+            np.linalg.norm(device_backend.get_floating_root_servo_wrench("root").force, axis=-1),
+            0.75,
+            atol=2e-6,
+        )
+        axis = np.array([1.0, -2.0, 0.5])
+        axis /= np.linalg.norm(axis)
+        target = np.concatenate((np.zeros(3), np_quat_from_angle_axis(np.pi, axis)))
+        for backend in (cpu, device_backend):
+            backend.set_floating_root_servo_target("root", target)
+        for backend in (cpu, device_backend):
+            backend._host_set_state(
+                np.arange(2),
+                np.tile(backend.get_default_qpos(), (2, 1)),
+                np.tile(backend.get_init_qvel(), (2, 1)),
+            )
+        cpu._host_step(np.zeros((2, 1)))
+        device_backend._host_step(np.zeros((2, 1)))
+        np.testing.assert_allclose(
+            np.linalg.norm(cpu.get_floating_root_servo_wrench("root").torque, axis=-1),
+            1.0,
+        )
+        np.testing.assert_allclose(
+            np.linalg.norm(device_backend.get_floating_root_servo_wrench("root").torque, axis=-1),
+            1.0,
+            atol=2e-6,
+        )
+    finally:
+        cpu.close()
+        device_backend.close()
