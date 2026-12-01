@@ -1813,10 +1813,10 @@ class SimBackend(abc.ABC):
         is overwritten. For free or distance roots, the first three of the six
         root columns are world-frame force applied at the child body's origin
         (not its center of mass), and the last three are body-frame torque. For
-        ball joints, the three columns are likewise body-frame torque. An
-        adapter whose native free-root coordinates differ translates the wrench
-        at injection time; the resident native value is not re-transformed as
-        the pose evolves, so pose-tracking controllers rewrite the channel.
+        ball joints, the three columns are likewise body-frame torque. Adapters
+        whose native coordinates differ translate the wrench at the boundary.
+        Newton converts at injection time, so pose-tracking controllers on that
+        adapter rewrite the channel as the pose evolves.
 
         Where supported, ``body_f`` has shape ``(num_envs, num_bodies, 6)`` and carries one
         world-frame spatial wrench per body in public body order, matching the

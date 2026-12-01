@@ -309,6 +309,7 @@ class SuperDexBackend(SimBackend):
         self._native_q = np.zeros((n, native_state_size), dtype=dtype)
         self._native_v = np.zeros_like(self._native_q)
         self._batch_forces = np.zeros_like(self._native_q)
+        self._persistent_joint_f = np.zeros((n, m.nv), dtype=dtype)
         self._env_ids = np.arange(n, dtype=np.intp)
         self._pending_wrench = np.zeros((n, len(m.body_names), 6), dtype=dtype)
         shape = (n, len(m.body_names), 3)
@@ -882,6 +883,34 @@ class SuperDexBackend(SimBackend):
             world.step(0)
         self._refresh(ids)
 
+    def _persistent_joint_f_native(self) -> np.ndarray:
+        """Convert public qvel-dual forces into the native actor-slot layout."""
+        m = self.model
+        native = np.zeros_like(self._batch_forces)
+        if not self._persistent_joint_f.any():
+            return native
+        if m.actor_plans:
+            for actor in m.actor_plans:
+                if actor.physical_kinematic:
+                    continue
+                public_columns = np.asarray(actor.native_order_qvel_indices, dtype=np.intp)
+                native_columns = np.asarray(actor.native_qvel_indices, dtype=np.intp)
+                native[:, native_columns] = self._persistent_joint_f[:, public_columns]
+                if actor.floating:
+                    public_qpos = np.asarray(actor.native_order_qpos_indices, dtype=np.intp)
+                    quaternion = self._qpos[:, public_qpos[3:7]]
+                    native[:, native_columns[3:6]] = np_quat_apply(
+                        quaternion,
+                        self._persistent_joint_f[:, public_columns[3:6]],
+                    )
+        else:
+            native[:] = self._persistent_joint_f
+            if m.floating:
+                native[:, 3:6] = np_quat_apply(
+                    self._qpos[:, 3:7], self._persistent_joint_f[:, 3:6]
+                )
+        return native
+
     def _host_step(
         self,
         ctrl: np.ndarray,
@@ -902,7 +931,12 @@ class SuperDexBackend(SimBackend):
             return
         self._reject_if_debugger_attached()
         m = self.model
-        if nsteps > 1 and self._pre_step_control_fn is None and not self._pending_wrench.any():
+        if (
+            nsteps > 1
+            and self._pre_step_control_fn is None
+            and not self._pending_wrench.any()
+            and not self._persistent_joint_f.any()
+        ):
             self._ctrl[:] = np.clip(
                 values, m.actuator_ctrl_ranges[:, 0], m.actuator_ctrl_ranges[:, 1]
             )
@@ -982,6 +1016,7 @@ class SuperDexBackend(SimBackend):
                             6, local_columns.size
                         )
                         generalized[local_columns] += jacobian.T @ self._pending_wrench[i, body]
+            self._batch_forces += self._persistent_joint_f_native()
             if m.actor_plans:
                 np.add.at(
                     self._batch_forces,
@@ -1055,8 +1090,9 @@ class SuperDexBackend(SimBackend):
             if m.actuator_force_ranges is not None:
                 force = np.clip(force, m.actuator_force_ranges[:, 0], m.actuator_force_ranges[:, 1])
             force = force * m.actuator_gear
+            persistent = self._persistent_joint_f_native()
             for i, world in enumerate(self._worlds):
-                generalized: np.ndarray = np.zeros(self._native_q.shape[1], dtype=self._dtype)
+                generalized: np.ndarray = persistent[i].copy()
                 for body in np.flatnonzero(np.any(self._pending_wrench[i] != 0, axis=1)):
                     link = self._links[i][m.body_link_indices[body]]
                     if m.actor_plans:
@@ -1814,6 +1850,38 @@ class SuperDexBackend(SimBackend):
         plan.write_control(ctrl)
         result: dict | None = plan.step(nsteps)
         return result
+
+    def set_generalized_force_tensor(
+        self,
+        *,
+        joint_f: Any | None = None,
+        body_f: Any | None = None,
+    ) -> None:
+        """Persist public-qvel generalized forces on the CPU host bridge."""
+        import torch
+
+        from .tensor import require_superdex_tensor_runtime
+
+        require_superdex_tensor_runtime(self)
+        if body_f is not None:
+            raise NotImplementedError("SuperDex generalized-force injection supports joint_f only")
+        if joint_f is None:
+            raise ValueError("SuperDex generalized-force injection requires joint_f")
+        if not isinstance(joint_f, torch.Tensor):
+            raise TypeError("SuperDex tensor joint_f must be a torch.Tensor")
+        expected = (self.num_envs, self.model.nv)
+        if tuple(joint_f.shape) != expected:
+            raise ValueError(f"SuperDex tensor joint_f must have shape {expected}")
+        if joint_f.dtype != torch.float32 or not bool(joint_f.is_contiguous()):
+            raise TypeError("SuperDex tensor joint_f must be contiguous float32")
+        if joint_f.device.type not in {"cpu", "cuda"}:
+            raise ValueError(
+                f"SuperDex tensor joint_f device must be CPU or CUDA, got {joint_f.device}"
+            )
+        values = joint_f.detach().cpu().numpy()
+        if not np.isfinite(values).all():
+            raise ValueError("SuperDex tensor joint_f must be finite")
+        self._persistent_joint_f[:] = values
 
     def set_state_tensor(
         self,

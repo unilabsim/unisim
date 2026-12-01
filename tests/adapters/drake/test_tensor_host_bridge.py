@@ -72,6 +72,10 @@ def backend():
     result._variant_assignment = None
     result._pre_step_control_fn = None
     result._pending_body_forces = np.zeros((3, 1, 3), dtype=np.float64)
+    result._persistent_joint_f = np.zeros((3, 1), dtype=np.float64)
+    result._floating_generalized_force_blocks = ()
+    result._generalized_force_supported_mask = np.ones(1, dtype=bool)
+    result._generalized_force_runtime_available = False
 
     runtime = _FakeRuntime(3)
     group = _DrakeRuntimeGroup(0, (0, 1, 2), runtime)
@@ -105,6 +109,7 @@ def test_tensor_capability_matrix_is_narrow_and_fail_closed(backend):
     assert capabilities.state_fields == frozenset({"qpos", "qvel"})
     assert capabilities.sensor_views
     assert capabilities.stepping
+    assert not capabilities.generalized_force_injection
     assert capabilities.selected_reset
     assert capabilities.packed_host_bridge
     assert capabilities.process_topology is TensorProcessTopology.IN_PROCESS
@@ -452,9 +457,9 @@ def test_packed_compile_and_hot_path_capabilities_fail_closed(backend, monkeypat
     np.testing.assert_allclose(after["qpos"].numpy(), before["qpos"].numpy())
 
     backend.apply_body_force(np.asarray((0,)), np.ones((3, 1, 3)))
-    with pytest.raises(NotImplementedError, match="interval randomization"):
-        plan.step(1)
-    backend._pending_body_forces.fill(0.0)
+    plan.write_control(torch.zeros((3, 1), dtype=torch.float32))
+    plan.step(1)
+    assert not backend._pending_body_forces.any()
 
 
 def test_packed_plan_close_releases_staging_and_fails_closed(backend):

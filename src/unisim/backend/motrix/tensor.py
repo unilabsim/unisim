@@ -57,6 +57,7 @@ def tensor_capabilities(backend: MotrixBackend) -> TensorLifecycleCapabilities:
         state_fields=_SUPPORTED_STATE_FIELDS,
         sensor_views=True,
         stepping=True,
+        generalized_force_injection=backend._supports_generalized_force_injection,
         selected_reset=True,
         reset_randomization=bool(reset_terms),
         device_reset_randomization=bool(packed_fields),

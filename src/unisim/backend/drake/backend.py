@@ -8,6 +8,7 @@ runtime calls and keeps UniLab's cached state/sensor views synchronized.
 
 from __future__ import annotations
 
+import inspect
 import sys
 import time
 import weakref
@@ -59,6 +60,7 @@ from unisim.entity_state import (
 from unisim.scene import SceneCfg, require_scene_composition_support
 from unisim.scene_compiler import compile_portable_scene
 from unisim.scene_layout import CompiledSceneLayout, EntityLayout, JointLayout
+from unisim.utils.math import np_quat_apply
 
 
 # ``drake-uni`` availability globals. These are cheap import-time probes so callers
@@ -166,6 +168,27 @@ def _load_drake_physics_config() -> Any:
 # actuated joint slices behind those root coordinates.
 ROOT_QPOS_DIM = 7
 ROOT_QVEL_DIM = 6
+
+
+def _runtime_supports_generalized_force(runtime: Any) -> bool:
+    """Return whether ``step`` explicitly accepts a fourth generalized-force array."""
+    declared = getattr(runtime, "supports_generalized_force_injection", None)
+    if declared is not None:
+        return bool(declared)
+    step = getattr(runtime, "step", None)
+    if not callable(step):
+        return False
+    try:
+        signature = inspect.signature(step)
+    except (TypeError, ValueError):
+        return False
+    positional = tuple(
+        parameter
+        for parameter in signature.parameters.values()
+        if parameter.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    )
+    return len(positional) >= 4
 
 
 # Small helper types.
@@ -362,6 +385,10 @@ class DrakeBackend(SimBackend):
                 composed.variant_plan is not None
             )
             self._scene_model_file = model_files[int(assignment[0])]
+            self._generalized_force_runtime_available = all(
+                _runtime_supports_generalized_force(group.runtime)
+                for group in self._runtime_groups
+            )
         except BaseException:
             self.close()
             raise
@@ -443,6 +470,30 @@ class DrakeBackend(SimBackend):
                 nv=int(model_info.nv),
                 nu=int(model_info.nu),
             )
+            self._persistent_joint_f = np.zeros(
+                (self._num_envs, self._model.nv), dtype=np.float64
+            )
+            self._floating_generalized_force_blocks = tuple(
+                (int(qpos_adr), int(qvel_adr))
+                for qpos_adr, qvel_adr, qpos_dim, qvel_dim in zip(
+                    getattr(model_info, "joint_qpos_adr", ()),
+                    getattr(model_info, "joint_qvel_adr", ()),
+                    getattr(model_info, "joint_qpos_dim", ()),
+                    getattr(model_info, "joint_qvel_dim", ()),
+                    strict=True,
+                )
+                if int(qpos_dim) == ROOT_QPOS_DIM and int(qvel_dim) == ROOT_QVEL_DIM
+            )
+            self._generalized_force_supported_mask = np.zeros(self._model.nv, dtype=bool)
+            for qvel_adr, qpos_dim, qvel_dim in zip(
+                getattr(model_info, "joint_qvel_adr", ()),
+                getattr(model_info, "joint_qpos_dim", ()),
+                getattr(model_info, "joint_qvel_dim", ()),
+                strict=True,
+            ):
+                if (int(qpos_dim), int(qvel_dim)) in {(1, 1), (ROOT_QPOS_DIM, ROOT_QVEL_DIM)}:
+                    start = int(qvel_adr)
+                    self._generalized_force_supported_mask[start : start + int(qvel_dim)] = True
             self._nthread = int(getattr(self._active_runtime(), "nthread", int(nthread)))
             # Runtime state and raw sensor views are refreshed after reset/step.
             initial_state = np.asarray(self._active_runtime().physics_state(), dtype=np.float64)
@@ -714,15 +765,16 @@ class DrakeBackend(SimBackend):
         start = time.perf_counter()
         try:
             timing_totals: dict[str, float] = {}
-            if self._pre_step_control_fn is None:
+            persistent_active = bool(self._persistent_joint_f.any())
+            if persistent_active:
+                self._require_generalized_force_runtime()
+            if self._pre_step_control_fn is None and not persistent_active:
                 for group in self._runtime_groups:
                     public_ids = np.asarray(group.public_ids, dtype=np.intp)
-                    runtime = group.runtime
-                    native_ctrl = values[public_ids]
-                    output = runtime.step(
-                        native_ctrl,
+                    output = self._step_runtime(
+                        group,
+                        values[public_ids],
                         step_count,
-                        self._pending_body_forces_or_none(group),
                     )
                     self._apply_runtime_output(group, output)
                     self._accumulate_timing(timing_totals, output)
@@ -730,14 +782,14 @@ class DrakeBackend(SimBackend):
                 for _ in range(step_count):
                     # Convert one complete public control row before dispatching it
                     # to local runtimes so callback order cannot affect physics.
-                    native_ctrl = self._apply_pre_step_control(values)
+                    native_ctrl = (
+                        values
+                        if self._pre_step_control_fn is None
+                        else self._apply_pre_step_control(values)
+                    )
                     for group in self._runtime_groups:
                         public_ids = np.asarray(group.public_ids, dtype=np.intp)
-                        output = group.runtime.step(
-                            native_ctrl[public_ids],
-                            1,
-                            self._pending_body_forces_or_none(group),
-                        )
+                        output = self._step_runtime(group, native_ctrl[public_ids], 1)
                         self._apply_runtime_output(group, output)
                         self._accumulate_timing(timing_totals, output)
         except BaseException:
@@ -1170,6 +1222,43 @@ class DrakeBackend(SimBackend):
         plan.write_control(ctrl)
         result: dict | None = plan.step(nsteps)
         return result
+
+    def set_generalized_force_tensor(
+        self,
+        *,
+        joint_f: Any | None = None,
+        body_f: Any | None = None,
+    ) -> None:
+        """Persist public-qvel generalized forces for a capable drake-uni runtime."""
+        import torch
+
+        from .tensor import require_drake_tensor_runtime
+
+        require_drake_tensor_runtime(self)
+        if body_f is not None:
+            raise NotImplementedError("Drake generalized-force injection supports joint_f only")
+        if joint_f is None:
+            raise ValueError("Drake generalized-force injection requires joint_f")
+        self._require_generalized_force_runtime()
+        if not isinstance(joint_f, torch.Tensor):
+            raise TypeError("Drake tensor joint_f must be a torch.Tensor")
+        expected = (self.num_envs, self.model.nv)
+        if tuple(joint_f.shape) != expected:
+            raise ValueError(f"Drake tensor joint_f must have shape {expected}")
+        if joint_f.dtype != torch.float32 or not bool(joint_f.is_contiguous()):
+            raise TypeError("Drake tensor joint_f must be contiguous float32")
+        if joint_f.device.type not in {"cpu", "cuda"}:
+            raise ValueError(
+                f"Drake tensor joint_f device must be CPU or CUDA, got {joint_f.device}"
+            )
+        values = joint_f.detach().cpu().numpy()
+        if not np.isfinite(values).all():
+            raise ValueError("Drake tensor joint_f must be finite")
+        if np.any(values[:, ~self._generalized_force_supported_mask]):
+            raise NotImplementedError(
+                "Drake joint_f supports only quaternion-floating and single-DoF joint columns"
+            )
+        self._persistent_joint_f[:] = values
 
     def set_state_tensor(
         self,
@@ -1637,6 +1726,48 @@ class DrakeBackend(SimBackend):
                 values[np.asarray(group.public_ids, dtype=np.intp)] = group_values
             public[name] = values
         return cast(dict[str, np.ndarray], public)
+
+    def _require_generalized_force_runtime(self) -> None:
+        if not self._generalized_force_runtime_available:
+            raise NotImplementedError(
+                "Drake joint_f injection requires a drake-uni runtime whose step accepts "
+                "a fourth generalized-force array; drake-uni 0.2.0 does not provide this "
+                "capability. Upgrade drake-uni or use a backend with joint_f support."
+            )
+
+    def _step_runtime(
+        self, group: _DrakeRuntimeGroup, ctrl: np.ndarray, nsteps: int
+    ) -> dict[str, Any]:
+        body_forces = self._pending_body_forces_or_none(group)
+        if self._generalized_force_runtime_available:
+            return cast(
+                dict[str, Any],
+                group.runtime.step(
+                    ctrl,
+                    nsteps,
+                    body_forces,
+                    self._persistent_joint_f_native(group),
+                ),
+            )
+        return cast(dict[str, Any], group.runtime.step(ctrl, nsteps, body_forces))
+
+    def _persistent_joint_f_native(self, group: _DrakeRuntimeGroup) -> np.ndarray:
+        public_ids = np.asarray(group.public_ids, dtype=np.intp)
+        public = self._persistent_joint_f[public_ids]
+        native = public.copy()
+        if not public.any():
+            return native
+        qpos = self._state_qpos()[public_ids]
+        for qpos_adr, qvel_adr in self._floating_generalized_force_blocks:
+            quaternion = qpos[:, qpos_adr + 3 : qpos_adr + 7]
+            native[:, qvel_adr : qvel_adr + 3] = np_quat_apply(
+                quaternion,
+                public[:, qvel_adr + 3 : qvel_adr + 6],
+            )
+            native[:, qvel_adr + 3 : qvel_adr + 6] = public[
+                :, qvel_adr : qvel_adr + 3
+            ]
+        return native
 
     def _pending_body_forces_or_none(self, group: _DrakeRuntimeGroup) -> np.ndarray | None:
         public_ids = np.asarray(group.public_ids, dtype=np.intp)
