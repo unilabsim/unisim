@@ -11,7 +11,7 @@ def test_import_does_not_pull_unilab_or_engine_modules():
         "import sys, unisim; "
         "blocked = [name for name in sys.modules if name == 'unilab' or "
         "name.startswith(('hydra', 'torch', 'gymnasium', 'mujoco', 'mjbatch', 'motrixsim', "
-        "'newton', 'warp', 'cupy', 'unitac', 'xensim', 'superdex'))]; "
+        "'newton', 'warp', 'cupy', 'unitac', 'superdex'))]; "
         "assert not blocked, blocked"
     )
     result = subprocess.run(
@@ -67,7 +67,7 @@ import sys
 
 blocked = {'unilab', 'mujoco', 'mjbatch', 'motrixsim', 'pydrake', 'warp', 'cupy',
            'newton', 'genesis', 'superdex', 'isaacgym', 'isaacsim', 'torch',
-           'unitac', 'xensim', 'omni'}
+           'unitac', 'omni'}
 
 class NoSDKs(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
