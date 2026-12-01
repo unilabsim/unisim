@@ -1791,18 +1791,22 @@ class SimBackend(abc.ABC):
         """Inject persistent generalized forces consumed at every physics substep.
 
         Declaring adapters (``TensorLifecycleCapabilities.generalized_force_injection``)
-        accept contiguous float32 Torch tensors on the adapter-required device:
+        accept contiguous float32 Torch tensors on the adapter-required device.
+        ``joint_f`` is required on every declaring adapter; ``body_f`` is an
+        adapter-documented optional channel and unsupported channels fail closed.
 
-        ``joint_f`` has shape ``(num_envs, nv)`` and carries generalized forces in
-        public qvel column order, matching the engine's ``Control.joint_f``
-        semantics: the solver consumes the value at every substep until it is
-        overwritten. For free or distance roots, the six root columns are the
-        world-frame wrench ``(f_x, f_y, f_z, t_x, t_y, t_z)`` applied at the
-        child body's center of mass. For ball joints, the three torque columns
-        are the body-frame torque, dual to the public body-frame angular
-        velocity qvel layout.
+        ``joint_f`` has shape ``(num_envs, nv)`` and carries generalized forces
+        dual to public qvel in the same column order: their dot product is
+        injected power. The solver consumes the value at every substep until it
+        is overwritten. For free or distance roots, the first three of the six
+        root columns are world-frame force applied at the child body's origin
+        (not its center of mass), and the last three are body-frame torque. For
+        ball joints, the three columns are likewise body-frame torque. An
+        adapter whose native free-root coordinates differ translates the wrench
+        at injection time; the resident native value is not re-transformed as
+        the pose evolves, so pose-tracking controllers rewrite the channel.
 
-        ``body_f`` has shape ``(num_envs, num_bodies, 6)`` and carries one
+        Where supported, ``body_f`` has shape ``(num_envs, num_bodies, 6)`` and carries one
         world-frame spatial wrench per body in public body order, matching the
         engine's ``State.body_f`` semantics: the first three components are the
         linear force applied at the body's center of mass and the last three

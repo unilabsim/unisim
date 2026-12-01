@@ -49,6 +49,20 @@ _HINGE_MODEL = """
 </mujoco>
 """
 
+_OFFSET_FREE_MODEL = """
+<mujoco model="unisim-mjwarp-offset-free-force">
+  <option timestep="0.005" gravity="0 0 0"/>
+  <worldbody>
+    <body name="root" pos="0.2 -0.1 0.3"
+          quat="0.18257418583505536 0.3651483716701107 0.5477225575051661 0.7302967433402214">
+      <freejoint name="root_joint"/>
+      <inertial pos="0.03 -0.02 0.04" mass="2" diaginertia="0.02 0.03 0.04"/>
+      <geom name="root_geom" type="sphere" size="0.05" mass="0" contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+
 _BALL_MODEL = _HINGE_MODEL.replace(
     '<joint name="hinge" type="hinge" axis="0 1 0"/>',
     '<joint name="wrist_ball" type="ball"/>',
@@ -179,6 +193,60 @@ def test_joint_and_body_channels_use_public_coordinates_and_compose_with_ctrl(
         assert views["qvel"][:, :3].abs().max().item() < 1e-5
     finally:
         backend.close()
+
+
+def test_offset_free_root_matches_mujoco_and_analytic_qacc(tmp_path: Path) -> None:
+    import mujoco
+
+    from unisim import MuJoCoBackend
+
+    gpu = _mjwarp(tmp_path / "gpu", _OFFSET_FREE_MODEL, "offset.xml")
+    cpu = MuJoCoBackend(
+        SceneCfg(
+            model_file=_write_model(tmp_path / "cpu", "offset.xml", _OFFSET_FREE_MODEL)
+        ),
+        num_envs=_NUM_ENVS,
+        sim_dt=_DT,
+    )
+    cpu.materialize()
+    try:
+        values = np.array(
+            [[1.2, -0.7, 0.4, 0.15, -0.1, 0.2], [-0.3, 0.8, 0.5, -0.2, 0.25, 0.1]],
+            dtype=np.float32,
+        )
+        views = gpu.get_state_views()
+        device = views["qpos"].device
+        gpu_force = torch.zeros(
+            (_NUM_ENVS, gpu.get_public_state_widths().nv), dtype=torch.float32, device=device
+        )
+        gpu_force[:, :6] = torch.as_tensor(values, device=device)
+        gpu.set_generalized_force_tensor(joint_f=gpu_force)
+        cpu_force = torch.zeros((_NUM_ENVS, cpu.nv), dtype=torch.float32)
+        cpu_force[:, :6] = torch.as_tensor(values)
+        cpu.set_generalized_force_tensor(joint_f=cpu_force)
+        gpu.step_tensor(_ctrl(gpu, device))
+        cpu.step_tensor(_ctrl(cpu))
+
+        gpu_qvel = gpu.get_state_views()["qvel"].cpu().numpy()
+        cpu_qvel = cpu.get_state_views("qvel")["qvel"].numpy()
+        np.testing.assert_allclose(gpu_qvel, cpu_qvel, rtol=4e-5, atol=4e-6)
+
+        model = mujoco.MjModel.from_xml_path(
+            _write_model(tmp_path, "native.xml", _OFFSET_FREE_MODEL)
+        )
+        initial_qpos = cpu.get_default_qpos()
+        expected = []
+        for row in range(_NUM_ENVS):
+            data = mujoco.MjData(model)
+            data.qpos[:] = initial_qpos
+            data.qfrc_applied[:] = values[row]
+            mujoco.mj_forward(model, data)
+            expected.append(data.qacc.copy() * _DT)
+        np.testing.assert_allclose(gpu_qvel, expected, rtol=4e-5, atol=4e-6)
+        np.testing.assert_allclose(cpu_qvel, expected, rtol=4e-5, atol=4e-6)
+    finally:
+        gpu.close()
+        cpu.close()
 
 
 def test_distance_root_and_ball_joint_coordinates(tmp_path: Path) -> None:

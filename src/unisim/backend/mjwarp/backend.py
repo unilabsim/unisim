@@ -4108,9 +4108,10 @@ class MjwarpBackend(SimBackend):
 
         ``joint_f`` is a contiguous float32 CUDA tensor with shape
         ``(num_envs, nv)`` in public qvel order and maps directly to MJWarp's
-        ``qfrc_applied``. Ball-joint torque columns remain dual to public
-        body-frame angular velocity; MJWarp uses the same coordinate, so no
-        rotation is applied at this boundary.
+        ``qfrc_applied``. Free-joint columns are world force at the body origin
+        followed by body-frame torque, dual to public qvel. Ball-joint torque
+        columns use the same body frame as public angular velocity; MJWarp uses
+        the same coordinates, so no conversion is applied at this boundary.
 
         ``body_f`` is a contiguous float32 CUDA tensor with shape
         ``(num_envs, num_bodies, 6)`` in public body order. Each row is a
