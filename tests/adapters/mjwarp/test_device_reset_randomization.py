@@ -19,7 +19,7 @@ MODEL = """<mujoco model='unisim-test-mjwarp-device-dr'>
   <worldbody><body name='base'><joint name='slide' type='slide' axis='1 0 0'/>
     <geom type='box' size='0.05 0.05 0.05'/></body></worldbody>
   <sensor><framepos name='base_pos' objtype='body' objname='base'/></sensor>
-  <actuator><motor joint='slide' ctrlrange='-10 10'/></actuator>
+  <actuator><position joint='slide' kp='1' kv='1' ctrlrange='-10 10'/></actuator>
 </mujoco>"""
 
 COM_MODEL = """<mujoco model='unisim-test-mjwarp-device-dr-com'>

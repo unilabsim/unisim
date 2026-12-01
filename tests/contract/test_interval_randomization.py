@@ -149,10 +149,15 @@ def test_reset_payload_to_host_dict_converts_populated_fields() -> None:
     from unisim.dr._host import reset_payload_to_host_dict
     from unisim.dr.types import TensorResetRandomizationPayload
 
-    payload = TensorResetRandomizationPayload(kp=torch.ones(2, 3), base_mass_delta=torch.zeros(2))
+    payload = TensorResetRandomizationPayload(
+        kp=torch.ones(2, 3),
+        kp_mask=torch.tensor([True, False, True]),
+        base_mass_delta=torch.zeros(2),
+    )
     host = reset_payload_to_host_dict(payload)
-    assert set(host) == {"kp", "base_mass_delta"}
+    assert set(host) == {"kp", "kp_mask", "base_mass_delta"}
     np.testing.assert_array_equal(host["kp"], np.ones((2, 3), dtype=np.float32))
+    np.testing.assert_array_equal(host["kp_mask"], np.array([True, False, True]))
     np.testing.assert_array_equal(host["base_mass_delta"], np.zeros(2, dtype=np.float32))
     with pytest.raises(TypeError, match="TensorResetRandomizationPayload"):
         reset_payload_to_host_dict(object())  # pyright: ignore[reportArgumentType]

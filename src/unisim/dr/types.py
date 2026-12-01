@@ -74,6 +74,8 @@ RESET_TERM_SPECS: tuple[ResetTermSpec, ...] = (
 )
 
 _RESET_TERM_NAMES = frozenset(spec.name for spec in RESET_TERM_SPECS)
+ACTUATOR_GAIN_MASK_FIELDS = frozenset({"kp_mask", "kd_mask"})
+_ACTUATOR_GAIN_MASK_TERMS = {"kp_mask": RESET_TERM_KP, "kd_mask": RESET_TERM_KD}
 
 
 def reset_term_spec(name: str) -> ResetTermSpec:
@@ -224,6 +226,7 @@ class DomainRandomizationCapabilities:
         default_factory=frozenset
     )
     supports_per_env_playback: bool = False
+    supports_actuator_gain_masks: bool = False
 
     def supports_reset_term(self, term: str) -> bool:
         """Return whether the backend declares ``term``."""
@@ -266,8 +269,11 @@ class TensorResetRandomizationPayload:
     ABSOLUTE values. The delta terms ``base_mass_delta`` and
     ``base_com_offset`` hold deltas that the consuming adapter merges with its
     baseline (``final = baseline + delta``); the packed reset transaction performs
-    that merge in Torch at commit time. Backends check requested terms against
-    :class:`DomainRandomizationCapabilities` and own any payload-device handling.
+    that merge in Torch at commit time. ``kp_mask`` and ``kd_mask`` are independent
+    one-dimensional boolean actuator-column selectors for their corresponding
+    tables; an omitted mask selects every compatible servo. Backends check requested
+    terms against :class:`DomainRandomizationCapabilities` and own any payload-device
+    handling.
     """
 
     base_mass_delta: Any | None = None
@@ -288,8 +294,15 @@ class TensorResetRandomizationPayload:
     geom_solimp: Any | None = None
     dof_damping: Any | None = None
     dof_frictionloss: Any | None = None
+    kp_mask: Any | None = None
+    kd_mask: Any | None = None
 
     def requested_terms(self) -> frozenset[str]:
+        return frozenset(
+            spec.name for spec in RESET_TERM_SPECS if getattr(self, spec.name) is not None
+        )
+
+    def requested_fields(self) -> frozenset[str]:
         return frozenset(
             payload_field.name
             for payload_field in fields(self)
@@ -297,7 +310,7 @@ class TensorResetRandomizationPayload:
         )
 
     def is_empty(self) -> bool:
-        return not self.requested_terms()
+        return not self.requested_fields()
 
 
 def validate_tensor_reset_payload(
@@ -305,13 +318,15 @@ def validate_tensor_reset_payload(
     *,
     device: Any | None = None,
     allowed_terms: Iterable[str] | None = None,
+    allow_actuator_gain_masks: bool = False,
 ) -> None:
     """Validate a torch-first reset payload with a lazy Torch import.
 
     Every populated field must be a ``torch.Tensor``. When ``device`` is given,
     all tensors must live on that device; when ``allowed_terms`` is given, any
-    requested term outside the allowlist fails closed naming the term. An empty
-    payload is valid and never imports Torch.
+    requested term outside the allowlist fails closed naming the term. Actuator
+    gain masks require explicit backend opt-in, a matching value table, boolean
+    dtype, and one-dimensional shape. An empty payload never imports Torch.
     """
     if not isinstance(payload, TensorResetRandomizationPayload):
         raise TypeError("payload must be a TensorResetRandomizationPayload")
@@ -320,25 +335,36 @@ def validate_tensor_reset_payload(
         unsupported = requested - frozenset(allowed_terms)
         if unsupported:
             raise ValueError(f"reset terms not allowed here: {sorted(unsupported)}")
-    if not requested:
+    populated = payload.requested_fields()
+    if not populated:
         return
     import torch
 
     accepted_device = None if device is None else torch.device(device)
     for payload_field in fields(payload):
-        value = getattr(payload, payload_field.name)
+        name = payload_field.name
+        value = getattr(payload, name)
         if value is None:
             continue
         if not isinstance(value, torch.Tensor):
             raise TypeError(
-                f"reset field {payload_field.name!r} must be a torch.Tensor, "
-                f"got {type(value).__name__}"
+                f"reset field {name!r} must be a torch.Tensor, got {type(value).__name__}"
             )
         if accepted_device is not None and value.device != accepted_device:
             raise ValueError(
-                f"reset field {payload_field.name!r} must live on {accepted_device}, "
-                f"got {value.device}"
+                f"reset field {name!r} must live on {accepted_device}, got {value.device}"
             )
+        if name not in ACTUATOR_GAIN_MASK_FIELDS:
+            continue
+        if not allow_actuator_gain_masks:
+            raise ValueError(f"reset field {name!r} is not supported by this backend")
+        term = _ACTUATOR_GAIN_MASK_TERMS[name]
+        if getattr(payload, term) is None:
+            raise ValueError(f"reset field {name!r} requires a populated {term!r} table")
+        if value.dtype != torch.bool:
+            raise TypeError(f"reset field {name!r} must have dtype torch.bool")
+        if value.ndim != 1:
+            raise ValueError(f"reset field {name!r} must be one-dimensional")
 
 
 @dataclass
