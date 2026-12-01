@@ -347,6 +347,13 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
         declare("tensor.state_fields", exact, "qpos, qvel, and ctrl")
         declare("tensor.sensor_views", exact, "SuperDex public named/tracked tensor sensor views")
         declare("tensor.stepping", exact, "SuperDex tensor stepping")
+        declare(
+            "tensor.generalized_force_injection",
+            exact,
+            "Persistent public-qvel joint_f with per-substep free-root frame conversion; "
+            "portable scenes support multiple free roots and whole-MJCF retains the "
+            "engine's single-free-root limit",
+        )
         declare("tensor.selected_reset", exact, "SuperDex selected-row tensor reset")
         declare(
             "tensor.reset_randomization",
@@ -385,6 +392,12 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
             "multi-actuator sums classify as force sensors in the public inventory",
         )
         declare("tensor.stepping", exact, "MotrixSim tensor stepping")
+        declare(
+            "tensor.generalized_force_injection",
+            exact,
+            "Persistent free-root joint_f through point-specific Link wrenches in "
+            "public qvel-dual coordinates; scalar-joint forces and body_f fail closed",
+        )
         declare("tensor.selected_reset", exact, "MotrixSim selected-row tensor reset")
         declare(
             "tensor.selected_reset_publication",
@@ -492,6 +505,14 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
         declare("tensor.state_fields", exact, "qpos, qvel, and ctrl")
         declare("tensor.sensor_views", exact, "Drake public named/tracked tensor sensor views")
         declare("tensor.stepping", exact, "Drake tensor stepping")
+        declare(
+            "tensor.generalized_force_injection",
+            exact,
+            "Persistent public-qvel joint_f with per-substep conversion to Drake's "
+            "angular-world/linear-world floating-joint order; drake-uni 0.2.0 fails "
+            "closed because its step has no generalized-force argument",
+            (CapabilityCondition("runtime.drake_uni.step", "fourth_generalized_force"),),
+        )
         declare("tensor.selected_reset", exact, "Drake selected-row tensor reset")
         declare(
             "tensor.reset_randomization",

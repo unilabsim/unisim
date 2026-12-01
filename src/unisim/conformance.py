@@ -299,6 +299,51 @@ def assert_ray_caster_conformance(caster: RayCaster) -> None:
     expect_raises(BackendError, lambda: caster.trace(down_origin, down_direction, 10.0))
 
 
+def assert_generalized_force_conformance(backend: SimBackend) -> None:
+    """Exercise the declared persistent joint_f lifecycle with a zero wrench.
+
+    Engine-owned tests cover nonzero dynamics, coordinate conversion, channel
+    addition, and reset persistence. This public check verifies only the common
+    tensor shape, stepping, selected-reset, and explicit-clear boundaries without
+    assuming that every adapter supports nonzero forces on every joint type.
+    """
+    capabilities = backend.get_tensor_capabilities()
+    assert capabilities.generalized_force_injection
+    try:
+        import torch
+    except ImportError:
+        return
+    if "cpu" in capabilities.torch_devices:
+        device = torch.device("cpu")
+    elif any(
+        label.split(":", maxsplit=1)[0] == "cuda" for label in capabilities.torch_devices
+    ):
+        if not torch.cuda.is_available():
+            return
+        device = torch.device("cuda", index=torch.cuda.current_device())
+    else:
+        return
+
+    widths = backend.get_public_state_widths()
+    joint_f = torch.zeros((backend.num_envs, widths.nv), dtype=torch.float32, device=device)
+    ctrl = torch.zeros(
+        (backend.num_envs, backend.num_actuators), dtype=torch.float32, device=device
+    )
+    backend.set_generalized_force_tensor(joint_f=joint_f)
+    backend.step_tensor(ctrl)
+
+    rows = torch.tensor([0], dtype=torch.int64, device=device)
+    qpos = torch.as_tensor(
+        np.asarray(backend.get_default_qpos(), dtype=np.float32)[None], device=device
+    ).contiguous()
+    qvel = torch.as_tensor(
+        np.asarray(backend.get_init_qvel(), dtype=np.float32)[None], device=device
+    ).contiguous()
+    backend.set_state_tensor(rows, qpos, qvel)
+    backend.step_tensor(ctrl)
+    backend.set_generalized_force_tensor(joint_f=torch.zeros_like(joint_f))
+
+
 def assert_backend_conformance(backend: SimBackend) -> None:
     """Run cheap shape/lifecycle checks against a materialized backend."""
     # Adapters may defer pool/worker allocation until the explicit cold-path
@@ -313,6 +358,8 @@ def assert_backend_conformance(backend: SimBackend) -> None:
     assert BackendCapability.STATE_READ in backend.capability_flags
     if backend.get_play_capabilities().supports_physics_state_playback:
         assert_physics_state_playback_conformance(backend)
+    if backend.get_tensor_capabilities().generalized_force_injection:
+        assert_generalized_force_conformance(backend)
     if backend.get_tensor_capabilities().packed_reset:
         assert_packed_reset_conformance(backend)
     assert_reset_randomization_conformance(backend)

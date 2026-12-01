@@ -1796,11 +1796,12 @@ class SimBackend(abc.ABC):
         ``joint_f`` has shape ``(num_envs, nv)`` and carries generalized forces in
         public qvel column order, matching the engine's ``Control.joint_f``
         semantics: the solver consumes the value at every substep until it is
-        overwritten. For free or distance roots, the six root columns are the
-        world-frame wrench ``(f_x, f_y, f_z, t_x, t_y, t_z)`` applied at the
-        child body's center of mass. For ball joints, the three torque columns
-        are the body-frame torque, dual to the public body-frame angular
-        velocity qvel layout.
+        overwritten. For free roots, the six root columns are dual to public
+        qvel: the first three are a world-frame force applied at the child body
+        origin (not its center of mass), and the last three are a body-frame
+        torque about that origin. For ball joints, the three torque columns are
+        the body-frame torque, dual to the public body-frame angular velocity
+        qvel layout.
 
         ``body_f`` has shape ``(num_envs, num_bodies, 6)`` and carries one
         world-frame spatial wrench per body in public body order, matching the
