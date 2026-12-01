@@ -41,7 +41,7 @@ backend.set_floating_root_servo_gains(
 
 A target is seven values `(x, y, z, qw, qx, qy, qz)`. A single pose broadcasts to selected rows; a two-dimensional pose has one row per selected environment. Nonzero target quaternions are normalized on write. Targets persist until overwritten, including across resets. The declaration-time target is each environment's current root pose.
 
-All four gains accept a scalar, one value per selected row, or the equivalent MJWarp device tensor. Omitted gain arguments remain unchanged. Gains must be finite and nonnegative. Reset ranges independently sample a uniform value per environment and gain; `low == high` is deterministic. Selected host, tensor, mask, and entity resets randomize only their selected rows. Gains without a range remain unchanged.
+All four gains accept a scalar, one value per selected row, or the equivalent MJWarp device tensor. Omitted gain arguments remain unchanged. Gains must be finite and nonnegative. Reset ranges independently sample a uniform value per environment and gain; `low == high` is deterministic. Selected host, tensor, mask, and entity resets randomize only their selected rows. Gains without a range remain unchanged. External Torch CUDA graph capture rejects reset randomization until the owner graph can pre-register the servo's generator state; eager execution and backend-owned graph paths remain available.
 
 For a composite base, name the chain's root body (the body owning the first slide joint). UniSim maps the public seven/six root columns to the three slides and terminal ball, and applies the wrench to the terminal ball body. This gives the same public semantics as a native free joint without treating the slide positions or ball quaternion differently.
 

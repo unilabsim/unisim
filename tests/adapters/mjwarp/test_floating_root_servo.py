@@ -14,6 +14,9 @@ from unisim import (
     assert_floating_root_servo_conformance,
     create_backend,
 )
+from unisim.backend.graph_capture import GraphCaptureError
+from unisim.dr.types import TensorResetRandomizationPayload
+from unisim.entities import ModelSourceDescriptor, SceneEntitySpec
 from unisim.scene import SceneCfg
 from unisim.utils.math import np_quat_from_angle_axis
 
@@ -234,48 +237,63 @@ def test_async_servo_step_reset_orders_device_randomization(
         backend.close()
 
 
-def test_external_capture_servo_step_and_mask_reset(tmp_path) -> None:
+@pytest.mark.parametrize("mask_reset", [False, True], ids=["selected", "mask"])
+def test_external_capture_servo_randomization_fails_closed_before_writes(
+    tmp_path, mask_reset: bool
+) -> None:
     backend = _backend(tmp_path)
     try:
         randomization = FloatingRootServoGainRandomization(
-            kp_t=(8.0, 8.0), kd_t=(2.0, 2.0), kp_r=(4.0, 4.0), kd_r=(1.0, 1.0)
+            kp_t=(8.0, 11.0), kd_t=(2.0, 4.0), kp_r=(4.0, 7.0), kd_r=(1.0, 3.0)
         )
         backend.configure_floating_root_servo(
             FloatingRootServoConfig("root", reset_randomization=randomization)
         )
         device = backend._persistent_joint_f.device
         views = backend.get_state_views(("qpos", "qvel"))
-        mask = torch.tensor([True, False], dtype=torch.bool, device=device)
-        qpos = views["qpos"].clone()
-        qvel = torch.zeros_like(views["qvel"])
-        ctrl = _ctrl(backend)
         servo = backend._floating_root_servos["root"]
-        target_pointer = servo.target.data_ptr()
-        gains_pointer = servo.gains.data_ptr()
+        qpos_before = views["qpos"].clone()
+        qvel_before = views["qvel"].clone()
+        gains_before = servo.gains.clone()
+        generator_before = servo._generator.get_state()
+        mass_before = backend._device_model.body_mass.numpy().copy()
+        mass_mirror_before = backend._dr_body_mass.copy()
+        ctrl = _ctrl(backend)
+        reset_mask = torch.tensor([True, False], dtype=torch.bool, device=device)
+        rows = torch.tensor([0], dtype=torch.int64, device=device)
+        reset_qpos = qpos_before + 0.25
+        reset_qvel = qvel_before + 0.5
+        full_mass = torch.full((2, backend._nbody), 5.0, dtype=torch.float32, device=device)
+        selected_mass = full_mass[:1].clone()
 
-        def cycle() -> None:
-            backend.step_tensor(ctrl)
-            backend.set_state_tensor_mask(mask, qpos, qvel)
-
-        cycle()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            with backend.torch_graph_capture_scope() as capture:
-                cycle()
-        graph.replay()
-        capture.replay_host_transitions()
+            with backend.torch_graph_capture_scope():
+                ctrl.zero_()  # Keep the otherwise rejected capture non-empty.
+                with pytest.raises(GraphCaptureError, match="private torch.Generator"):
+                    if mask_reset:
+                        backend.set_state_tensor_mask(
+                            reset_mask,
+                            reset_qpos,
+                            reset_qvel,
+                            TensorResetRandomizationPayload(body_mass=full_mass),
+                        )
+                    else:
+                        backend.set_state_tensor(
+                            rows,
+                            reset_qpos[:1],
+                            reset_qvel[:1],
+                            TensorResetRandomizationPayload(body_mass=selected_mass),
+                        )
+        assert backend._external_capture is None
         torch.cuda.synchronize()
 
-        gains = backend.get_floating_root_servo_gains("root")
-        np.testing.assert_array_equal(gains.kp_t, [8, 0])
-        np.testing.assert_array_equal(gains.kd_t, [2, 0])
-        np.testing.assert_array_equal(gains.kp_r, [4, 0])
-        np.testing.assert_array_equal(gains.kd_r, [1, 0])
-        torch.testing.assert_close(
-            backend.get_state_views(("qpos",))["qpos"][0], qpos[0], rtol=0, atol=0
-        )
-        assert servo.target.data_ptr() == target_pointer
-        assert servo.gains.data_ptr() == gains_pointer
+        torch.testing.assert_close(views["qpos"], qpos_before, rtol=0, atol=0)
+        torch.testing.assert_close(views["qvel"], qvel_before, rtol=0, atol=0)
+        torch.testing.assert_close(servo.gains, gains_before, rtol=0, atol=0)
+        assert torch.equal(servo._generator.get_state(), generator_before)
+        np.testing.assert_array_equal(backend._device_model.body_mass.numpy(), mass_before)
+        np.testing.assert_array_equal(backend._dr_body_mass, mass_mirror_before)
     finally:
         backend.close()
 
@@ -400,3 +418,62 @@ def test_force_and_torque_limits_match_mujoco(tmp_path) -> None:
     finally:
         cpu.close()
         device_backend.close()
+
+
+def _portable_backend(tmp_path: Path, xml: str):
+    warp.init()
+    if not bool(warp.get_device().is_cuda):
+        pytest.skip("portable floating-root servo acceptance requires real CUDA")
+    source = tmp_path / "entity.xml"
+    source.write_text(xml)
+    backend = create_backend(
+        "mjwarp",
+        SceneCfg(
+            entity_assets=(
+                SceneEntitySpec("hand", ModelSourceDescriptor(str(source))),
+            )
+        ),
+        num_envs=2,
+        sim_dt=_DT,
+        nconmax=32,
+        njmax=32,
+    )
+    backend.materialize()
+    return backend
+
+
+@pytest.mark.parametrize(
+    ("xml", "body_name", "terminal_body"),
+    (
+        (_FREE_XML, "hand/root", "hand/root"),
+        (_COMPOSITE_XML, "hand/mount_x", "hand/root"),
+    ),
+)
+def test_portable_qualified_root_servo_survives_selected_reset(
+    tmp_path: Path, xml: str, body_name: str, terminal_body: str
+) -> None:
+    backend = _portable_backend(tmp_path, xml)
+    try:
+        _configure(backend, body_name)
+        backend.set_floating_root_servo_target(body_name, _target(0.0))
+        assert backend._floating_root_servos[body_name].body_id == backend.get_body_id(
+            terminal_body
+        )
+        expected_force = np.tile(np.array([1.2, -0.6, 0.96], dtype=np.float32), (2, 1))
+        device = backend._persistent_joint_f.device
+        for _ in range(2):
+            backend._host_step(np.zeros((2, 1), dtype=np.float32))
+            np.testing.assert_allclose(
+                backend.get_floating_root_servo_wrench(body_name).force,
+                expected_force,
+                atol=1e-6,
+            )
+            rows = torch.arange(2, dtype=torch.int64, device=device)
+            qpos = np.broadcast_to(backend.get_default_qpos(), (2, backend._nq)).copy()
+            backend.set_state_tensor(
+                rows,
+                torch.as_tensor(qpos, dtype=torch.float32, device=device),
+                torch.zeros((2, backend._nv), dtype=torch.float32, device=device),
+            )
+    finally:
+        backend.close()

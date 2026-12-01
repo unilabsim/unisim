@@ -3368,12 +3368,11 @@ class NewtonBackend(SimBackend):
         device = self._tensor_device(env_indices.device)
         if qpos.device != device or qvel.device != device:
             raise ValueError("Newton tensor reset tensors must share one device")
+        tensor_randomization = self._validate_tensor_reset_payload(randomization, row_count=count)
         if count:
             self._validate_torch_reset_rows(env_indices)
         if count == 0:
             return {"timing": {"tensor_reset_ms": 0.0}}
-
-        tensor_randomization = self._validate_tensor_reset_payload(randomization, row_count=count)
 
         self._tensor_ensure_state()
         assert self._tensor_qpos is not None

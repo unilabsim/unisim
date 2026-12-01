@@ -154,9 +154,7 @@ def _state_commit_shell(fake: _CPUBackend, view):
     )
     backend._persistent_joint_f = torch.zeros((3, 5), dtype=torch.float32)
     backend._persistent_joint_f_scratch = torch.empty_like(backend._persistent_joint_f)
-    backend._persistent_joint_f_enabled = False
     backend._persistent_body_f = torch.zeros((3, 4, 6), dtype=torch.float32)
-    backend._persistent_body_f_enabled = False
     backend._dynamic_sensor_column_mask = None
     backend._authored_sensor_state_dirty = False
     backend._body_pair_contact_views = {}

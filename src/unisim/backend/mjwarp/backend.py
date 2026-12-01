@@ -650,7 +650,6 @@ class MjwarpBackend(SimBackend):
         import torch
 
         self._persistent_joint_f_scratch = torch.empty_like(self._persistent_joint_f)
-        self._persistent_joint_f_enabled = False
 
         self._nq = int(self._cpu_model.nq)
         self._nv = int(self._cpu_model.nv)
@@ -739,7 +738,6 @@ class MjwarpBackend(SimBackend):
             dtype=torch.float32,
             device=self._persistent_joint_f.device,
         )
-        self._persistent_body_f_enabled = False
         self._servo_base_xfrc = deps.warp.zeros(
             (self._num_envs, self._nbody),
             dtype=deps.warp.spatial_vector,
@@ -2357,10 +2355,16 @@ class MjwarpBackend(SimBackend):
         import torch
 
         stream = self._torch_execution_stream(device)
-        if self._external_capture is None:
-            stream.wait_stream(torch.cuda.current_stream(device))
+        caller_stream = torch.cuda.current_stream(device)
+        capturing = self._external_capture is not None
+        if not capturing:
+            stream.wait_stream(caller_stream)
         with torch.cuda.stream(stream):
-            yield stream
+            try:
+                yield stream
+            finally:
+                if not capturing:
+                    caller_stream.wait_stream(stream)
 
     def _prepare_reset_scratch(self) -> None:
         """Materialize and warm the bounded reset-forward data on the cold path."""
@@ -4366,6 +4370,18 @@ class MjwarpBackend(SimBackend):
             with torch.cuda.stream(stream):
                 servo.randomize_host(rows)
 
+    def _reject_floating_root_servo_randomization_capture(self) -> None:
+        if self._external_capture is None:
+            return
+        if any(
+            servo.config.reset_randomization is not None
+            for servo in self._floating_root_servos.values()
+        ):
+            raise GraphCaptureError(
+                "mjwarp floating-root servo reset_randomization uses a private "
+                "torch.Generator and cannot be captured by an external CUDA graph"
+            )
+
     def _randomize_floating_root_servos_device(
         self, rows: Any = None, reset_mask: Any = None
     ) -> None:
@@ -4373,16 +4389,11 @@ class MjwarpBackend(SimBackend):
             servo.randomize_device(rows=rows, reset_mask=reset_mask)
 
     def _save_persistent_joint_force(self) -> None:
-        if self._persistent_joint_f_enabled:
-            self._persistent_joint_f_scratch.copy_(self._persistent_joint_f, non_blocking=True)
+        self._persistent_joint_f_scratch.copy_(self._persistent_joint_f, non_blocking=True)
 
     def _restore_persistent_generalized_forces(self) -> None:
-        if self._persistent_joint_f_enabled:
-            self._persistent_joint_f.copy_(
-                self._persistent_joint_f_scratch, non_blocking=True
-            )
-        if self._persistent_body_f_enabled:
-            self._upload_persistent_body_force()
+        self._persistent_joint_f.copy_(self._persistent_joint_f_scratch, non_blocking=True)
+        self._upload_persistent_body_force()
 
     def _upload_persistent_body_force(self) -> None:
         """Resolve the native external-wrench channel from resident control.
@@ -4453,12 +4464,18 @@ class MjwarpBackend(SimBackend):
         with self._torch_execution_context(device):
             if joint_tensor is not None:
                 self._persistent_joint_f.copy_(joint_tensor, non_blocking=True)
-                self._persistent_joint_f_enabled = True
             if body_tensor is not None:
                 self._persistent_body_f.copy_(body_tensor, non_blocking=True)
-                self._persistent_body_f_enabled = True
 
     def _execute_host_step(
+        self,
+        ctrl: np.ndarray,
+        nsteps: int,
+    ) -> dict[str, float]:
+        with self._torch_execution_context(self._persistent_body_f.device):
+            return self._execute_host_step_streamed(ctrl, nsteps)
+
+    def _execute_host_step_streamed(
         self,
         ctrl: np.ndarray,
         nsteps: int,
@@ -4506,6 +4523,14 @@ class MjwarpBackend(SimBackend):
         }
 
     def _execute_host_step_with_pre_step_control(
+        self,
+        ctrl: np.ndarray,
+        nsteps: int,
+    ) -> dict[str, float]:
+        with self._torch_execution_context(self._persistent_body_f.device):
+            return self._execute_host_step_with_pre_step_control_streamed(ctrl, nsteps)
+
+    def _execute_host_step_with_pre_step_control_streamed(
         self,
         ctrl: np.ndarray,
         nsteps: int,
@@ -4821,6 +4846,7 @@ class MjwarpBackend(SimBackend):
         import torch
 
         self._require_entity_healthy()
+        self._reject_floating_root_servo_randomization_capture()
         device_randomization = None
         if randomization is not None:
             if not isinstance(randomization, TensorResetRandomizationPayload):
@@ -4984,6 +5010,7 @@ class MjwarpBackend(SimBackend):
         import torch
 
         self._require_entity_healthy()
+        self._reject_floating_root_servo_randomization_capture()
         if randomization is not None:
             if not isinstance(randomization, TensorResetRandomizationPayload):
                 raise TypeError(
@@ -5959,10 +5986,11 @@ class MjwarpBackend(SimBackend):
         # A plan may contain force and torque terms. The first device wrench
         # term initializes the one-shot channel from persistent control; later
         # terms accumulate into it.
-        if not self._device_xfrc_pending:
-            self._upload_persistent_body_force()
-        self._stable_device_xfrc_view()[:, :, channel].index_add_(1, ids, wrench)
-        self._device_xfrc_pending = True
+        with self._torch_execution_context(wrench.device):
+            if not self._device_xfrc_pending:
+                self._upload_persistent_body_force()
+            self._stable_device_xfrc_view()[:, :, channel].index_add_(1, ids, wrench)
+            self._device_xfrc_pending = True
 
     def apply_body_force(
         self,

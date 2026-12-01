@@ -25,8 +25,8 @@ from unisim.capabilities import (
     SupportLevel,
 )
 
-# Pin source evidence to the implementation reviewed for the M1 inventory.
-SOURCE_REVISION = "6d62d9ba40a1f637fb04da190fd38f64d02b05d1"
+# Pin source evidence to the implementation reviewed for the current inventory.
+SOURCE_REVISION = "729f6af3ee7991b3970f7019f15de5ca30c95e64"
 FEATURES = (
     "asset.mjcf",
     "asset.urdf",

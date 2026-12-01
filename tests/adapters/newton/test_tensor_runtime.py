@@ -78,7 +78,7 @@ def _portable_fake(entity_count: int) -> NewtonBackend:
     return backend
 
 
-@pytest.mark.parametrize("entry", ["selected", "mask"])
+@pytest.mark.parametrize("entry", ["selected", "mask", "empty"])
 @pytest.mark.parametrize("payload_kind", ["kp", "kd", "mask-only"])
 def test_tensor_reset_rejects_actuator_masks_before_native_reset(
     monkeypatch: pytest.MonkeyPatch,
@@ -106,16 +106,17 @@ def test_tensor_reset_rejects_actuator_masks_before_native_reset(
     term = "kd" if payload_kind == "kd" else "kp"
     fields = {f"{term}_mask": torch.ones(1, dtype=torch.bool)}
     if payload_kind != "mask-only":
-        row_count = 1 if entry == "selected" else 2
+        row_count = 0 if entry == "empty" else 1 if entry == "selected" else 2
         fields[term] = torch.ones((row_count, 1), dtype=torch.float32)
     payload = TensorResetRandomizationPayload(**fields)
 
     with pytest.raises(ValueError, match=f"{term}_mask.*not supported"):
-        if entry == "selected":
+        if entry in {"selected", "empty"}:
+            count = 0 if entry == "empty" else 1
             backend.set_state_tensor(
-                torch.tensor([1], dtype=torch.int64),
-                torch.zeros((1, 1), dtype=torch.float32),
-                torch.zeros((1, 1), dtype=torch.float32),
+                torch.arange(count, dtype=torch.int64),
+                torch.zeros((count, 1), dtype=torch.float32),
+                torch.zeros((count, 1), dtype=torch.float32),
                 payload,
             )
         else:

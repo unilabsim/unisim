@@ -294,9 +294,13 @@ class PackedResetTransaction:
         target = self.baseline(field)
         selected = target.index_select(0, rows)
         if columns is None:
-            selected.copy_(values)
-        else:
-            selected[:, columns] = values
+            promoted = self._preserve_untargeted(field, values, selected)
+            target.index_copy_(0, rows, promoted)
+            return
+        target_mask = self._target_masks.get(field)
+        if target_mask is not None:
+            values = self._torch.where(target_mask[columns], values, selected[:, columns])
+        selected[:, columns] = values
         target.index_copy_(0, rows, selected)
 
     def set_state_default(self, qpos: Any, qvel: Any) -> None:

@@ -20,6 +20,7 @@ from unisim import FloatingRootServoConfig, MjwarpBackend
 from unisim.dr.interval import TensorIntervalPayload
 from unisim.dr.types import (
     INTERVAL_TERM_BODY_FORCE,
+    INTERVAL_TERM_BODY_TORQUE,
     IntervalRandomizationPlan,
     IntervalTermOp,
 )
@@ -571,6 +572,49 @@ def test_non_default_stream_orders_async_force_rewrites(tmp_path: Path) -> None:
 
         torch.testing.assert_close(backend._persistent_joint_f, strong)
         assert backend.get_state_views()["qvel"][:, _HINGE_QVEL].abs().max().item() > 0.01
+    finally:
+        backend.close()
+
+
+def test_non_default_stream_accumulates_device_force_and_torque(tmp_path: Path) -> None:
+    backend = _mjwarp(tmp_path, base_name="base")
+    try:
+        device = backend._persistent_joint_f.device
+        body_id = backend._push_body_id
+        body_f = torch.zeros((_NUM_ENVS, backend._nbody, 6), device=device)
+        body_f[:, body_id, :3] = torch.tensor([0.2, -0.1, 0.05], device=device)
+        body_f[:, body_id, 3:] = torch.tensor([0.03, 0.04, -0.02], device=device)
+        force = torch.tensor([[[0.4, -0.2, 0.1]], [[-0.3, 0.5, 0.2]]], device=device)
+        torque = torch.tensor([[[0.06, -0.08, 0.09]], [[0.1, 0.02, -0.04]]], device=device)
+        body_ids = torch.tensor([body_id], dtype=torch.int64, device=device)
+        expected = body_f.clone()
+        expected[:, body_id, :3] += force[:, 0]
+        expected[:, body_id, 3:] += torque[:, 0]
+        torch.cuda.synchronize()
+
+        backend.set_generalized_force_tensor(body_f=body_f)
+        stream = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(stream):
+            backend.apply_interval_randomization(
+                IntervalRandomizationPlan(
+                    ops=(
+                        IntervalTermOp(
+                            INTERVAL_TERM_BODY_FORCE, force, body_ids=body_ids
+                        ),
+                        IntervalTermOp(
+                            INTERVAL_TERM_BODY_TORQUE, torque, body_ids=body_ids
+                        ),
+                    )
+                )
+            )
+        stream.synchronize()
+        torch.cuda.synchronize()
+
+        torch.testing.assert_close(
+            backend._stable_device_xfrc_view(), expected, rtol=0, atol=0
+        )
+        torch.testing.assert_close(backend._persistent_body_f, body_f, rtol=0, atol=0)
+        assert backend._device_xfrc_pending
     finally:
         backend.close()
 

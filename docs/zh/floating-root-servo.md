@@ -41,7 +41,7 @@ backend.set_floating_root_servo_gains(
 
 目标由七个数 `(x, y, z, qw, qx, qy, qz)` 组成。单个位姿广播到全部选中行；二维位姿按选中环境逐行提供。非零目标四元数在写入时归一化。目标持续生效直到被覆盖，reset 不会清除它。声明时的初始目标是各环境当前根位姿。
 
-四个增益均接受标量、每个选中行一个值，或 MJWarp 上对应的设备张量。未提供的增益参数保持不变。增益必须有限且非负。reset 范围为每个环境、每个增益独立采样均匀分布；`low == high` 表示固定值。selected host、tensor、mask 和 entity reset 只随机化选中行，没有范围的增益保持不变。
+四个增益均接受标量、每个选中行一个值，或 MJWarp 上对应的设备张量。未提供的增益参数保持不变。增益必须有限且非负。reset 范围为每个环境、每个增益独立采样均匀分布；`low == high` 表示固定值。selected host、tensor、mask 和 entity reset 只随机化选中行，没有范围的增益保持不变。在 owner graph 能预注册伺服的 generator state 之前，外部 Torch CUDA graph capture 会拒绝 reset 随机化；eager 与 backend-owned graph 路径仍可使用。
 
 复合基座使用链式根 body（拥有首个 slide joint 的 body）的名称。UniSim 把公共 7/6 根状态列映射到三个 slide 和终端 ball，并把 wrench 施加到终端 ball body。其公共语义与原生 free joint 一致，不会把 slide 位置或 ball 四元数当作另一套坐标处理。
 

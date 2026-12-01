@@ -14,6 +14,7 @@ from unisim import (
     assert_floating_root_servo_conformance,
     create_backend,
 )
+from unisim.entities import ModelSourceDescriptor, SceneEntitySpec
 from unisim.floating_root_servo import clip_vector_norm
 from unisim.scene import SceneCfg
 from unisim.utils.math import (
@@ -286,5 +287,60 @@ def test_public_conformance_helper(tmp_path) -> None:
     backend = _backend(tmp_path)
     try:
         assert_floating_root_servo_conformance(backend, "root")
+    finally:
+        backend.close()
+
+
+def _portable_backend(tmp_path: Path, xml: str):
+    source = tmp_path / "entity.xml"
+    source.write_text(xml)
+    backend = create_backend(
+        "mujoco",
+        SceneCfg(
+            entity_assets=(
+                SceneEntitySpec("hand", ModelSourceDescriptor(str(source))),
+            )
+        ),
+        num_envs=2,
+        sim_dt=_DT,
+        np_dtype=np.float64,
+    )
+    backend.materialize()
+    return backend
+
+
+@pytest.mark.parametrize(
+    ("xml", "body_name", "terminal_body"),
+    (
+        (_FREE_XML, "hand/root", "hand/root"),
+        (_COMPOSITE_XML, "hand/mount_x", "hand/root"),
+    ),
+)
+def test_portable_qualified_root_servo_survives_selected_reset(
+    tmp_path: Path, xml: str, body_name: str, terminal_body: str
+) -> None:
+    torch = pytest.importorskip("torch")
+    backend = _portable_backend(tmp_path, xml)
+    try:
+        _configure(backend, body_name)
+        backend.set_floating_root_servo_target(body_name, _target(0.0))
+        assert backend._floating_root_servos[body_name].body_id == backend.get_body_id(
+            terminal_body
+        )
+        expected_force = np.tile(np.array([1.2, -0.6, 0.96]), (2, 1))
+        for _ in range(2):
+            backend._host_step(np.zeros((2, 1)))
+            np.testing.assert_allclose(
+                backend.get_floating_root_servo_wrench(body_name).force,
+                expected_force,
+                atol=1e-12,
+            )
+            rows = torch.arange(2, dtype=torch.int64)
+            qpos = np.broadcast_to(backend.get_default_qpos(), (2, backend.nq)).copy()
+            backend.set_state_tensor(
+                rows,
+                torch.as_tensor(qpos, dtype=torch.float32),
+                torch.zeros((2, backend.nv), dtype=torch.float32),
+            )
     finally:
         backend.close()

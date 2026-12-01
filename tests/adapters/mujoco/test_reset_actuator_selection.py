@@ -334,3 +334,55 @@ def test_position_only_existing_model_writes_every_column_bit_for_bit(tmp_path: 
         np.testing.assert_array_equal(bias_after, expected_bias)
     finally:
         backend.close()
+
+
+ZERO_GAIN_MODEL = """<mujoco model='reset-zero-gain-actuators'>
+  <worldbody>
+    <body name='direct_body'><joint name='direct_joint' type='slide'/>
+      <geom type='box' size='0.05 0.05 0.05'/></body>
+    <body name='zero_velocity_body' pos='0 1 0'><joint name='zero_velocity_joint' type='slide'/>
+      <geom type='box' size='0.05 0.05 0.05'/></body>
+    <body name='position_body' pos='0 2 0'><joint name='position_joint' type='slide'/>
+      <geom type='box' size='0.05 0.05 0.05'/></body>
+  </worldbody>
+  <actuator>
+    <general name='zero_direct' joint='direct_joint' gaintype='fixed' biastype='affine'
+             gainprm='0' biasprm='0 0 0'/>
+    <velocity name='zero_velocity' joint='zero_velocity_joint' kv='0'/>
+    <position name='position' joint='position_joint' kp='20' kv='2'/>
+  </actuator>
+</mujoco>"""
+
+
+def test_zero_gain_actuators_are_not_velocity_servos(tmp_path: Path) -> None:
+    backend = _make_backend(tmp_path, ZERO_GAIN_MODEL)
+    try:
+        gain_before, bias_before = _actuator_tables(backend)
+        _reset(backend, kd=np.full((2, 3), 7.0, dtype=np.float32))
+        gain_after, bias_after = _actuator_tables(backend)
+        expected_gain = gain_before.copy()
+        expected_bias = bias_before.copy()
+        expected_bias[:, 2, 2] = -7.0
+        np.testing.assert_array_equal(gain_after, expected_gain)
+        np.testing.assert_array_equal(bias_after, expected_bias)
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("actuator_id", [0, 1])
+def test_zero_gain_actuator_selection_fails_closed(tmp_path: Path, actuator_id: int) -> None:
+    backend = _make_backend(tmp_path, ZERO_GAIN_MODEL)
+    try:
+        before = _actuator_tables(backend)
+        selection = np.zeros(3, dtype=bool)
+        selection[actuator_id] = True
+        with pytest.raises(ValueError, match="kd"):
+            _reset(
+                backend,
+                kd=np.full((2, 3), 7.0, dtype=np.float32),
+                kd_mask=selection,
+            )
+        np.testing.assert_array_equal(_actuator_tables(backend)[0], before[0])
+        np.testing.assert_array_equal(_actuator_tables(backend)[1], before[1])
+    finally:
+        backend.close()

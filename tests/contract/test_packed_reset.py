@@ -189,6 +189,23 @@ def test_composer_promotes_only_actuator_columns_written_by_backend(mask_commit:
     torch.testing.assert_close(transaction.baseline(RESET_TERM_KP), expected)
 
 
+@pytest.mark.parametrize("columns", [None, [0, 1, 2]])
+def test_public_baseline_promotion_respects_actuator_target_mask(
+    columns: list[int] | None,
+) -> None:
+    backend = _ComposerBackend()
+    backend.actuator_target_mask = np.array([True, False, True])
+    transaction = PackedResetTransaction(backend)
+    rows = torch.tensor([1, 3], dtype=torch.int64)
+    column_tensor = None if columns is None else torch.tensor(columns, dtype=torch.int64)
+    values = torch.full((2, 3), 40.0)
+    transaction.promote_baseline(RESET_TERM_KP, rows, values, columns=column_tensor)
+
+    expected = torch.full((4, 3), 20.0)
+    expected[rows[:, None], torch.tensor([0, 2])[None, :]] = 40.0
+    torch.testing.assert_close(transaction.baseline(RESET_TERM_KP), expected)
+
+
 def test_composer_discard_and_persistent_channels() -> None:
     backend = _ComposerBackend()
     transaction = PackedResetTransaction(backend)

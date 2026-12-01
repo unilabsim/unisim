@@ -16,6 +16,7 @@ def mujoco_servo_actuator_masks(
     position = fixed_affine & (gain[:, 0] != 0.0) & (bias[:, 1] == -gain[:, 0])
     velocity = (
         fixed_affine
+        & (gain[:, 0] != 0.0)
         & (bias[:, 0] == 0.0)
         & (bias[:, 1] == 0.0)
         & (bias[:, 2] == -gain[:, 0])
