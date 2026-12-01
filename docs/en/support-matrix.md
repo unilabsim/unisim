@@ -156,6 +156,7 @@ The following table is generated from `get_adapter_capabilities()` in `src/unisi
 | `tensor.sensor_views` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
 | `tensor.stepping` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
 | `tensor.generalized_force_injection` | unknown | unknown | unknown | unknown | exact | exact | unknown | unknown | unknown | unknown |
+| `tensor.floating_root_servo` | exact | unknown | unknown | unknown | exact | unknown | unknown | unknown | unknown | unknown |
 | `tensor.actuator_gain_scaling` | unknown | unknown | unknown | unknown | exact | exact | unknown | unknown | unknown | unknown |
 | `tensor.selected_reset` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
 | `tensor.selected_reset_publication` | exact | exact | exact | unknown | exact | unknown | unknown | unknown | exact | exact |

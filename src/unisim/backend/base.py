@@ -18,6 +18,11 @@ from unisim.dr.types import (
     _validate_reset_term,
 )
 from unisim.entities import SceneResetRequest
+from unisim.floating_root_servo import (
+    FloatingRootServoConfig,
+    FloatingRootServoGainBatch,
+    FloatingRootServoWrench,
+)
 from unisim.inspection import ImportReport
 from unisim.ray_query import (
     RayCollisionDescription,
@@ -167,6 +172,9 @@ __all__ = [
     "DebugOverlayGetter",
     "DebugPrimitiveKind",
     "DomainRandomizationCapabilities",
+    "FloatingRootServoConfig",
+    "FloatingRootServoGainBatch",
+    "FloatingRootServoWrench",
     "HeightScanner",
     "HostBodyPoseViews",
     "HostBridgeTransferPlan",
@@ -308,6 +316,7 @@ class TensorLifecycleCapabilities:
     sensor_views: bool = False
     stepping: bool = False
     generalized_force_injection: bool = False
+    floating_root_servo: bool = False
     actuator_gain_scaling: bool = False
     selected_reset: bool = False
     reset_randomization: bool = False
@@ -348,6 +357,7 @@ class TensorLifecycleCapabilities:
                     self.sensor_views,
                     self.stepping,
                     self.generalized_force_injection,
+                    self.floating_root_servo,
                     self.actuator_gain_scaling,
                     self.selected_reset,
                     self.reset_randomization,
@@ -417,6 +427,8 @@ class TensorLifecycleCapabilities:
             raise ValueError("tensor state views require at least one declared state field")
         if self.generalized_force_injection and not self.stepping:
             raise ValueError("tensor generalized-force injection requires tensor stepping")
+        if self.floating_root_servo and not self.stepping:
+            raise ValueError("floating-root servo requires tensor stepping")
         if self.actuator_gain_scaling and not self.stepping:
             raise ValueError("tensor actuator-gain scaling requires tensor stepping")
         if self.selected_reset_publication is not None and not self.selected_reset:
@@ -2241,6 +2253,83 @@ class SimBackend(abc.ABC):
     # ------------------------------------------------------------------ #
     # Simulation control                                                   #
     # ------------------------------------------------------------------ #
+
+    def configure_floating_root_servo(self, config: FloatingRootServoConfig) -> None:
+        """Declare one persistent per-substep SE(3) floating-root servo.
+
+        Servo force is a world-frame force at the root body origin; torque is
+        expressed in the root body frame. Targets contain world xyz + wxyz.
+        The declaration, gains, target and optional reset distributions are
+        backend-independent. Unsupported backends fail closed here.
+        """
+        del config
+        raise NotImplementedError(
+            f"{self.backend_type} does not support declarative floating-root servos"
+        )
+
+    def set_floating_root_servo_target(
+        self, body_name: str, pose: Any, env_ids: Any = None
+    ) -> None:
+        """Persist a world xyz + wxyz target on all or selected environments."""
+        del body_name, pose, env_ids
+        raise NotImplementedError(
+            f"{self.backend_type} does not support declarative floating-root servos"
+        )
+
+    def set_floating_root_servo_gains(
+        self,
+        body_name: str,
+        *,
+        kp_t: Any = None,
+        kd_t: Any = None,
+        kp_r: Any = None,
+        kd_r: Any = None,
+        env_ids: Any = None,
+    ) -> None:
+        """Write scalar or selected-row isotropic gains; ``None`` is unchanged."""
+        del body_name, kp_t, kd_t, kp_r, kd_r, env_ids
+        raise NotImplementedError(
+            f"{self.backend_type} does not support declarative floating-root servos"
+        )
+
+    def get_floating_root_servo_gains(self, body_name: str) -> FloatingRootServoGainBatch:
+        """Read detached per-environment gains for one declared servo."""
+        del body_name
+        raise NotImplementedError(
+            f"{self.backend_type} does not support declarative floating-root servos"
+        )
+
+    def get_floating_root_servo_wrench(self, body_name: str) -> FloatingRootServoWrench:
+        """Read the previous substep's origin-world force and body-frame torque."""
+        del body_name
+        raise NotImplementedError(
+            f"{self.backend_type} does not support declarative floating-root servos"
+        )
+
+    def set_floating_root_servo_target_tensor(
+        self, body_name: str, pose: Any, env_indices: Any = None
+    ) -> None:
+        """Write a full-width or selected-row target through the tensor lifecycle."""
+        del body_name, pose, env_indices
+        raise NotImplementedError(
+            f"{self.backend_type} does not support tensor floating-root servo targets"
+        )
+
+    def set_floating_root_servo_gains_tensor(
+        self, body_name: str, gains: Any, env_indices: Any = None
+    ) -> None:
+        """Write full-width or selected-row ``(kp_t, kd_t, kp_r, kd_r)`` values."""
+        del body_name, gains, env_indices
+        raise NotImplementedError(
+            f"{self.backend_type} does not support tensor floating-root servo gains"
+        )
+
+    def get_floating_root_servo_wrench_tensor(self, body_name: str) -> FloatingRootServoWrench:
+        """Return stable device views of the last-substep servo wrench."""
+        del body_name
+        raise NotImplementedError(
+            f"{self.backend_type} does not support tensor floating-root servo readback"
+        )
 
     def set_pre_step_control(self, fn: PreStepControlFn | None) -> None:
         """Register an env-owned policy-control to physics-control converter.

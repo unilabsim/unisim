@@ -60,6 +60,7 @@ FEATURES = (
     "tensor.sensor_views",
     "tensor.stepping",
     "tensor.generalized_force_injection",
+    "tensor.floating_root_servo",
     "tensor.actuator_gain_scaling",
     "tensor.selected_reset",
     "tensor.selected_reset_publication",
@@ -242,6 +243,11 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
             "Persistent per-substep joint_f/body_f injection through set_generalized_force_tensor",
         )
         declare(
+            "tensor.floating_root_servo",
+            exact,
+            "Fixed-address per-substep floating-root SE(3) servo with tensor targets and readback",
+        )
+        declare(
             "tensor.actuator_gain_scaling",
             exact,
             "Persistent authored-default position/velocity gain scaling for selected "
@@ -305,6 +311,11 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
         declare("tensor.state_fields", exact, "qpos, qvel, and ctrl")
         declare("tensor.sensor_views", exact, "MuJoCo public tensor sensor views")
         declare("tensor.stepping", exact, "MuJoCo tensor stepping")
+        declare(
+            "tensor.floating_root_servo",
+            exact,
+            "Host per-substep floating-root SE(3) servo with persistent targets and reset gains",
+        )
         declare("tensor.selected_reset", exact, "MuJoCo selected-row tensor reset")
         declare(
             "tensor.selected_reset_publication",
