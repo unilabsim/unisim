@@ -305,6 +305,12 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
         declare("tensor.state_fields", exact, "qpos, qvel, and ctrl")
         declare("tensor.sensor_views", exact, "MuJoCo public tensor sensor views")
         declare("tensor.stepping", exact, "MuJoCo tensor stepping")
+        declare(
+            "tensor.generalized_force_injection",
+            exact,
+            "Persistent per-substep joint_f injection through set_generalized_force_tensor; "
+            "body_f remains unsupported",
+        )
         declare("tensor.selected_reset", exact, "MuJoCo selected-row tensor reset")
         declare(
             "tensor.selected_reset_publication",

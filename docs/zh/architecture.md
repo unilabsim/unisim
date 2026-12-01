@@ -32,6 +32,8 @@ body 质心偏移（`body_ipos`，即质心在各 body 局部坐标系中的位�
 
 外部 body wrench 在支持该能力的适配器上保持同一生命周期。`apply_body_force()` 接受可选的世界系力矩通道（力与力矩作用于目标 body 的质心，与 MuJoCo `xfrc_applied` 语义一致），`body_force` 与 `body_torque` 区间项共享同一暂存区，同一控制步内的多次提交可叠加，暂存 wrench 会作用于下一次 `step()` 调用的每个子步，随后被消费。新的 plan 会替换尚未消费的旧 plan，局部 reset 只清理被 reset 世界的暂存行。Mapped IsaacSim entity scene 使用 IsaacLab 外部 wrench 缓冲实现该固定区间生命周期，并可与下述动态 callback wrench 叠加合成。
 
+持久广义力控制不同于上述一次性 body wrench 生命周期。声明该能力的后端通过 `set_generalized_force_tensor(joint_f=...)` 接受 `(num_envs, nv)` 张量，其列与公共 qvel 对偶：free/distance 根依次是作用于 body 原点的世界系力与本体系力矩，ball 列是本体系力矩。该值在每个子步、后续 step 与 reset 后持续生效，直到被覆盖；写零清除，并与执行器控制及暂存 body wrench 相加。MuJoCo/MJBatch 实现此 `joint_f` 通道，对持久 `body_f` 快速失败；MJWarp 与 Newton 还支持 `body_f`。Newton 在注入时转换其原生 free 根质心/世界系对偶，MuJoCo 与 MJWarp 则直接使用公共 free-joint 坐标。
+
 `SimBackend.set_pre_step_control()` 在每个物理子步前转换策略控制。回调还可以额外返回携带动态 body wrench 的 `PreStepControlOutput`：wrench 每个子步从头重算（绝不跨子步或跨控制步累积），与暂存的区间 wrench 叠加合成，并在 `step()` 调用结束时一并清理。支持 wrench 的适配器会在 callback 路径内把 tracked-body 世界状态刷新到子步起始状态——MuJoCo 上使用 mjbatch 的 split-substep 传感器增量拷出（`mjbatch-uni >= 0.2.1`，硬性执行器要求），在每个子步边界以 memcpy 代价刷新 tracked 世界系传感器视图；在回调内部调用区间/力暂存 API 会快速失败，回调必须改为返回自己的 wrench。仅支持 ctrl 的适配器对 wrench 返回值抛出 `NotImplementedError`，而不是静默降级为只取 `ctrl` 分量。
 
 上述 callback 段落描述的是支持动态 callback 的适配器。Mapped IsaacSim entity scene 通过每个公开物理子步执行一次 worker STEP，并在每次 callback 前刷新共享状态来支持宿主 callback；这是正确性路径，不是 #152 跟踪的 device-resident controller 或性能路径。legacy IsaacSim model-file callback 仍不支持。

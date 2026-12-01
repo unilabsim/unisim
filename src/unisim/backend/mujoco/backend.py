@@ -866,6 +866,7 @@ class MuJoCoBackend(SimBackend):
         self._num_dof_pos = self.nq - self._root_qpos_dim
         self._num_dof_vel = self.nv - self._root_qvel_dim
         self._interval_root_velocity_qvel_ids = self._resolve_interval_root_velocity_qvel_ids()
+        self._persistent_joint_f = np.zeros((num_envs, self.nv), dtype=np.float64)
 
         # Host-side state storage, replaced by the batch's bound views at
         # materialize().  Until then these arrays answer getter calls (cold
@@ -1554,7 +1555,7 @@ class MuJoCoBackend(SimBackend):
                 self._time_view[rows] = 0
                 self._xfrc_view[rows] = 0
                 self._warm_view[rows] = 0
-                self._entity_qfrc_view[rows] = 0
+                self._entity_qfrc_view[rows] = self._persistent_joint_f[rows]
             model_update = 0.0
             if plan.model_writes:
                 model_update_started = time.perf_counter()
@@ -1588,8 +1589,11 @@ class MuJoCoBackend(SimBackend):
                 self._act_view[row_columns(rows, plan.activation_clear)] = (
                     0 if plan.activation_values is None else plan.activation_values
                 )
-                self._entity_qfrc_view[row_columns(rows, plan.force_dof_clear)] = 0
-                self._warm_view[row_columns(rows, plan.force_dof_clear)] = 0
+                selected_force_dofs = row_columns(rows, plan.force_dof_clear)
+                self._entity_qfrc_view[selected_force_dofs] = self._persistent_joint_f[
+                    selected_force_dofs
+                ]
+                self._warm_view[selected_force_dofs] = 0
                 self._xfrc_view[row_columns(rows, plan.force_body_clear)] = 0
             pending = self._pending_xfrc_applied.reshape(self._num_envs, self._model.nbody, 6)
             pending[row_columns(rows, plan.force_body_clear)] = 0
@@ -1755,6 +1759,7 @@ class MuJoCoBackend(SimBackend):
         # configured dtype.
         self._ctrl_view = batch.bind("ctrl")
         self._entity_qfrc_view = batch.bind("qfrc_applied")
+        self._entity_qfrc_view[:] = self._persistent_joint_f
         if self._entity_layout is not None:
             self._act_view[:] = self._entity_defaults["act"]
             self._ctrl_view[:] = self._entity_defaults["ctrl"]
@@ -2148,6 +2153,7 @@ class MuJoCoBackend(SimBackend):
         self._num_dof_pos = self.nq - self._root_qpos_dim
         self._num_dof_vel = self.nv - self._root_qvel_dim
         self._interval_root_velocity_qvel_ids = self._resolve_interval_root_velocity_qvel_ids()
+        self._persistent_joint_f = np.zeros((self._num_envs, self.nv), dtype=np.float64)
 
         self._time_view = np.zeros((self._num_envs,), dtype=self._np_dtype)
         self._qpos_view = np.asarray(build.default_qpos[assignment], dtype=self._np_dtype).copy()
@@ -2423,6 +2429,7 @@ class MuJoCoBackend(SimBackend):
             state_fields=frozenset({"qpos", "qvel", "ctrl"}),
             sensor_views=True,
             stepping=True,
+            generalized_force_injection=True,
             selected_reset=True,
             reset_randomization=bool(dr.supported_reset_terms),
             device_reset_randomization=bool(packed_fields),
@@ -2824,6 +2831,55 @@ class MuJoCoBackend(SimBackend):
         except BaseException:
             self._entity_faulted = True
             raise
+
+    def set_generalized_force_tensor(
+        self,
+        *,
+        joint_f: Any | None = None,
+        body_f: Any | None = None,
+    ) -> None:
+        """Set persistent public-qvel-order generalized forces on the host bridge.
+
+        Free-joint columns are dual to public qvel: world force at the body
+        origin followed by body-frame torque. MuJoCo consumes the same native
+        coordinates through ``qfrc_applied``. The adapter-owned copy restores
+        that channel after native resets. Persistent ``body_f`` is not
+        implemented; the existing one-shot interval wrench remains separate.
+        """
+        import torch
+
+        self._require_entity_healthy()
+        self._reject_wrench_write_inside_pre_step_control("set_generalized_force_tensor")
+        if joint_f is None and body_f is None:
+            raise ValueError("MuJoCo generalized-force injection requires joint_f or body_f")
+        if body_f is not None:
+            raise NotImplementedError(
+                "MuJoCo persistent generalized-force injection supports joint_f only; "
+                "body_f is not implemented"
+            )
+        assert joint_f is not None
+        if not isinstance(joint_f, torch.Tensor):
+            raise TypeError("MuJoCo tensor joint_f must be a torch.Tensor")
+        expected = (self._num_envs, self.nv)
+        if tuple(joint_f.shape) != expected:
+            raise ValueError(
+                f"MuJoCo tensor joint_f must have shape {expected}, got {tuple(joint_f.shape)}"
+            )
+        if joint_f.dtype != torch.float32 or not bool(joint_f.is_contiguous()):
+            raise TypeError("MuJoCo tensor joint_f must be contiguous float32")
+        validate_torch_device(
+            self.get_tensor_capabilities().torch_devices,
+            joint_f.device,
+            label="MuJoCo tensor joint_f",
+        )
+        if not bool(torch.isfinite(joint_f).all()):
+            raise ValueError("MuJoCo tensor joint_f must contain finite values")
+        if joint_f.is_cuda:
+            torch.cuda.current_stream(joint_f.device).synchronize()
+        values = joint_f.detach().cpu().numpy()
+        self._persistent_joint_f[:] = values
+        if self._pool is not None:
+            self._entity_qfrc_view[:] = self._persistent_joint_f
 
     def step_tensor(self, ctrl: Any, nsteps: int = 1) -> dict | None:
         """Bridge an accelerator control tensor to CPU physics."""

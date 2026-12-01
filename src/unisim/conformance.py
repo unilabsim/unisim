@@ -313,9 +313,71 @@ def assert_backend_conformance(backend: SimBackend) -> None:
     assert BackendCapability.STATE_READ in backend.capability_flags
     if backend.get_play_capabilities().supports_physics_state_playback:
         assert_physics_state_playback_conformance(backend)
+    if backend.get_tensor_capabilities().generalized_force_injection:
+        assert_generalized_force_injection_conformance(backend)
     if backend.get_tensor_capabilities().packed_reset:
         assert_packed_reset_conformance(backend)
     assert_reset_randomization_conformance(backend)
+
+
+def assert_generalized_force_injection_conformance(backend: SimBackend) -> None:
+    """Exercise persistent joint-force writes, stepping, reset, and clearing.
+
+    Adapter suites own engine-specific numerical checks. This public-contract
+    check only requires the common ``joint_f`` channel and restores both the
+    force and generalized state before returning.
+    """
+    capabilities = backend.get_tensor_capabilities()
+    assert capabilities.stepping
+    try:
+        import torch
+    except ImportError:
+        return
+
+    if "cpu" in capabilities.torch_devices:
+        device = torch.device("cpu")
+    elif any(
+        label.split(":", maxsplit=1)[0] == "cuda" for label in capabilities.torch_devices
+    ):
+        if not torch.cuda.is_available():
+            return
+        device = torch.device("cuda", index=torch.cuda.current_device())
+    else:
+        return
+
+    widths = backend.get_public_state_widths()
+    if widths.nv == 0:
+        return
+    initial = backend.get_state_views(("qpos", "qvel"), device=device)
+    initial_qpos = initial["qpos"].detach().clone()
+    initial_qvel = initial["qvel"].detach().clone()
+    joint_f = torch.zeros(
+        (backend.num_envs, widths.nv), dtype=torch.float32, device=device
+    )
+    joint_f[:, 0] = 0.01
+    zeros = torch.zeros_like(joint_f)
+    ctrl = torch.zeros(
+        (backend.num_envs, backend.num_actuators), dtype=torch.float32, device=device
+    )
+    rows = torch.arange(backend.num_envs, dtype=torch.int64, device=device)
+
+    def step_and_check() -> None:
+        result = backend.step_tensor(ctrl)
+        completion = result.get("completion") if result is not None else None
+        if completion is not None:
+            completion.wait_before_read()
+        current = backend.get_state_views(("qpos", "qvel"), device=device)
+        assert bool(torch.isfinite(current["qpos"]).all())
+        assert bool(torch.isfinite(current["qvel"]).all())
+
+    backend.set_generalized_force_tensor(joint_f=joint_f)
+    try:
+        step_and_check()
+        backend.set_state_tensor(rows[:1], initial_qpos[:1], initial_qvel[:1])
+        step_and_check()
+    finally:
+        backend.set_generalized_force_tensor(joint_f=zeros)
+        backend.set_state_tensor(rows, initial_qpos, initial_qvel)
 
 
 def assert_reset_randomization_conformance(backend: SimBackend) -> None:

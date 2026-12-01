@@ -3024,13 +3024,19 @@ class NewtonBackend(SimBackend):
         substep until overwritten; ``state.clear_forces()`` never touches
         control arrays, and tensor/host resets do not clear it either.
 
+        Free-joint columns are world force at the body origin followed by
+        body-frame torque, dual to public qvel. They convert once at injection
+        time into Newton's COM-origin linear velocity / world-angular-velocity
+        dual: the force is unchanged and the native COM torque is
+        ``R * torque_body - cross(R * body_ipos, force_world)``.
+
         Ball-joint torque columns inside ``joint_f`` are interpreted in the
         body frame, dual to the public qvel layout, and rotate into Newton's
         parent anchor frame with the ball's current orientation at injection
-        time (mirroring the state write path). The resident torque is not
-        re-rotated as the pose evolves afterwards; consumers tracking the
-        pose, such as a per-substep wrist PD servo, rewrite the channel every
-        substep.
+        time (mirroring the state write path). The resident wrench or torque is
+        not re-transformed as the pose evolves afterwards; consumers tracking
+        the pose, such as a per-substep wrist PD servo, rewrite the channel
+        every substep.
 
         ``body_f`` is a contiguous float32 Torch tensor with shape
         ``(num_envs, num_bodies, 6)`` in public body order; each row is the
@@ -3079,18 +3085,18 @@ class NewtonBackend(SimBackend):
             self._tensor_body_f_armed = True
 
     def _joint_f_engine_layout(self, joint_f: Any) -> Any:
-        """Rotate public ball-torque columns into Newton's parent anchor frame.
+        """Convert public-qvel-dual forces into Newton's native coordinates.
 
-        Generalized forces are dual to generalized velocities, so a ball
-        joint's torque columns follow the same frame rule as its qvel: the
-        public MJCF layout carries body-frame torques while Newton's
-        ``Control.joint_f`` expects the parent anchor frame. Each ball column
-        rotates by the ball's current orientation read from the live state,
-        mirroring the ``_raw_state_from_public`` velocity translation.
+        A native free root uses COM-origin linear velocity and world angular
+        velocity, unlike the public body-origin/body-frame pair. Its native
+        torque therefore rotates the public body torque and subtracts the
+        moment ``cross(root_offset_w, force_world)`` that moves the force from
+        the body origin to the COM. Ball torques rotate into the parent anchor
+        frame. Both conversions use the live pose only at injection time.
         """
 
         addresses = self._metadata.ball_joint_addresses
-        if not addresses:
+        if not addresses and not self._metadata.root_qvel_dim:
             return joint_f
         import torch
 
@@ -3098,6 +3104,25 @@ class NewtonBackend(SimBackend):
 
         qpos_raw = self._deps.warp.to_torch(self._view.get_dof_positions(self._state)).squeeze(1)
         converted = joint_f.clone()
+        if self._metadata.root_qvel_dim:
+            xyzw = qpos_raw[:, 3:7]
+            root_quat = torch.cat((xyzw[:, 3:4], xyzw[:, 0:3]), dim=1)
+            if self._portable_mode:
+                if self._tensor_body_ipos is None:
+                    self._tensor_refresh_body_state()
+                root_ipos = self._tensor_body_ipos[:, self._base_body_id]
+            else:
+                if self._tensor_root_ipos is None:
+                    self._tensor_root_ipos = torch.tensor(
+                        self._metadata.body_ipos[self._base_body_id + 1],
+                        dtype=torch.float32,
+                        device=joint_f.device,
+                    )
+                root_ipos = self._tensor_root_ipos
+            root_offset = tensor_math.quat_apply(root_quat, root_ipos)
+            converted[:, 3:6] = tensor_math.quat_apply(
+                root_quat, joint_f[:, 3:6]
+            ) - torch.linalg.cross(root_offset, joint_f[:, :3])
         for qpos_adr, qvel_adr in addresses:
             # Newton exposes ball coordinates as xyzw quaternions; the public
             # layout and the torch quat helpers are wxyz.
@@ -3109,12 +3134,12 @@ class NewtonBackend(SimBackend):
         return converted
 
     def _inject_portable_joint_f(self, joint_f: Any) -> None:
-        """Scatter public-qvel-layout joint_f through the per-entity control views.
+        """Scatter public-qvel-dual forces through per-entity control views.
 
-        Ball-joint torque columns arrive in the body frame (dual to public
-        qvel) and rotate into Newton's parent anchor frame with the ball's
-        current orientation before the scatter, exactly like the single-scene
-        ``_joint_f_engine_layout``.
+        Native free roots receive the same origin-to-COM wrench conversion as
+        ``_joint_f_engine_layout``. Composite slide-plus-ball roots need no COM
+        shift: their native coordinates already match the public mount-origin
+        linear velocity, and only the terminal ball torque rotates frames.
         """
 
         import torch
@@ -3130,10 +3155,24 @@ class NewtonBackend(SimBackend):
                 continue
             # Advanced indexing copies, so the caller's tensor is never mutated.
             block = joint_f[:, v_columns]
-            if entry["ball_v_local"]:
+            qpos_raw = None
+            if entry["root_v"] is not None or entry["ball_v_local"]:
                 qpos_raw = self._deps.warp.to_torch(
                     runtime.view.get_dof_positions(self._state)
                 ).squeeze(1)
+            if entry["root_v"] is not None:
+                assert qpos_raw is not None
+                xyzw = qpos_raw[:, 3:7]
+                root_quat = torch.cat((xyzw[:, 3:4], xyzw[:, 0:3]), dim=1)
+                if self._tensor_body_ipos is None:
+                    self._tensor_refresh_body_state()
+                root_ipos = self._tensor_body_ipos[:, entry["root_row"]]
+                root_offset = tensor_math.quat_apply(root_quat, root_ipos)
+                block[:, 3:6] = tensor_math.quat_apply(
+                    root_quat, block[:, 3:6]
+                ) - torch.linalg.cross(root_offset, block[:, :3])
+            if entry["ball_v_local"]:
+                assert qpos_raw is not None
                 for local_q, local_v in zip(
                     entry["ball_q_local"], entry["ball_v_local"], strict=True
                 ):

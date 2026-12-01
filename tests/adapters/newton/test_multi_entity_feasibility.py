@@ -1260,20 +1260,32 @@ def test_portable_joint_f_ball_torque_injection_converts_body_to_anchor_frame(tm
             - variation,
         }
         hinge_values = {9: np.linspace(0.7, -0.6, num_envs, dtype=np.float32), 19: 0.25}
+        root_wrenches = {
+            0: np.tile(
+                np.array([0.6, -0.3, 0.2, 0.1, -0.05, 0.04], dtype=np.float32),
+                (num_envs, 1),
+            ),
+            10: np.tile(
+                np.array([-0.2, 0.5, 0.3, -0.06, 0.08, 0.02], dtype=np.float32),
+                (num_envs, 1),
+            ),
+        }
         object_wrench = np.linspace(-0.4, 0.4, 6, dtype=np.float32)
         for qvel_adr, torque in torques_body.items():
             joint_f[:, qvel_adr : qvel_adr + 3] = torch.as_tensor(torque, device=device)
         for qvel_adr, value in hinge_values.items():
             joint_f[:, qvel_adr] = torch.as_tensor(value, device=device)
+        for qvel_adr, wrench in root_wrenches.items():
+            joint_f[:, qvel_adr : qvel_adr + 6] = torch.as_tensor(wrench, device=device)
         joint_f[:, 20:26] = torch.as_tensor(
             np.tile(object_wrench, (num_envs, 1)), device=device
         )
         snapshot = joint_f.clone()
         backend.set_generalized_force_tensor(joint_f=joint_f)
 
-        # Per-entity control views expose the native joint_f: ball columns at
-        # local 6:9 carry the anchor-frame torque, everything else passes
-        # through unconverted.
+        # Per-entity control views expose native joint_f: ball columns rotate
+        # to the anchor frame, while free-root wrenches move from the public
+        # body origin/body frame to the native COM/world dual.
         for name, qvel_adr in (("left_hand", 6), ("right_hand", 16)):
             native = (
                 backend._deps.warp.to_torch(
@@ -1289,9 +1301,21 @@ def test_portable_joint_f_ball_torque_injection_converts_body_to_anchor_frame(tm
             np.testing.assert_allclose(
                 native[:, 9], hinge_values[9 if name == "left_hand" else 19], atol=1e-7
             )
-            np.testing.assert_allclose(native[:, :6], 0.0, atol=1e-7)
-        # The free-root object entity owns no ball columns: its world-frame
-        # root wrench passes through verbatim.
+            root_start = qvel_adr - 6
+            entity = layout.get_entity(name)
+            root_quat = qpos[:, entity.root_qpos_indices[3:7]]
+            root_ipos = backend._body_ipos_cache[:, entity.body_ids[0] - 1]
+            root_offset = np_quat_apply(root_quat, root_ipos)
+            public_wrench = root_wrenches[root_start]
+            expected_root_torque = np_quat_apply(
+                root_quat, public_wrench[:, 3:6]
+            ) - np.cross(root_offset, public_wrench[:, :3])
+            np.testing.assert_allclose(native[:, :3], public_wrench[:, :3], atol=1e-7)
+            np.testing.assert_allclose(
+                native[:, 3:6], expected_root_torque, rtol=1e-6, atol=1e-7
+            )
+        # The object has identity orientation and zero COM offset, so its
+        # converted native wrench equals the public body-origin/body-frame one.
         object_native = (
             backend._deps.warp.to_torch(
                 backend._entity_runtimes["object"].view.get_dof_forces(backend._control)
