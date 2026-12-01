@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from unisim import MotrixBackend
+from unisim import MotrixBackend, SupportLevel
 from unisim.scene import SceneCfg
 
 pytest.importorskip("motrixsim")
@@ -19,6 +19,15 @@ _SINGLE_ROOT = """<mujoco model="motrix_joint_f_single">
       <freejoint name="root_free"/>
       <inertial mass="2" pos=".1 .2 .3" diaginertia=".2 .3 .4"/>
       <geom type="sphere" size=".1" contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+</mujoco>"""
+
+_FIXED_BASE = """<mujoco model="motrix_joint_f_fixed">
+  <worldbody>
+    <body name="root">
+      <joint name="hinge" type="hinge"/>
+      <geom type="sphere" size=".1"/>
     </body>
   </worldbody>
 </mujoco>"""
@@ -68,6 +77,10 @@ def test_offset_com_rotated_free_root_matches_mujoco(tmp_path: Path) -> None:
     joint_f = np.asarray((1.2, -0.7, 0.4, 0.2, -0.1, 0.3))
     try:
         assert backend.get_tensor_capabilities().generalized_force_injection
+        assert (
+            backend.get_capabilities().get("tensor.generalized_force_injection").support
+            is SupportLevel.EXACT
+        )
         backend._persistent_joint_f[:] = joint_f
         data.qfrc_applied[:6] = joint_f
         for _ in range(4):
@@ -125,6 +138,31 @@ def test_multi_root_persistence_reset_and_additive_channels(tmp_path: Path) -> N
         _assert_state_close(backend, data, atol=3e-6)
     finally:
         backend.close()
+
+
+def test_fixed_base_and_missing_link_api_match_instance_capabilities(tmp_path: Path) -> None:
+    fixed_path = _write(tmp_path, _FIXED_BASE)
+    fixed = MotrixBackend(SceneCfg(str(fixed_path)), num_envs=1, sim_dt=0.0001)
+    try:
+        assert not fixed.get_tensor_capabilities().generalized_force_injection
+        assert (
+            fixed.get_capabilities().get("tensor.generalized_force_injection").support
+            is SupportLevel.UNSUPPORTED
+        )
+    finally:
+        fixed.close()
+
+    free_path = _write(tmp_path, _SINGLE_ROOT)
+    missing_api = MotrixBackend(SceneCfg(str(free_path)), num_envs=1, sim_dt=0.0001)
+    try:
+        missing_api._supports_generalized_force_injection = False
+        assert not missing_api.get_tensor_capabilities().generalized_force_injection
+        assert (
+            missing_api.get_capabilities().get("tensor.generalized_force_injection").support
+            is SupportLevel.UNSUPPORTED
+        )
+    finally:
+        missing_api.close()
 
 
 def test_public_joint_f_validation_and_clear(tmp_path: Path) -> None:

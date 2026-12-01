@@ -52,6 +52,7 @@ from unisim.dr.types import (
     DomainRandomizationCapabilities,
     TensorResetRandomizationPayload,
     _validate_reset_term,
+    validate_tensor_reset_payload,
 )
 from unisim.entities import SceneResetRequest
 from unisim.entity_state import (
@@ -3234,6 +3235,7 @@ class NewtonBackend(SimBackend):
             )
         if randomization.is_empty():
             return None
+        validate_tensor_reset_payload(randomization, device=self._device)
         unsupported = self.get_dr_capabilities().get_unsupported_reset_terms(
             randomization.requested_terms()
         )

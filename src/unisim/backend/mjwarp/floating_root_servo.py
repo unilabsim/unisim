@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import numpy as np
@@ -154,24 +155,28 @@ def _evaluate_servo(
 class MjwarpFloatingRootServo:
     """Host mirror plus fixed-address Torch/Warp storage for one servo."""
 
-    def __init__(self, backend: Any, host: FloatingRootServo) -> None:
+    def __init__(
+        self,
+        host: FloatingRootServo,
+        *,
+        device: Any,
+        warp_device: Any,
+        torch_view: Callable[[Any], Any],
+    ) -> None:
         import torch
 
-        self.backend = backend
         self.host = host
         self.config = host.config
         self.body_name = host.body_name
         self.body_id = host.body_id
-        device = backend._persistent_joint_f.device
-        warp_device = backend._device_data.qpos.device
         self._target_wp = wp.zeros((host.num_envs, 7), dtype=float, device=warp_device)
         self._gains_wp = wp.zeros((host.num_envs, 4), dtype=float, device=warp_device)
         self._applied_force_wp = wp.zeros((host.num_envs, 3), dtype=float, device=warp_device)
         self._applied_torque_wp = wp.zeros((host.num_envs, 3), dtype=float, device=warp_device)
-        self.target = backend._torch_view(self._target_wp)
-        self.gains = backend._torch_view(self._gains_wp)
-        self.applied_force = backend._torch_view(self._applied_force_wp)
-        self.applied_torque = backend._torch_view(self._applied_torque_wp)
+        self.target = torch_view(self._target_wp)
+        self.gains = torch_view(self._gains_wp)
+        self.applied_force = torch_view(self._applied_force_wp)
+        self.applied_torque = torch_view(self._applied_torque_wp)
         self.target.copy_(torch.as_tensor(host.target, dtype=torch.float32, device=device))
         self.gains.copy_(torch.as_tensor(host.gains, dtype=torch.float32, device=device))
         self._random_values = torch.empty_like(self.gains)
@@ -182,12 +187,12 @@ class MjwarpFloatingRootServo:
         self._qpos_ids = wp.array(
             np.asarray(host.qpos_indices, dtype=np.int32),
             dtype=int,
-            device=backend._device_data.qpos.device,
+            device=warp_device,
         )
         self._qvel_ids = wp.array(
             np.asarray(host.qvel_indices, dtype=np.int32),
             dtype=int,
-            device=backend._device_data.qpos.device,
+            device=warp_device,
         )
         self._max_force = float(
             np.inf if self.config.max_force is None else self.config.max_force
@@ -271,15 +276,23 @@ class MjwarpFloatingRootServo:
     def wrench_tensor(self) -> FloatingRootServoWrench:
         return FloatingRootServoWrench(self.applied_force, self.applied_torque)
 
-    def launch(self, xfrc: Any) -> None:
-        backend = self.backend
+    def launch(
+        self,
+        *,
+        qpos: Any,
+        qvel: Any,
+        body_ipos: Any,
+        xfrc: Any,
+        num_envs: int,
+        device: Any,
+    ) -> None:
         wp.launch(
             _evaluate_servo,
-            dim=backend._num_envs,
+            dim=num_envs,
             inputs=[
-                backend._device_data.qpos,
-                backend._device_data.qvel,
-                backend._device_model.body_ipos,
+                qpos,
+                qvel,
+                body_ipos,
                 self._qpos_ids,
                 self._qvel_ids,
                 self._target_wp,
@@ -291,20 +304,37 @@ class MjwarpFloatingRootServo:
                 self._applied_torque_wp,
                 xfrc,
             ],
-            device=backend._device_data.qpos.device,
+            device=device,
         )
 
 
-def launch_floating_root_servos(backend: Any) -> None:
+def launch_floating_root_servos(
+    *,
+    servos: Iterable[MjwarpFloatingRootServo],
+    baseline: Any,
+    xfrc: Any,
+    qpos: Any,
+    qvel: Any,
+    body_ipos: Any,
+    num_envs: int,
+    device: Any,
+) -> None:
     """Restore the fixed baseline and add every declared servo for one substep."""
     wp.launch(
         _restore_xfrc,
-        dim=(backend._num_envs, backend._nbody),
-        inputs=[backend._servo_base_xfrc, backend._device_data.xfrc_applied],
-        device=backend._device_data.qpos.device,
+        dim=(num_envs, baseline.shape[1]),
+        inputs=[baseline, xfrc],
+        device=device,
     )
-    for servo in backend._floating_root_servos.values():
-        servo.launch(backend._device_data.xfrc_applied)
+    for servo in servos:
+        servo.launch(
+            qpos=qpos,
+            qvel=qvel,
+            body_ipos=body_ipos,
+            xfrc=xfrc,
+            num_envs=num_envs,
+            device=device,
+        )
 
 
 __all__ = ["MjwarpFloatingRootServo", "launch_floating_root_servos"]

@@ -362,6 +362,7 @@ def backend_capabilities(backend: SimBackend, *, profile: str = "default") -> Ca
         ("tensor.state_views", tensor.state_views),
         ("tensor.sensor_views", tensor.sensor_views),
         ("tensor.stepping", tensor.stepping),
+        ("tensor.generalized_force_injection", tensor.generalized_force_injection),
         ("tensor.selected_reset", tensor.selected_reset),
         (
             "tensor.selected_reset_publication",

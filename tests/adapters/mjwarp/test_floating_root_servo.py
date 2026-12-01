@@ -172,6 +172,114 @@ def test_tensor_targets_gains_readback_and_selected_device_reset(tmp_path) -> No
         backend.close()
 
 
+@pytest.mark.parametrize("mask_reset", [False, True], ids=["selected", "mask"])
+@pytest.mark.parametrize("graphs", [True, False], ids=["graph", "eager"])
+def test_async_servo_step_reset_orders_device_randomization(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, mask_reset: bool, graphs: bool
+) -> None:
+    backend = _backend(tmp_path)
+    try:
+        randomization = FloatingRootServoGainRandomization(
+            kp_t=(8.0, 8.0), kd_t=(2.0, 2.0), kp_r=(4.0, 4.0), kd_r=(1.0, 1.0)
+        )
+        backend.configure_floating_root_servo(
+            FloatingRootServoConfig("root", reset_randomization=randomization)
+        )
+        if not graphs:
+            backend._cuda_graph_enabled = False
+        device = backend._persistent_joint_f.device
+        initial = torch.tensor([[1.0, 3.0, 5.0, 7.0]], device=device).expand(2, -1)
+        backend.set_floating_root_servo_gains_tensor("root", initial.contiguous())
+        backend.set_floating_root_servo_target("root", [0.1, 0, 0, 1, 0, 0, 0])
+        views = backend.get_state_views(("qpos", "qvel"))
+        reset_qpos = views["qpos"].clone()
+        reset_qvel = torch.zeros_like(views["qvel"])
+        servo = backend._floating_root_servos["root"]
+        execution_handle = backend._torch_execution_stream(device).cuda_stream
+        randomize = servo.randomize_device
+        randomize_streams = []
+
+        def record_randomize_stream(*args, **kwargs):
+            randomize_streams.append(torch.cuda.current_stream(device).cuda_stream)
+            return randomize(*args, **kwargs)
+
+        monkeypatch.setattr(servo, "randomize_device", record_randomize_stream)
+        backend.step_tensor(_ctrl(backend), nsteps=8)
+        caller_stream = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(caller_stream):
+            if mask_reset:
+                backend.set_state_tensor_mask(
+                    torch.tensor([True, False], dtype=torch.bool, device=device),
+                    reset_qpos,
+                    reset_qvel,
+                )
+            else:
+                backend.set_state_tensor(
+                    torch.tensor([0], dtype=torch.int64, device=device),
+                    reset_qpos[:1],
+                    reset_qvel[:1],
+                )
+        torch.cuda.synchronize()
+
+        assert randomize_streams == [execution_handle]
+        gains = backend.get_floating_root_servo_gains("root")
+        np.testing.assert_array_equal(gains.kp_t, [8, 1])
+        np.testing.assert_array_equal(gains.kd_t, [2, 3])
+        np.testing.assert_array_equal(gains.kp_r, [4, 5])
+        np.testing.assert_array_equal(gains.kd_r, [1, 7])
+        torch.testing.assert_close(
+            backend.get_state_views(("qpos",))["qpos"][0], reset_qpos[0], rtol=0, atol=0
+        )
+    finally:
+        backend.close()
+
+
+def test_external_capture_servo_step_and_mask_reset(tmp_path) -> None:
+    backend = _backend(tmp_path)
+    try:
+        randomization = FloatingRootServoGainRandomization(
+            kp_t=(8.0, 8.0), kd_t=(2.0, 2.0), kp_r=(4.0, 4.0), kd_r=(1.0, 1.0)
+        )
+        backend.configure_floating_root_servo(
+            FloatingRootServoConfig("root", reset_randomization=randomization)
+        )
+        device = backend._persistent_joint_f.device
+        views = backend.get_state_views(("qpos", "qvel"))
+        mask = torch.tensor([True, False], dtype=torch.bool, device=device)
+        qpos = views["qpos"].clone()
+        qvel = torch.zeros_like(views["qvel"])
+        ctrl = _ctrl(backend)
+        servo = backend._floating_root_servos["root"]
+        target_pointer = servo.target.data_ptr()
+        gains_pointer = servo.gains.data_ptr()
+
+        def cycle() -> None:
+            backend.step_tensor(ctrl)
+            backend.set_state_tensor_mask(mask, qpos, qvel)
+
+        cycle()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            with backend.torch_graph_capture_scope() as capture:
+                cycle()
+        graph.replay()
+        capture.replay_host_transitions()
+        torch.cuda.synchronize()
+
+        gains = backend.get_floating_root_servo_gains("root")
+        np.testing.assert_array_equal(gains.kp_t, [8, 0])
+        np.testing.assert_array_equal(gains.kd_t, [2, 0])
+        np.testing.assert_array_equal(gains.kp_r, [4, 0])
+        np.testing.assert_array_equal(gains.kd_r, [1, 0])
+        torch.testing.assert_close(
+            backend.get_state_views(("qpos",))["qpos"][0], qpos[0], rtol=0, atol=0
+        )
+        assert servo.target.data_ptr() == target_pointer
+        assert servo.gains.data_ptr() == gains_pointer
+    finally:
+        backend.close()
+
+
 def test_generalized_body_actuator_and_interval_channels_stay_additive(tmp_path) -> None:
     servo = _backend(tmp_path / "servo", name="servo.xml")
     reference = _backend(tmp_path / "reference", name="reference.xml")

@@ -841,8 +841,8 @@ class SuperDexBackend(SimBackend):
             )
         if not _producer_owns_finite and (not np.isfinite(q).all() or not np.isfinite(v).all()):
             raise ValueError("set_state requires finite qpos/qvel")
-        if randomization is not None and randomization.requested_terms():
-            requested = ", ".join(sorted(randomization.requested_terms()))
+        if randomization is not None and not randomization.is_empty():
+            requested = ", ".join(sorted(randomization.requested_fields()))
             raise NotImplementedError(
                 f"superdex does not support reset randomization terms: {requested}."
             )
@@ -1903,7 +1903,7 @@ class SuperDexBackend(SimBackend):
                     "TensorResetRandomizationPayload"
                 )
             if not randomization.is_empty():
-                requested = ", ".join(sorted(randomization.requested_terms()))
+                requested = ", ".join(sorted(randomization.requested_fields()))
                 raise NotImplementedError(
                     f"SuperDex tensor reset does not support randomization terms: {requested}."
                 )

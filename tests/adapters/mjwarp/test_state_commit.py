@@ -181,6 +181,9 @@ def test_whole_model_commit_preserves_unselected_channels_and_mocap_defaults(
         backend._upload(getattr(backend._device_data, name), values)
     backend._persistent_joint_f.fill_(0.3)
     backend._persistent_body_f.fill_(0.3)
+    backend.set_generalized_force_tensor(
+        joint_f=backend._persistent_joint_f, body_f=backend._persistent_body_f
+    )
     backend._xfrc_staging[:] = 0.2
     backend._xfrc_pending = True
     backend._mocap_pos[:] = 8

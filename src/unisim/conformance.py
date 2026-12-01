@@ -485,12 +485,17 @@ def assert_reset_randomization_conformance(backend: SimBackend) -> None:
     else:
         refreshed = np.asarray(backend.get_reset_term_default(term), dtype=np.float32)
         read_row = refreshed if refreshed.ndim == tail_ndim else refreshed[0]
+    expected = written
     if term in {"kp", "kd"} and capabilities.supports_actuator_gain_masks:
-        unchanged = np.isclose(read_row, row, rtol=1e-4, atol=1e-5)
-        updated = np.isclose(read_row, written, rtol=1e-4, atol=1e-5)
-        assert np.all(unchanged | updated)
-        return
-    np.testing.assert_allclose(read_row, written, rtol=1e-4, atol=1e-5)
+        target_mask = backend.get_reset_term_target_mask(term)
+        if target_mask is not None:
+            mask = np.asarray(target_mask, dtype=bool)
+            if mask.shape != row.shape:
+                raise AssertionError(
+                    f"{term} target mask shape {mask.shape} does not match reset row {row.shape}"
+                )
+            expected = np.where(mask, written, row)
+    np.testing.assert_allclose(read_row, expected, rtol=1e-4, atol=1e-5)
 
 
 def assert_packed_reset_conformance(backend: SimBackend) -> None:

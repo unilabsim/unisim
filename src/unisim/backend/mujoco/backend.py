@@ -1104,7 +1104,7 @@ class MuJoCoBackend(SimBackend):
         model: mujoco.MjModel, data: mujoco.MjData, body: int
     ) -> dict[str, list[float]]:
         """Read a cold compiled default/key state at a top-level root link."""
-        from unisim.mjcf_compiler import _composite_floating_base_joints
+        from unisim.mjcf_compiler import composite_floating_base_joints
 
         joint = int(model.body_jntadr[body])
         mocap = int(model.body_mocapid[body])
@@ -1121,7 +1121,7 @@ class MuJoCoBackend(SimBackend):
         elif mocap >= 0:
             pose = np.concatenate((data.mocap_pos[mocap], data.mocap_quat[mocap]))
         else:
-            composite = _composite_floating_base_joints(model, body)
+            composite = composite_floating_base_joints(model, body)
             if isinstance(composite, tuple):
                 # Composite 3-slide+ball base: root state lives in the chain
                 # columns with the same layout as a free joint.
@@ -1278,9 +1278,9 @@ class MuJoCoBackend(SimBackend):
             # effective staged values correctly contain no joints/controls/act.
             # Composite-base chain joints carry the root state, so they are
             # excluded exactly like a root free joint.
-            from unisim.mjcf_compiler import _composite_floating_base_joints
+            from unisim.mjcf_compiler import composite_floating_base_joints
 
-            base = _composite_floating_base_joints(source, 1)
+            base = composite_floating_base_joints(source, 1)
             base_ids = frozenset(base) if isinstance(base, tuple) else frozenset()
             source_joints = tuple(
                 source.joint(i).name
@@ -2942,7 +2942,11 @@ class MuJoCoBackend(SimBackend):
         if config.body_name in self._floating_root_servos:
             raise ValueError(f"floating-root servo {config.body_name!r} is already declared")
         body_id, qpos_ids, qvel_ids, initial_pose = resolve_floating_root_servo_layout(
-            self, config.body_name, self._qpos_view
+            self,
+            config.body_name,
+            self._qpos_view,
+            model=self._model,
+            entity_layout=self._entity_layout,
         )
         servo = FloatingRootServo(
             config,
@@ -3353,21 +3357,22 @@ class MuJoCoBackend(SimBackend):
                     "MuJoCo tensor mask reset randomization must be a "
                     "TensorResetRandomizationPayload or None"
                 )
-            for field in randomization.requested_terms():
-                value = getattr(randomization, field)
-                if not isinstance(value, torch.Tensor):
-                    raise TypeError(f"MuJoCo tensor mask reset {field} must be a torch.Tensor")
-                if value.device != source_device:
-                    raise ValueError("MuJoCo tensor mask reset values must share one device")
-            # Rows are selected on the payload's device; the host NumPy
-            # conversion happens once at the _host_set_state boundary.
-            selected_randomization = TensorResetRandomizationPayload(
-                **{
-                    field: value.index_select(0, selected_rows_tensor)
-                    for field in randomization.requested_terms()
-                    if (value := getattr(randomization, field)) is not None
-                }
+            validate_tensor_reset_payload(
+                randomization,
+                device=source_device,
+                allow_actuator_gain_masks=True,
             )
+            # Numeric tables follow selected rows; actuator-column masks remain
+            # full-model one-dimensional selectors on the source device.
+            selected_values = {
+                field: getattr(randomization, field).index_select(0, selected_rows_tensor)
+                for field in randomization.requested_terms()
+            }
+            for field in ("kp_mask", "kd_mask"):
+                value = getattr(randomization, field)
+                if value is not None:
+                    selected_values[field] = value
+            selected_randomization = TensorResetRandomizationPayload(**selected_values)
         timing: dict[str, float] = {
             "set_state_tensor_mask_ms": (time.perf_counter() - started) * 1000.0,
             "set_state_tensor_commit_forward_ms": 0.0,
@@ -4306,6 +4311,12 @@ class MuJoCoBackend(SimBackend):
             )
             self._reset_servo_actuator_mask_cache = cached
         return cached
+
+    def get_reset_term_target_mask(self, term: str) -> np.ndarray | None:
+        if term not in {"kp", "kd"}:
+            return super().get_reset_term_target_mask(term)
+        position, velocity = self._reset_servo_actuator_masks()
+        return position if term == "kp" else position | velocity
 
     def _prepare_reset_randomization(
         self,

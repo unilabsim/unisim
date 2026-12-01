@@ -14,6 +14,7 @@ from unisim.backend.newton.dependencies import (
     NewtonDependencyError,
     load_newton_dependencies,
 )
+from unisim.dr.types import DomainRandomizationCapabilities, TensorResetRandomizationPayload
 from unisim.scene import SceneCfg
 from unisim.support import _assert_tensor_platform_capabilities
 
@@ -75,6 +76,56 @@ def _portable_fake(entity_count: int) -> NewtonBackend:
     backend._entity_layout = None
     backend._entity_runtimes = {f"entity_{index}": object() for index in range(entity_count)}
     return backend
+
+
+@pytest.mark.parametrize("entry", ["selected", "mask"])
+@pytest.mark.parametrize("payload_kind", ["kp", "kd", "mask-only"])
+def test_tensor_reset_rejects_actuator_masks_before_native_reset(
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    payload_kind: str,
+) -> None:
+    torch = pytest.importorskip("torch")
+    backend = cast(Any, NewtonBackend.__new__(NewtonBackend))
+    backend._device = "cpu"
+    backend._num_envs = 2
+    backend._metadata = SimpleNamespace(nq=1, nv=1, actuator_names=("a",))
+    backend._require_state = lambda _name: None
+    monkeypatch.setattr(
+        backend,
+        "get_dr_capabilities",
+        lambda: DomainRandomizationCapabilities(supported_reset_terms=frozenset({"kp", "kd"})),
+    )
+    native_resets = []
+
+    def native_reset():
+        native_resets.append(True)
+        raise AssertionError("native reset must not be reached")
+
+    monkeypatch.setattr(backend, "_tensor_ensure_state", native_reset)
+    term = "kd" if payload_kind == "kd" else "kp"
+    fields = {f"{term}_mask": torch.ones(1, dtype=torch.bool)}
+    if payload_kind != "mask-only":
+        row_count = 1 if entry == "selected" else 2
+        fields[term] = torch.ones((row_count, 1), dtype=torch.float32)
+    payload = TensorResetRandomizationPayload(**fields)
+
+    with pytest.raises(ValueError, match=f"{term}_mask.*not supported"):
+        if entry == "selected":
+            backend.set_state_tensor(
+                torch.tensor([1], dtype=torch.int64),
+                torch.zeros((1, 1), dtype=torch.float32),
+                torch.zeros((1, 1), dtype=torch.float32),
+                payload,
+            )
+        else:
+            backend.set_state_tensor_mask(
+                torch.tensor([False, True]),
+                torch.zeros((2, 1), dtype=torch.float32),
+                torch.zeros((2, 1), dtype=torch.float32),
+                payload,
+            )
+    assert native_resets == []
 
 
 def _cuda_backend(tmp_path: Path, xml: str = _MODEL) -> NewtonBackend:

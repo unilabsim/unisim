@@ -93,6 +93,18 @@ class PackedResetTransaction:
         )
         self._baselines: dict[str, Any] = {}
         self._staged: dict[str, Any] = {}
+        self._target_masks: dict[str, Any] = {}
+        target_mask_getter = getattr(backend, "get_reset_term_target_mask", None)
+        for term in ("kp", "kd"):
+            target_mask = (
+                None if target_mask_getter is None else target_mask_getter(term)
+            )
+            if target_mask is None:
+                continue
+            mask_array = np.asarray(target_mask)
+            if mask_array.dtype != np.bool_ or mask_array.ndim != 1:
+                raise ValueError(f"packed reset {term} target mask must be one-dimensional bool")
+            self._target_masks[term] = torch.as_tensor(mask_array, device=self.device)
         self._mocap_staged: dict[str, tuple[Any, Any]] = {}
         # Device column selections keyed by their host spelling: re-uploading
         # a host list every reset is a pageable H2D copy, which a CUDA graph
@@ -413,6 +425,20 @@ class PackedResetTransaction:
         qpos, qvel = self.state_views()
         return self.commit_state_mask(mask, qpos, qvel)
 
+    def _reset_payload(self, values: dict[str, Any]) -> TensorResetRandomizationPayload | None:
+        if not values:
+            return None
+        for field, mask in self._target_masks.items():
+            if field in values:
+                values[f"{field}_mask"] = mask
+        return TensorResetRandomizationPayload(**values)
+
+    def _preserve_untargeted(self, field: str, staged: Any, baseline: Any) -> Any:
+        mask = self._target_masks.get(field)
+        if mask is None:
+            return staged
+        return self._torch.where(mask, staged, baseline)
+
     def commit_state(self, rows: Any, qpos: Any, qvel: Any) -> dict:
         """Commit state plus staged model-field writes for these rows.
 
@@ -422,15 +448,11 @@ class PackedResetTransaction:
         rows = self._validate_rows(rows)
         started = time.perf_counter()
         finals = {field: self._staged_final(field) for field in self._staged}
-        payload = (
-            None
-            if not finals
-            else TensorResetRandomizationPayload(
-                **{
-                    field: tensor.index_select(0, rows).contiguous()
-                    for field, tensor in finals.items()
-                }
-            )
+        payload = self._reset_payload(
+            {
+                field: tensor.index_select(0, rows).contiguous()
+                for field, tensor in finals.items()
+            }
         )
         compose_ms = (time.perf_counter() - started) * 1000.0
         commit_started = time.perf_counter()
@@ -438,7 +460,9 @@ class PackedResetTransaction:
         self._apply_mocap_poses()
         commit_ms = (time.perf_counter() - commit_started) * 1000.0
         for field, staged_final in finals.items():
-            self.baseline(field).index_copy_(0, rows, staged_final.index_select(0, rows))
+            baseline = self.baseline(field)
+            promoted = self._preserve_untargeted(field, staged_final, baseline)
+            baseline.index_copy_(0, rows, promoted.index_select(0, rows))
         timing = dict((result or {}).get("timing", {}))
         timing.update(
             {
@@ -454,17 +478,13 @@ class PackedResetTransaction:
         mask = self._validate_state_mask(reset_mask)
         started = time.perf_counter()
         finals = {field: self._staged_final(field) for field in self._staged}
-        payload = (
-            None
-            if not finals
-            else TensorResetRandomizationPayload(
-                **{
-                    field: self._torch.where(
-                        _expand_mask(mask, tensor.ndim), tensor, self.baseline(field)
-                    ).contiguous()
-                    for field, tensor in finals.items()
-                }
-            )
+        payload = self._reset_payload(
+            {
+                field: self._torch.where(
+                    _expand_mask(mask, tensor.ndim), tensor, self.baseline(field)
+                ).contiguous()
+                for field, tensor in finals.items()
+            }
         )
         compose_ms = (time.perf_counter() - started) * 1000.0
         commit_started = time.perf_counter()
@@ -472,10 +492,10 @@ class PackedResetTransaction:
         self._apply_mocap_poses()
         commit_ms = (time.perf_counter() - commit_started) * 1000.0
         for field, staged_final in finals.items():
-            self.baseline(field).copy_(
-                self._torch.where(
-                    _expand_mask(mask, staged_final.ndim), staged_final, self.baseline(field)
-                )
+            baseline = self.baseline(field)
+            promoted = self._preserve_untargeted(field, staged_final, baseline)
+            baseline.copy_(
+                self._torch.where(_expand_mask(mask, staged_final.ndim), promoted, baseline)
             )
         timing = dict((result or {}).get("timing", {}))
         timing.update(

@@ -80,6 +80,17 @@ def _reset(backend: MuJoCoBackend, **fields) -> None:
     )
 
 
+def _full_state(backend: MuJoCoBackend) -> tuple[torch.Tensor, torch.Tensor]:
+    qpos = np.broadcast_to(
+        backend.get_default_qpos(), (backend.num_envs, backend.nq)
+    ).copy()
+    qvel = np.zeros((backend.num_envs, backend.nv), dtype=qpos.dtype)
+    return (
+        torch.as_tensor(qpos, dtype=torch.float32),
+        torch.as_tensor(qvel, dtype=torch.float32),
+    )
+
+
 def _actuator_tables(backend: MuJoCoBackend) -> tuple[np.ndarray, np.ndarray]:
     assert backend._pool is not None
     return (
@@ -152,6 +163,125 @@ def test_independent_masks_preserve_unselected_columns_across_resets(tmp_path: P
             gain_after, bias_after = _actuator_tables(backend)
             np.testing.assert_array_equal(gain_after, expected_gain)
             np.testing.assert_array_equal(bias_after, expected_bias)
+    finally:
+        backend.close()
+
+
+def test_mask_reset_preserves_independent_actuator_masks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _make_backend(tmp_path)
+    try:
+        expected_gain, expected_bias = _actuator_tables(backend)
+        qpos, qvel = _full_state(backend)
+        reset_mask = torch.tensor([True, False])
+        kp = torch.tensor([[31.0, 32.0, 33.0, 34.0], [41.0, 42.0, 43.0, 44.0]])
+        kd = torch.tensor([[15.0, 16.0, 17.0, 18.0], [19.0, 20.0, 21.0, 22.0]])
+        kp_mask = torch.tensor([False, True, False, False])
+        kd_mask = torch.tensor([True, False, False, True])
+        observed = {}
+        original = backend._host_set_state
+
+        def capture(rows, positions, velocities, randomization=None):
+            observed["payload"] = randomization
+            return original(rows, positions, velocities, randomization)
+
+        monkeypatch.setattr(backend, "_host_set_state", capture)
+        backend.set_state_tensor_mask(
+            reset_mask,
+            qpos,
+            qvel,
+            TensorResetRandomizationPayload(
+                kp=kp,
+                kp_mask=kp_mask,
+                kd=kd,
+                kd_mask=kd_mask,
+            ),
+        )
+
+        selected = observed["payload"]
+        assert selected.kp.shape == (1, 4)
+        assert selected.kd.shape == (1, 4)
+        assert selected.kp_mask is kp_mask
+        assert selected.kd_mask is kd_mask
+        assert selected.kp_mask.device == reset_mask.device
+        assert selected.kd_mask.device == reset_mask.device
+        expected_gain[0, 1, 0] = kp[0, 1]
+        expected_bias[0, 1, 1] = -kp[0, 1]
+        expected_gain[0, 0, 0] = kd[0, 0]
+        expected_bias[0, [0, 3], 2] = -kd[0, [0, 3]]
+        gain_after, bias_after = _actuator_tables(backend)
+        np.testing.assert_array_equal(gain_after, expected_gain)
+        np.testing.assert_array_equal(bias_after, expected_bias)
+    finally:
+        backend.close()
+
+
+def test_all_false_reset_mask_preserves_state_and_mixed_servo_gains(tmp_path: Path) -> None:
+    backend = _make_backend(tmp_path)
+    try:
+        qpos, qvel = _full_state(backend)
+        state_before = backend._host_get_state(("qpos", "qvel"))
+        tables_before = _actuator_tables(backend)
+        backend.set_state_tensor_mask(
+            torch.zeros(backend.num_envs, dtype=torch.bool),
+            qpos + 0.25,
+            qvel + 0.5,
+            TensorResetRandomizationPayload(
+                kp=torch.full((backend.num_envs, 4), 30.0),
+                kp_mask=torch.tensor([False, True, False, False]),
+                kd=torch.full((backend.num_envs, 4), 3.0),
+                kd_mask=torch.tensor([True, False, False, True]),
+            ),
+        )
+        state_after = backend._host_get_state(("qpos", "qvel"))
+        np.testing.assert_array_equal(state_after["qpos"], state_before["qpos"])
+        np.testing.assert_array_equal(state_after["qvel"], state_before["qvel"])
+        tables_after = _actuator_tables(backend)
+        np.testing.assert_array_equal(tables_after[0], tables_before[0])
+        np.testing.assert_array_equal(tables_after[1], tables_before[1])
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("mask_commit", [False, True])
+def test_packed_commit_keeps_native_and_baseline_on_same_actuator_columns(
+    tmp_path: Path, mask_commit: bool
+) -> None:
+    backend = _make_backend(tmp_path)
+    try:
+        transaction = backend.bind_packed_reset(device="cpu")
+        transaction.set_state_default(
+            torch.as_tensor(backend.get_default_qpos(), dtype=torch.float32),
+            torch.as_tensor(backend.get_init_qvel(), dtype=torch.float32),
+        )
+        rows = torch.tensor([0], dtype=torch.int64)
+        reset_mask = torch.tensor([True, False])
+        expected = _actuator_tables(backend)[0][:, :, 0].copy()
+        expected[0, [1, 3]] = 60.0
+        if mask_commit:
+            transaction.write_model_field_mask(
+                "kp", reset_mask, torch.full((backend.num_envs, 4), 60.0)
+            )
+            transaction.commit_mask(reset_mask)
+        else:
+            transaction.write_model_field("kp", rows, torch.full((1, 4), 60.0))
+            transaction.commit(rows)
+
+        np.testing.assert_array_equal(transaction.baseline("kp").numpy(), expected)
+        np.testing.assert_array_equal(_actuator_tables(backend)[0][:, :, 0], expected)
+        np.testing.assert_array_equal(backend.get_reset_term_default("kp"), expected)
+
+        transaction.write_model_field(
+            "kp",
+            rows,
+            torch.tensor([[90.0]]),
+            columns=torch.tensor([1], dtype=torch.int64),
+        )
+        transaction.commit(rows)
+        expected[0, 1] = 90.0
+        np.testing.assert_array_equal(transaction.baseline("kp").numpy(), expected)
+        np.testing.assert_array_equal(_actuator_tables(backend)[0][:, :, 0], expected)
     finally:
         backend.close()
 

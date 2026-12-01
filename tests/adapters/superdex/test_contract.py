@@ -5,6 +5,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 
 from unisim import SuperDexBackend, create_backend
@@ -12,6 +13,7 @@ from unisim.backend.superdex.dependencies import (
     SuperDexDependencyError,
     load_superdex_dependencies,
 )
+from unisim.dr.types import TensorResetRandomizationPayload
 from unisim.scene import SceneCfg
 
 
@@ -29,6 +31,35 @@ def test_unsupported_python_has_actionable_diagnostic():
     with patch("unisim.backend.superdex.dependencies.sys.version_info", (3, 11, 0)):
         with pytest.raises(SuperDexDependencyError, match="Python 3.12 or 3.13"):
             load_superdex_dependencies()
+
+
+@pytest.mark.parametrize("field", ["kp_mask", "kd_mask"])
+def test_host_reset_rejects_mask_only_payload_before_native_commit(field):
+    torch = pytest.importorskip("torch")
+    backend = SuperDexBackend.__new__(SuperDexBackend)
+    backend._dtype = np.float32
+    backend._check_open = lambda: None
+    backend._ids = lambda values: np.asarray(values, dtype=np.intp)
+    backend._plan = SimpleNamespace(nq=1, nv=1, actor_plans=(object(),))
+    backend._qpos = np.zeros((1, 1), dtype=np.float32)
+    backend._qvel = np.zeros((1, 1), dtype=np.float32)
+    backend._default_kinematic_roots = None
+    commits = []
+    backend._validate_portable_quaternions = lambda _qpos: None
+    backend._commit_portable_state = lambda *args, **kwargs: commits.append((args, kwargs))
+    backend._refresh = lambda *args, **kwargs: None
+    payload = TensorResetRandomizationPayload(
+        **{field: torch.ones(1, dtype=torch.bool)}
+    )
+
+    with pytest.raises(NotImplementedError, match=field):
+        backend._host_set_state(
+            np.array([0]),
+            np.zeros((1, 1), dtype=np.float32),
+            np.zeros((1, 1), dtype=np.float32),
+            payload,
+        )
+    assert commits == []
 
 
 def test_render_capability_uses_mujoco_offline_renderer():

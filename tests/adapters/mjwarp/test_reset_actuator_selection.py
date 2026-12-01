@@ -157,6 +157,50 @@ def test_independent_masks_preserve_unselected_columns_across_resets(
         backend.close()
 
 
+@pytest.mark.parametrize("mask_commit", [False, True])
+def test_packed_commit_keeps_native_and_baseline_on_same_actuator_columns(
+    tmp_path: Path, mask_commit: bool
+) -> None:
+    backend = _make_backend(tmp_path)
+    try:
+        device = backend._persistent_joint_f.device
+        transaction = backend.bind_packed_reset(device=device)
+        transaction.set_state_default(
+            torch.as_tensor(backend.get_default_qpos(), dtype=torch.float32, device=device),
+            torch.as_tensor(backend.get_init_qvel(), dtype=torch.float32, device=device),
+        )
+        rows = torch.tensor([0], dtype=torch.int64, device=device)
+        reset_mask = torch.tensor([True, False], device=device)
+        expected = _actuator_tables(backend)[0][:, :, 0].copy()
+        expected[0, [1, 3]] = 60.0
+        if mask_commit:
+            transaction.write_model_field_mask(
+                "kp", reset_mask, torch.full((backend.num_envs, 4), 60.0, device=device)
+            )
+            transaction.commit_mask(reset_mask)
+        else:
+            transaction.write_model_field(
+                "kp", rows, torch.full((1, 4), 60.0, device=device)
+            )
+            transaction.commit(rows)
+
+        np.testing.assert_array_equal(transaction.baseline("kp").cpu().numpy(), expected)
+        np.testing.assert_array_equal(_actuator_tables(backend)[0][:, :, 0], expected)
+
+        transaction.write_model_field(
+            "kp",
+            rows,
+            torch.tensor([[90.0]], device=device),
+            columns=torch.tensor([1], dtype=torch.int64, device=device),
+        )
+        transaction.commit(rows)
+        expected[0, 1] = 90.0
+        np.testing.assert_array_equal(transaction.baseline("kp").cpu().numpy(), expected)
+        np.testing.assert_array_equal(_actuator_tables(backend)[0][:, :, 0], expected)
+    finally:
+        backend.close()
+
+
 @pytest.mark.parametrize("plane", ["cpu", "cuda"])
 @pytest.mark.parametrize(("term", "actuator_id"), (("kp", 2), ("kd", 2), ("kp", 0)))
 def test_explicit_incompatible_selection_fails_without_writes(

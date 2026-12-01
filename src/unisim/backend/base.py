@@ -2450,6 +2450,17 @@ class SimBackend(abc.ABC):
             f"{self.__class__.__name__} does not expose reset term defaults for '{term}'"
         )
 
+    def get_reset_term_target_mask(self, term: str) -> np.ndarray | None:
+        """Return model columns actually written by a full-width reset term.
+
+        ``None`` means every column is written. A boolean one-dimensional mask
+        identifies selective terms such as actuator gains on mixed-servo models.
+        This is cold-path public metadata: packed transactions cache it and use
+        the same mask for native writes and committed-baseline promotion.
+        """
+        _validate_reset_term(term)
+        return None
+
     def materialize(self) -> None:
         """Finalize cold-path backend resources before reset/step."""
 

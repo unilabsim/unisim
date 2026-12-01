@@ -198,6 +198,15 @@ def test_captured_step_and_mask_reset_match_eager(tmp_path: Path) -> None:
 
     # Warm every captured operation eagerly, identically on both backends.
     for backend, inputs in ((eager, eager_inputs), (graphed, graph_inputs)):
+        device = backend._persistent_joint_f.device
+        joint_f = torch.zeros(
+            (NUM_ENVS, backend.get_public_state_widths().nv), device=device
+        )
+        joint_f[:, 0] = 0.04
+        body_f = torch.zeros((NUM_ENVS, backend._nbody, 6), device=device)
+        body_f[:, 1, 0] = 0.03
+        body_f[:, 1, 4] = -0.02
+        backend.set_generalized_force_tensor(joint_f=joint_f, body_f=body_f)
         inputs.load(0)
         _cycle(backend, inputs)
     graph_inputs.load(1)
@@ -228,6 +237,13 @@ def test_captured_step_and_mask_reset_match_eager(tmp_path: Path) -> None:
     assert graphed._authored_sensor_state_dirty == eager._authored_sensor_state_dirty
     assert graphed._tracked_body_state_dirty == eager._tracked_body_state_dirty
     assert graphed._host_cache_stale == eager._host_cache_stale
+    torch.testing.assert_close(graphed._persistent_joint_f, eager._persistent_joint_f)
+    torch.testing.assert_close(graphed._persistent_body_f, eager._persistent_body_f)
+    torch.testing.assert_close(
+        graphed._stable_device_xfrc_view(), eager._stable_device_xfrc_view()
+    )
+    assert graphed._persistent_joint_f[:, 0].min().item() == pytest.approx(0.04)
+    assert graphed._persistent_body_f[:, 1, 0].min().item() == pytest.approx(0.03)
 
 
 def test_capture_defers_value_checks_into_device_verdicts(tmp_path: Path) -> None:

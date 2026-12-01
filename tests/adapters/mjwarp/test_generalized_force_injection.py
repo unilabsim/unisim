@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 # ruff: noqa: E402
-from unisim import MjwarpBackend
+from unisim import FloatingRootServoConfig, MjwarpBackend
 from unisim.dr.interval import TensorIntervalPayload
 from unisim.dr.types import (
     INTERVAL_TERM_BODY_FORCE,
@@ -571,6 +571,108 @@ def test_non_default_stream_orders_async_force_rewrites(tmp_path: Path) -> None:
 
         torch.testing.assert_close(backend._persistent_joint_f, strong)
         assert backend.get_state_views()["qvel"][:, _HINGE_QVEL].abs().max().item() > 0.01
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("mask_reset", [False, True], ids=["selected", "mask"])
+@pytest.mark.parametrize("graphs", [True, False], ids=["graph", "eager"])
+def test_non_default_stream_orders_force_reset_and_step(
+    tmp_path: Path, mask_reset: bool, graphs: bool
+) -> None:
+    backend = _mjwarp(tmp_path)
+    try:
+        if not graphs:
+            backend._cuda_graph_enabled = False
+        views = backend.get_state_views()
+        device = views["qpos"].device
+        rows = torch.arange(_NUM_ENVS, dtype=torch.int64, device=device)
+        initial_qvel = torch.zeros_like(views["qvel"])
+        initial_qvel[:, _HINGE_QVEL] = 2.0
+        backend.set_state_tensor(rows, views["qpos"].clone(), initial_qvel)
+        scratch_pointer = backend._persistent_joint_f_scratch.data_ptr()
+        stream = torch.cuda.Stream(device=device)
+
+        with torch.cuda.stream(stream):
+            joint_f = torch.zeros(
+                (_NUM_ENVS, backend.get_public_state_widths().nv),
+                dtype=torch.float32,
+                device=device,
+            )
+            joint_f[:, _HINGE_QVEL] = 0.08
+            body_f = torch.zeros((_NUM_ENVS, backend._nbody, 6), device=device)
+            body_f[:, 1, 0] = 0.03
+            body_f[:, 1, 4] = 0.02
+            backend.set_generalized_force_tensor(joint_f=joint_f, body_f=body_f)
+            reset_qpos = views["qpos"].clone()
+            reset_qvel = torch.zeros_like(views["qvel"])
+            if mask_reset:
+                backend.set_state_tensor_mask(
+                    torch.ones(_NUM_ENVS, dtype=torch.bool, device=device),
+                    reset_qpos,
+                    reset_qvel,
+                )
+            else:
+                backend.set_state_tensor(rows, reset_qpos, reset_qvel)
+            completion = backend.step_tensor(_ctrl(backend, device), nsteps=4)["completion"]
+            completion.wait_before_read(stream)
+        stream.synchronize()
+
+        final_qvel = backend.get_state_views()["qvel"][:, _HINGE_QVEL]
+        assert 1e-5 < final_qvel.abs().max().item() < 2.0
+        torch.testing.assert_close(backend._persistent_joint_f, joint_f, rtol=0, atol=0)
+        torch.testing.assert_close(backend._persistent_body_f, body_f, rtol=0, atol=0)
+        torch.testing.assert_close(backend._stable_device_xfrc_view(), body_f, rtol=0, atol=0)
+        assert backend._persistent_joint_f_scratch.data_ptr() == scratch_pointer
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("with_servo", [False, True], ids=["plain", "servo"])
+@pytest.mark.parametrize("graphs", [True, False], ids=["graph", "eager"])
+def test_push_adds_persistent_force_and_restores_after_one_shot(
+    tmp_path: Path, with_servo: bool, graphs: bool
+) -> None:
+    backend = _mjwarp(tmp_path, base_name="base")
+    try:
+        if with_servo:
+            backend.configure_floating_root_servo(FloatingRootServoConfig("base"))
+        if not graphs:
+            backend._cuda_graph_enabled = False
+        device = backend._persistent_joint_f.device
+        body_id = backend._push_body_id
+        body_f = torch.zeros((_NUM_ENVS, backend._nbody, 6), device=device)
+        body_f[:, body_id, :3] = torch.tensor([0.2, -0.1, 0.05], device=device)
+        body_f[:, body_id, 3:] = torch.tensor([0.03, 0.04, -0.02], device=device)
+        backend.set_generalized_force_tensor(body_f=body_f)
+        first_push = torch.full((_NUM_ENVS, 3), 0.4, device=device)
+        last_push = (
+            torch.tensor([0.07, -0.08, 0.09], device=device)
+            .expand(_NUM_ENVS, -1)
+            .contiguous()
+        )
+        backend.push_robots(TensorIntervalPayload(push_force=first_push))
+        backend.push_robots(TensorIntervalPayload(push_force=last_push))
+
+        expected = body_f.clone()
+        expected[:, body_id, :3] += last_push
+        torch.testing.assert_close(
+            backend._stable_device_xfrc_view(), expected, rtol=0, atol=0
+        )
+        torch.testing.assert_close(backend._persistent_body_f, body_f, rtol=0, atol=0)
+
+        backend.step_tensor(_ctrl(backend, device), nsteps=2)["completion"].wait_before_read()
+        torch.testing.assert_close(
+            backend._stable_device_xfrc_view(), body_f, rtol=0, atol=0
+        )
+        before = backend.get_state_views()["qvel"].clone()
+        backend.step_tensor(_ctrl(backend, device))["completion"].wait_before_read()
+        after = backend.get_state_views()["qvel"]
+        assert (after - before).abs().max().item() > 1e-5
+        torch.testing.assert_close(
+            backend._stable_device_xfrc_view(), body_f, rtol=0, atol=0
+        )
+        torch.testing.assert_close(backend._persistent_body_f, body_f, rtol=0, atol=0)
     finally:
         backend.close()
 

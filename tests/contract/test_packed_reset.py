@@ -36,6 +36,7 @@ class _ComposerBackend:
         self.mask_commits: list[tuple[object, object, object, TensorResetRandomizationPayload]] = []
         self.mocap_writes: list[tuple[str, object, object]] = []
         self.packed_reset_mocap = packed_reset_mocap
+        self.actuator_target_mask: np.ndarray | None = None
 
     def get_tensor_capabilities(self) -> TensorLifecycleCapabilities:
         return TensorLifecycleCapabilities(
@@ -66,6 +67,11 @@ class _ComposerBackend:
         if term == "body_ipos":
             return np.zeros((2, 3), dtype=np.float32)
         raise AssertionError(term)
+
+    def get_reset_term_target_mask(self, term: str) -> np.ndarray | None:
+        if term in {RESET_TERM_KP, RESET_TERM_KD}:
+            return self.actuator_target_mask
+        return None
 
     def set_state_tensor(self, rows, qpos, qvel, randomization=None):
         self.commits.append((rows, qpos, qvel, randomization))
@@ -133,6 +139,53 @@ def test_composer_merges_columns_and_promotes_baselines() -> None:
     payload = backend.commits[0][3]
     assert isinstance(payload, TensorResetRandomizationPayload)
     torch.testing.assert_close(payload.kp, expected[rows])
+    torch.testing.assert_close(transaction.baseline(RESET_TERM_KP), expected)
+
+
+@pytest.mark.parametrize("mask_commit", [False, True])
+def test_composer_promotes_only_actuator_columns_written_by_backend(mask_commit: bool) -> None:
+    backend = _ComposerBackend()
+    backend.actuator_target_mask = np.array([True, False, True])
+    transaction = PackedResetTransaction(backend)
+    rows = torch.tensor([1, 3], dtype=torch.int64)
+    reset_mask = torch.tensor([False, True, False, True])
+    expected = torch.full((4, 3), 20.0)
+    expected[rows[:, None], torch.tensor([0, 2])[None, :]] = 40.0
+
+    if mask_commit:
+        transaction.write_model_field_mask(
+            RESET_TERM_KP,
+            reset_mask,
+            torch.full((4, 3), 40.0),
+        )
+        transaction.commit_state_mask(
+            reset_mask,
+            torch.zeros((4, 2)),
+            torch.zeros((4, 2)),
+        )
+        payload = backend.mask_commits[-1][3]
+    else:
+        transaction.write_model_field(
+            RESET_TERM_KP,
+            rows,
+            torch.full((2, 3), 40.0),
+        )
+        transaction.commit_state(rows, torch.zeros((2, 2)), torch.zeros((2, 2)))
+        payload = backend.commits[-1][3]
+
+    assert isinstance(payload, TensorResetRandomizationPayload)
+    torch.testing.assert_close(payload.kp_mask, torch.as_tensor(backend.actuator_target_mask))
+    torch.testing.assert_close(transaction.baseline(RESET_TERM_KP), expected)
+
+    followup_rows = torch.tensor([1], dtype=torch.int64)
+    transaction.write_model_field(
+        RESET_TERM_KP,
+        followup_rows,
+        torch.full((1, 1), 60.0),
+        columns=torch.tensor([0], dtype=torch.int64),
+    )
+    transaction.commit_state(followup_rows, torch.zeros((1, 2)), torch.zeros((1, 2)))
+    expected[1, 0] = 60.0
     torch.testing.assert_close(transaction.baseline(RESET_TERM_KP), expected)
 
 

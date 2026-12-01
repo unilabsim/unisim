@@ -8,7 +8,12 @@ import numpy as np
 
 
 def resolve_floating_root_servo_layout(
-    backend: Any, body_name: str, qpos: np.ndarray
+    backend: Any,
+    body_name: str,
+    qpos: np.ndarray,
+    *,
+    model: Any,
+    entity_layout: Any | None,
 ) -> tuple[int, tuple[int, ...], tuple[int, ...], np.ndarray]:
     """Resolve public root columns and the body receiving the servo wrench."""
     body_id = int(backend.get_body_id(body_name))
@@ -17,7 +22,6 @@ def resolve_floating_root_servo_layout(
         layout = backend.get_root_state_layout(body_name)
         qpos_indices = tuple(layout.qpos_indices)
         qvel_indices = tuple(layout.qvel_indices)
-        entity_layout = getattr(backend, "_entity_layout", None)
         if entity_layout is not None:
             entity_name, separator, local_name = body_name.partition("/")
             if separator:
@@ -28,12 +32,9 @@ def resolve_floating_root_servo_layout(
                         backend.get_body_id(f"{entity_name}/{terminal.body_name}")
                     )
     except (NotImplementedError, ValueError):
-        from unisim.mjcf_compiler import _composite_floating_base_joints
+        from unisim.mjcf_compiler import composite_floating_base_joints
 
-        model = getattr(backend, "_model", None)
-        if model is None:
-            model = backend._cpu_model
-        joints = _composite_floating_base_joints(model, body_id)
+        joints = composite_floating_base_joints(model, body_id)
         if not isinstance(joints, tuple):
             raise NotImplementedError(
                 f"body {body_name!r} is not a free root or a canonical three-slide-plus-ball root"

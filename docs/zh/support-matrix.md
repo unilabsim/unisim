@@ -39,7 +39,7 @@ MuJoCo/MJBatch 的 `set_generalized_force_tensor(joint_f=...)` 接受形状为 `
 
 MJWarp 的 `set_generalized_force_tensor(joint_f=..., body_f=...)` 提供持久、设备驻留的广义力控制平面。`joint_f` 形状为 `(num_envs, nv)`，使用公共 qvel 列序，包括公共 free/distance root wrench 与 body-frame ball torque 列，并写入固定地址的原生 `qfrc_applied` 存储。`body_f` 形状为 `(num_envs, num_bodies, 6)`，使用公共 body 顺序；每行是世界系力和相对 COM 的力矩。`joint_f` 写入原生 `qfrc_applied`，而 `body_f` 保存在独立的固定地址适配器存储中，由适配器在每个公共 step 边界合成到原生 external-wrench 通道。两个通道在一次 step 的所有子步、后续 step、eager/CUDA graph 执行以及 host/tensor reset 后都持续生效，直到显式覆盖；写零清除通道，`None` 通道保持不变。写入是后端执行 stream 上的普通 Torch 设备写，因此可以跟随尚未 await 的异步 step，而不需要 host-cache 发布或 D2H 传输。它们与 actuator `ctrl` 可加组合。one-shot interval wrench 保持独立生命周期：被消费时，它在该公共 step 内与持久 `body_f` 相加，随后原生通道恢复为持久 `body_f`，已消费的 interval wrench 不留下跨步残留。
 
-Motrix、Drake 与 SuperDex 在各自的 packed host bridge 上提供 `set_generalized_force_tensor()` 的 `joint_f` 半通道；`body_f` 仍不支持并快速失败。free 根六列与公共 qvel 对偶：前三列是作用于根 body 坐标原点（而非质心）的世界系力，后三列是绕该原点的本体系力矩。写入在一次 step 的每个子步、后续 step 以及 tensor/host reset 后持续生效，直到被覆写；与执行器 `ctrl` 和区间 wrench 加性组合，写全零清除。Motrix 目前仅接受 free 根列的非零值，并在每个子步重新暂存带作用点的本体系 Link wrench，支持多个 free 根。Drake 将每个浮动关节转换为原生角速度世界系/线速度世界序列，逐子步旋转本体系力矩，转发单自由度关节列并拒绝其他多自由度形式；这要求 drake-uni 的 `step` 接受第四个广义力数组，已发布的 0.2.0 会继续快速失败并给出升级诊断。SuperDex 将转换后的 `joint_f` 加入与执行器及雅可比转置区间力相同的原生广义力数组。Portable SuperDex 场景支持逐实体独立 free 根；whole-MJCF profile 保留引擎原有的单 free 根限制。
+Motrix、Drake 与 SuperDex 在各自的 packed host bridge 上提供 `set_generalized_force_tensor()` 的 `joint_f` 半通道；`body_f` 仍不支持并快速失败。free 根六列与公共 qvel 对偶：前三列是作用于根 body 坐标原点（而非质心）的世界系力，后三列是绕该原点的本体系力矩。写入在一次 step 的每个子步、后续 step 以及 tensor/host reset 后持续生效，直到被覆写；与执行器 `ctrl` 和区间 wrench 加性组合，写全零清除。Motrix 仅在模型含 free 根且运行时提供 Link 力/力矩 API 时声明实例能力；它仅接受 free 根列的非零值，并在每个子步重新暂存带作用点的本体系 Link wrench，支持多个 free 根。Drake 将每个浮动关节转换为原生角速度世界系/线速度世界序列，逐子步旋转本体系力矩，转发单自由度关节列并拒绝其他多自由度形式；这要求 drake-uni 的 `step` 接受第四个广义力数组，已发布的 0.2.0 会继续快速失败并给出升级诊断。SuperDex 将转换后的 `joint_f` 加入与执行器及雅可比转置区间力相同的原生广义力数组。Portable SuperDex 场景支持逐实体独立 free 根；whole-MJCF profile 保留引擎原有的单 free 根限制。
 
 MJWarp 同时声明 `TensorLifecycleCapabilities.batched_body_pair_contacts`。`bind_body_pair_contact_views(names)` 按调用方顺序绑定持久 `unisim.BodyPairContactBatch`；每个 slot 具有相同 `BodyPairContactData` 语义，step 在设备端整组刷新已绑定视图且没有 host transfer。`refresh_body_pair_contact_views()` 是显式刷新边界；不符合 body-pair 聚合契约的名称快速失败。
 
@@ -159,7 +159,7 @@ Drake 适配器转发可选的引擎物理配置：`create_backend("drake", ...,
 | `tensor.state_fields` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
 | `tensor.sensor_views` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
 | `tensor.stepping` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `tensor.generalized_force_injection` | exact | exact | unknown | exact* | exact | exact | exact | unknown | unknown | unknown |
+| `tensor.generalized_force_injection` | exact | unknown | unknown | exact* | exact | exact | exact | unknown | unknown | unknown |
 | `tensor.floating_root_servo` | exact | unknown | unknown | unknown | exact | unknown | unknown | unknown | unknown | unknown |
 | `tensor.actuator_gain_scaling` | unknown | unknown | unknown | unknown | exact | exact | unknown | unknown | unknown | unknown |
 | `tensor.selected_reset` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |

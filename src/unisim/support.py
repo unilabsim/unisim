@@ -411,9 +411,9 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
         declare("tensor.stepping", exact, "MotrixSim tensor stepping")
         declare(
             "tensor.generalized_force_injection",
-            exact,
-            "Persistent free-root joint_f through point-specific Link wrenches in "
-            "public qvel-dual coordinates; scalar-joint forces and body_f fail closed",
+            SupportLevel.UNKNOWN,
+            "Runtime-negotiated from model free roots and Link external force/torque APIs; "
+            "query the backend instance for persistent free-root joint_f support",
         )
         declare("tensor.selected_reset", exact, "MotrixSim selected-row tensor reset")
         declare(

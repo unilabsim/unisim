@@ -17,12 +17,12 @@
 - 从公开契约中移除 `ResetRandomizationPayload`（NumPy）与 `require_op_host_payload`。`TensorResetRandomizationPayload` 是唯一公开的 reset payload；类名保持不变，并新增 `base_mass_delta` / `base_com_offset` 字段，覆盖全部 16 个 reset term。`IntervalTermOp.payload` 与 `TensorIntervalPayload` 是 torch-first 的 interval 载体；`body_ids` 同样 torch-first。
 - payload 字段保持 `Any` 类型注解与惰性 torch 校验（`validate_tensor_reset_payload`、`validate_interval_op`），使 `unisim-core` 维持仅依赖 NumPy 的打包契约：base 包绝不在模块顶层 import torch。
 - payload tensor 保留在调用方选择的 Torch 设备上。公开契约不暴露 host/device 执行平面协商，也不引入配置开关。
-- MuJoCo 与 MJWarp 按 fixed gain、affine bias 以及精确的规范 gain/bias 关系识别执行器。reset `kp` 只写位置伺服的 `gainprm[0]` 与 `biasprm[1]`；reset `kd` 对位置伺服写 `biasprm[2]`，对速度伺服同时写 `gainprm[0]` 与 `biasprm[2]`。独立的 `kp_mask` / `kd_mask` 字段是形状为 `(nu,)` 的一维 `torch.bool` 选择器。省略掩码时选择全部兼容伺服并跳过其他执行器类型；提供掩码时，false 列保持当前位值，显式选中的不兼容列在任何模型写入前报错。`DomainRandomizationCapabilities.supports_actuator_gain_masks` 声明支持情况；通用 payload 校验会拒绝未显式 opt-in 后端的掩码。
+- MuJoCo 与 MJWarp 按 fixed gain、affine bias 以及精确的规范 gain/bias 关系识别执行器。reset `kp` 只写位置伺服的 `gainprm[0]` 与 `biasprm[1]`；reset `kd` 对位置伺服写 `biasprm[2]`，对速度伺服同时写 `gainprm[0]` 与 `biasprm[2]`。独立的 `kp_mask` / `kd_mask` 字段是形状为 `(nu,)` 的一维 `torch.bool` 选择器。省略掩码时选择全部兼容伺服并跳过其他执行器类型；提供掩码时，false 列保持当前位值，显式选中的不兼容列在任何模型写入前报错。`DomainRandomizationCapabilities.supports_actuator_gain_masks` 声明支持情况；包括私有行重排与 IPC 路径在内，所有未 opt-in 后端都会拒绝掩码。冷路径 `get_reset_term_target_mask()` 元数据向 packed transaction 与 conformance 公开实际生效列。
 - 自 UniLab issue #2550 起，`DomainRandomizationCapabilities` 只保留一个 `supported_reset_terms` 集合与一个 `supported_interval_terms` 集合，声明后端通过其私有 host 与 device 路径能够实现的全部 term。`DataPlaneName`、device 专用 term 集合、plane 参数与 helper 均被删除。未声明的 term 按名称快速失败；聚合 capability 只使用 `dr.reset.*` 与 `dr.interval.*`。
 - delta 项不再仅限 host。packed reset transaction stage `base_mass_delta` / `base_com_offset`，并在 commit 时与权威 baseline（由冷 NumPy metadata leaf `get_reset_term_default()` 提供）在 torch 中合成为最终绝对的 `body_mass` / `body_ipos` 表（`final = baseline + delta`）。`PACKED_RESET_HOST_ONLY_FIELDS` 已删除。
 - push 在所有后端统一为生产方采样，沿用 MJWarp device 模式。后端内部的全局 RNG push 采样（MuJoCo、Motrix）已删除；host 适配器缺少生产方采样的 push payload 时快速失败。
 - NumPy 仅保留在显式边界之后：host 边界适配器（MuJoCo、Motrix、IsaacGym、IsaacSim、subprocess IPC）使用的 adapter 私有 `unisim.dr._host` 转换 helper、`get_reset_term_default()` 等冷元数据，以及 serialization/playback leaf。
-- 后端 conformance 长牙：每个声明 reset randomization 的适配器必须对至少一个声明的 reset term 完成可验证的往返——写入非 baseline 值、commit、在新事务中读回 baseline 并断言 allclose。对于支持掩码的执行器增益，每列必须等于旧值或请求值之一；模型没有兼容伺服时，全部保持不变也是合法结果。
+- 后端 conformance 长牙：每个声明 reset randomization 的适配器必须对至少一个声明的 reset term 完成可验证的往返——写入非 baseline 值、commit、在新事务中读回 baseline 并断言 allclose。对于支持掩码的执行器增益，预期表仅在 `get_reset_term_target_mask()` 选中列采用请求值，其余列必须逐列保持；只要存在兼容列，完全无效的写入就会失败。
 
 ## 影响
 
