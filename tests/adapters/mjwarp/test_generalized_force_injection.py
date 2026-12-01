@@ -225,7 +225,7 @@ def test_offset_free_root_matches_mujoco_and_analytic_qacc(tmp_path: Path) -> No
         cpu_force[:, :6] = torch.as_tensor(values)
         cpu.set_generalized_force_tensor(joint_f=cpu_force)
         gpu.step_tensor(_ctrl(gpu, device))
-        cpu.step_tensor(_ctrl(cpu))
+        cpu.step_tensor(_ctrl(cpu, cpu_force.device))
 
         gpu_qvel = gpu.get_state_views()["qvel"].cpu().numpy()
         cpu_qvel = cpu.get_state_views("qvel")["qvel"].numpy()
