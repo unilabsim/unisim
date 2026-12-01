@@ -492,15 +492,19 @@ def assert_reset_randomization_conformance(backend: SimBackend) -> None:
     rows = torch.tensor([0], dtype=torch.int64, device=device)
     backend.set_state_tensor(rows, qpos, qvel, TensorResetRandomizationPayload(**{term: values}))
 
-    expected = torch.as_tensor(written, dtype=torch.float32)
     if tensor_capabilities.packed_reset:
         transaction = backend.bind_packed_reset(device=device)
         baseline = transaction.baseline(term)
         assert baseline.shape[0] == backend.num_envs
-        torch.testing.assert_close(baseline[0].detach().cpu(), expected, rtol=1e-4, atol=1e-5)
+        read_row = baseline[0].detach().cpu().numpy()
+    else:
+        refreshed = np.asarray(backend.get_reset_term_default(term), dtype=np.float32)
+        read_row = refreshed if refreshed.ndim == tail_ndim else refreshed[0]
+    if term in {"kp", "kd"} and capabilities.supports_actuator_gain_masks:
+        unchanged = np.isclose(read_row, row, rtol=1e-4, atol=1e-5)
+        updated = np.isclose(read_row, written, rtol=1e-4, atol=1e-5)
+        assert np.all(unchanged | updated)
         return
-    refreshed = np.asarray(backend.get_reset_term_default(term), dtype=np.float32)
-    read_row = refreshed if refreshed.ndim == tail_ndim else refreshed[0]
     np.testing.assert_allclose(read_row, written, rtol=1e-4, atol=1e-5)
 
 

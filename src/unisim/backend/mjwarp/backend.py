@@ -56,6 +56,7 @@ from unisim.backend.graph_capture import (
 from unisim.backend.model_index import CompiledModelIndex
 from unisim.dr._host import interval_payload_to_host, reset_payload_to_host_dict
 from unisim.dr.types import (
+    ACTUATOR_GAIN_MASK_FIELDS,
     INTERVAL_TERM_BODY_ANGULAR_VELOCITY_DELTA,
     INTERVAL_TERM_BODY_FORCE,
     INTERVAL_TERM_BODY_LINEAR_VELOCITY_DELTA,
@@ -117,6 +118,7 @@ from unisim.scene_layout import CompiledSceneLayout
 from unisim.utils.math import np_quat_apply_inverse
 
 from ..body_state import copy_selected_body_state
+from ..mujoco.actuators import mujoco_servo_actuator_masks, resolve_actuator_gain_target_mask
 from ..mujoco.sensor_metadata import classify_mujoco_sensor
 from ..ray_scene import (
     ray_collision_from_mujoco_model,
@@ -169,9 +171,11 @@ def _reset_payload_plane_device(payload: TensorResetRandomizationPayload) -> Any
     host plane, any other device is the device plane. Mixed-device payloads
     fail closed naming the offending field.
     """
-    validate_tensor_reset_payload(payload)
-    first = getattr(payload, sorted(payload.requested_terms())[0])
-    validate_tensor_reset_payload(payload, device=first.device)
+    validate_tensor_reset_payload(payload, allow_actuator_gain_masks=True)
+    first = getattr(payload, sorted(payload.requested_fields())[0])
+    validate_tensor_reset_payload(
+        payload, device=first.device, allow_actuator_gain_masks=True
+    )
     return first.device
 
 
@@ -2250,6 +2254,8 @@ class MjwarpBackend(SimBackend):
             )
         if rule == "unit_quat":
             return f"mjwarp tensor {name} requires unit wxyz quaternions"
+        if rule == "actuator_targets":
+            return f"mjwarp tensor {name} explicitly selects an incompatible actuator"
         raise ValueError(f"unknown mjwarp tensor value rule {rule!r}")
 
     def _validate_torch_fused(self, entries: list[tuple[str, str, Any, Any]]) -> None:
@@ -3981,11 +3987,28 @@ class MjwarpBackend(SimBackend):
         self.get_joint_dof_vel_indices(names)
         return np.asarray(self._compiled_index.joint_qvel_indices(names), dtype=np.int32)
 
+    def _reset_servo_actuator_masks(self) -> tuple[np.ndarray, np.ndarray]:
+        cached = getattr(self, "_reset_servo_actuator_mask_cache", None)
+        if cached is None:
+            mujoco = getattr(self, "_mujoco", None)
+            if mujoco is None:
+                import importlib
+
+                mujoco = importlib.import_module("mujoco")
+            cached = mujoco_servo_actuator_masks(
+                self._cpu_model,
+                fixed_gain=int(mujoco.mjtGain.mjGAIN_FIXED),
+                affine_bias=int(mujoco.mjtBias.mjBIAS_AFFINE),
+            )
+            self._reset_servo_actuator_mask_cache = cached
+        return cached
+
     def _bind_actuator_gain_scale_metadata(self) -> None:
         """Bind cold, validated public actuator rows for explicit gain scaling."""
 
         mujoco = self._mujoco
         model = self._cpu_model
+        self._reset_servo_actuator_masks()
         supported_transmissions = {
             int(mujoco.mjtTrn.mjTRN_JOINT),
             int(mujoco.mjtTrn.mjTRN_JOINTINPARENT),
@@ -5142,6 +5165,7 @@ class MjwarpBackend(SimBackend):
                 {FixedVariantLayout.SAME_LAYOUT, FixedVariantLayout.UNIFORM_PUBLIC_LAYOUT}
             ),
             supports_per_env_playback=True,
+            supports_actuator_gain_masks=True,
         )
 
     # ------------------------------------------------------------------ #
@@ -5226,6 +5250,24 @@ class MjwarpBackend(SimBackend):
                 "identify the base body"
             )
         return self._base_body_id
+
+    def _reset_servo_actuator_masks_torch(self, device: Any) -> tuple[Any, Any, Any]:
+        import torch
+
+        cache = getattr(self, "_reset_servo_actuator_torch_cache", None)
+        if cache is None:
+            cache = {}
+            self._reset_servo_actuator_torch_cache = cache
+        cached = cache.get(device)
+        if cached is None:
+            position, velocity = self._reset_servo_actuator_masks()
+            cached = (
+                torch.as_tensor(position, dtype=torch.bool, device=device),
+                torch.as_tensor(velocity, dtype=torch.bool, device=device),
+            )
+            cache[device] = cached
+        position, velocity = cached
+        return position | velocity, position, velocity
 
     def _model_torch_view(self, name: str) -> Any:
         """Return a cached live Torch view of one per-world DR Model field."""
@@ -5354,6 +5396,48 @@ class MjwarpBackend(SimBackend):
         if kd is not None:
             checks.append(("kd", "finite", kd, self._torch_value_flag("finite", kd)))
 
+        kp_targets = None
+        kd_targets = None
+        kd_velocity_targets = None
+        if kp is not None or kd is not None:
+            if kp is not None:
+                device = kp.device
+            else:
+                assert kd is not None
+                device = kd.device
+            damping, position, velocity = self._reset_servo_actuator_masks_torch(device)
+            if kp is not None:
+                if payload.kp_mask is None:
+                    kp_targets = position
+                else:
+                    selection = self._validate_torch_operand(
+                        "kp_mask",
+                        payload.kp_mask,
+                        shape=(self._nu,),
+                        dtype_name="torch.bool",
+                        check_finite=False,
+                    )
+                    checks.append(
+                        ("kp_mask", "actuator_targets", selection, (~selection | position).all())
+                    )
+                    kp_targets = selection & position
+            if kd is not None:
+                if payload.kd_mask is None:
+                    kd_targets = damping
+                else:
+                    selection = self._validate_torch_operand(
+                        "kd_mask",
+                        payload.kd_mask,
+                        shape=(self._nu,),
+                        dtype_name="torch.bool",
+                        check_finite=False,
+                    )
+                    checks.append(
+                        ("kd_mask", "actuator_targets", selection, (~selection | damping).all())
+                    )
+                    kd_targets = selection & damping
+                kd_velocity_targets = kd_targets & velocity
+
         # Delta terms merge with the immutable per-env default column in Torch
         # (``final = baseline + delta``), mirroring the host path's rule that
         # only the base component falls back to defaults while every other
@@ -5422,27 +5506,33 @@ class MjwarpBackend(SimBackend):
                 self._model_torch_view(name).index_copy_(0, rows, values)
             stale_mirrors.add(name)
         if kp is not None or kd is not None:
-            # Mirror the NumPy kp/kd semantics: gainprm[..., 0] = kp,
-            # biasprm[..., 1] = -kp, biasprm[..., 2] = -kd.
             gainprm = self._model_torch_view("actuator_gainprm")
             biasprm = self._model_torch_view("actuator_biasprm")
+            gain = gainprm if rows is None else gainprm.index_select(0, rows)
             bias = biasprm if rows is None else biasprm.index_select(0, rows)
             if kp is not None:
-                gain = gainprm if rows is None else gainprm.index_select(0, rows)
-                gain[:, :, 0] = kp
-                if rows is None:
-                    gainprm.copy_(gain)
-                else:
-                    gainprm.index_copy_(0, rows, gain)
-                bias[:, :, 1] = -kp
-                stale_mirrors.add("actuator_gainprm")
+                assert kp_targets is not None
+                targets = kp_targets.unsqueeze(0)
+                if reset_mask is not None:
+                    targets = targets & reset_mask.unsqueeze(1)
+                gain[:, :, 0] = torch.where(targets, kp, gain[:, :, 0])
+                bias[:, :, 1] = torch.where(targets, -kp, bias[:, :, 1])
             if kd is not None:
-                bias[:, :, 2] = -kd
+                assert kd_targets is not None and kd_velocity_targets is not None
+                targets = kd_targets.unsqueeze(0)
+                velocity_targets = kd_velocity_targets.unsqueeze(0)
+                if reset_mask is not None:
+                    targets = targets & reset_mask.unsqueeze(1)
+                    velocity_targets = velocity_targets & reset_mask.unsqueeze(1)
+                gain[:, :, 0] = torch.where(velocity_targets, kd, gain[:, :, 0])
+                bias[:, :, 2] = torch.where(targets, -kd, bias[:, :, 2])
             if rows is None:
+                gainprm.copy_(gain)
                 biasprm.copy_(bias)
             else:
+                gainprm.index_copy_(0, rows, gain)
                 biasprm.index_copy_(0, rows, bias)
-            stale_mirrors.add("actuator_biasprm")
+            stale_mirrors.update(("actuator_gainprm", "actuator_biasprm"))
         self._host_transition(
             "reset_randomization.model_rows",
             self._mark_reset_scratch_model_rows_nonuniform,
@@ -5522,8 +5612,12 @@ class MjwarpBackend(SimBackend):
         row_ids = torch.as_tensor(rows, dtype=torch.int64, device=reset_mask.device)
         selected = TensorResetRandomizationPayload(
             **{
-                name: getattr(randomization, name).index_select(0, row_ids)
-                for name in randomization.requested_terms()
+                name: (
+                    getattr(randomization, name)
+                    if name in ACTUATOR_GAIN_MASK_FIELDS
+                    else getattr(randomization, name).index_select(0, row_ids)
+                )
+                for name in randomization.requested_fields()
             }
         )
         self._apply_device_reset_host_fallback(rows, selected)
@@ -5555,7 +5649,9 @@ class MjwarpBackend(SimBackend):
         )
         if unsupported:
             raise NotImplementedError(f"mjwarp does not support reset terms: {sorted(unsupported)}")
-        validate_tensor_reset_payload(randomization, device="cpu")
+        validate_tensor_reset_payload(
+            randomization, device="cpu", allow_actuator_gain_masks=True
+        )
         host_values = reset_payload_to_host_dict(randomization)
         num_reset = rows.size
         staged: dict[str, np.ndarray] = {}
@@ -5623,19 +5719,50 @@ class MjwarpBackend(SimBackend):
             else (1 if set(staged) & {"body_inertia", "dof_armature"} else 0)
         )
         actuator_fields = {}
+        position, velocity = self._reset_servo_actuator_masks()
         kp_value = host_values.get("kp")
         if kp_value is not None:
             kp = self._coerce_dr_field("kp", kp_value, num_reset, (self._nu,))
-            actuator_fields["actuator_gainprm"] = self._dr_actuator_gainprm.copy()
-            actuator_fields["actuator_biasprm"] = self._dr_actuator_biasprm.copy()
-            actuator_fields["actuator_gainprm"][rows, :, 0] = kp
-            actuator_fields["actuator_biasprm"][rows, :, 1] = -kp
+            targets = resolve_actuator_gain_target_mask(
+                "kp",
+                host_values.get("kp_mask"),
+                position=position,
+                velocity=velocity,
+            )
+            if np.any(targets):
+                actuator_fields["actuator_gainprm"] = self._dr_actuator_gainprm.copy()
+                actuator_fields["actuator_biasprm"] = self._dr_actuator_biasprm.copy()
+                ids = np.flatnonzero(targets)
+                actuator_fields["actuator_gainprm"][rows[:, None], ids[None, :], 0] = kp[
+                    :, targets
+                ]
+                actuator_fields["actuator_biasprm"][rows[:, None], ids[None, :], 1] = -kp[
+                    :, targets
+                ]
         kd_value = host_values.get("kd")
         if kd_value is not None:
             kd = self._coerce_dr_field("kd", kd_value, num_reset, (self._nu,))
-            if "actuator_biasprm" not in actuator_fields:
-                actuator_fields["actuator_biasprm"] = self._dr_actuator_biasprm.copy()
-            actuator_fields["actuator_biasprm"][rows, :, 2] = -kd
+            targets = resolve_actuator_gain_target_mask(
+                "kd",
+                host_values.get("kd_mask"),
+                position=position,
+                velocity=velocity,
+            )
+            if np.any(targets):
+                if "actuator_biasprm" not in actuator_fields:
+                    actuator_fields["actuator_biasprm"] = self._dr_actuator_biasprm.copy()
+                ids = np.flatnonzero(targets)
+                actuator_fields["actuator_biasprm"][rows[:, None], ids[None, :], 2] = -kd[
+                    :, targets
+                ]
+            velocity_targets = targets & velocity
+            if np.any(velocity_targets):
+                if "actuator_gainprm" not in actuator_fields:
+                    actuator_fields["actuator_gainprm"] = self._dr_actuator_gainprm.copy()
+                ids = np.flatnonzero(velocity_targets)
+                actuator_fields["actuator_gainprm"][rows[:, None], ids[None, :], 0] = kd[
+                    :, velocity_targets
+                ]
         return ModelUpdates(fields, refresh, actuator_fields)
 
     # ------------------------------------------------------------------ #

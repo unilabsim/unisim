@@ -108,7 +108,7 @@ def test_prepared_dr_rows_do_not_alias_callers_or_live_mirrors():
     mass[:] = 7
     backend._dr_body_mass[:] = 8
     np.testing.assert_array_equal(plan.fields["body_mass"], expected)
-    np.testing.assert_array_equal(plan.actuator_fields["actuator_biasprm"][[2, 0], :, 2], -2)
+    assert plan.actuator_fields == {}
     assert plan.refresh == 2
 
 

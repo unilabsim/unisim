@@ -20,6 +20,7 @@ from unisim.backend.model_index import CompiledModelIndex
 from unisim.capabilities import CapabilityReport, SupportLevel
 from unisim.dr._host import interval_payload_to_host, reset_payload_to_host_dict
 from unisim.dr.types import (
+    ACTUATOR_GAIN_MASK_FIELDS,
     INTERVAL_TERM_BODY_ANGULAR_VELOCITY_DELTA,
     INTERVAL_TERM_BODY_FORCE,
     INTERVAL_TERM_BODY_LINEAR_VELOCITY_DELTA,
@@ -116,6 +117,7 @@ from ..ray_scene import (
 from ..reset_impact import bind_reset_impacts
 from ..root_servo import resolve_floating_root_servo_layout
 from ..scene_cleanup import remove_temporary_file
+from .actuators import mujoco_servo_actuator_masks, resolve_actuator_gain_target_mask
 from .playback import run_mujoco_playback
 from .sensor_metadata import classify_mujoco_sensor
 from .state_commit import MocapWrite, ModelWrite, StateCommitPlan, selected_rows, state_values
@@ -282,8 +284,12 @@ def _assert_position_actuator_targets(model, actuator_ids=slice(None)) -> None:
     ids = _actuator_ids_from_selector(model, actuator_ids)
     if ids.size == 0:
         return
-    affine_bias = int(mujoco.mjtBias.mjBIAS_AFFINE)
-    invalid = ids[np.asarray(model.actuator_biastype[ids], dtype=np.int32) != affine_bias]
+    position, _ = mujoco_servo_actuator_masks(
+        model,
+        fixed_gain=int(mujoco.mjtGain.mjGAIN_FIXED),
+        affine_bias=int(mujoco.mjtBias.mjBIAS_AFFINE),
+    )
+    invalid = ids[~position[ids]]
     if invalid.size == 0:
         return
     names = [
@@ -3138,9 +3144,11 @@ class MuJoCoBackend(SimBackend):
             )
         if randomization.is_empty():
             return {}
-        validate_tensor_reset_payload(randomization)
-        first = getattr(randomization, sorted(randomization.requested_terms())[0])
-        validate_tensor_reset_payload(randomization, device=first.device)
+        validate_tensor_reset_payload(randomization, allow_actuator_gain_masks=True)
+        first = getattr(randomization, sorted(randomization.requested_fields())[0])
+        validate_tensor_reset_payload(
+            randomization, device=first.device, allow_actuator_gain_masks=True
+        )
         unsupported = self.get_dr_capabilities().get_unsupported_reset_terms(
             randomization.requested_terms()
         )
@@ -3416,6 +3424,7 @@ class MuJoCoBackend(SimBackend):
             ),
             supports_per_env_playback=self._fixed_variant_build is not None,
             supported_interval_terms=interval_terms,
+            supports_actuator_gain_masks=True,
         )
 
     @staticmethod
@@ -4287,6 +4296,17 @@ class MuJoCoBackend(SimBackend):
             return cast(np.ndarray, arr.reshape(num_reset, flat_tail).copy())
         raise ValueError(f"{name} must have shape {flat_shape} or {shaped}, got {arr.shape}")
 
+    def _reset_servo_actuator_masks(self) -> tuple[np.ndarray, np.ndarray]:
+        cached = getattr(self, "_reset_servo_actuator_mask_cache", None)
+        if cached is None:
+            cached = mujoco_servo_actuator_masks(
+                self._model,
+                fixed_gain=int(mujoco.mjtGain.mjGAIN_FIXED),
+                affine_bias=int(mujoco.mjtBias.mjBIAS_AFFINE),
+            )
+            self._reset_servo_actuator_mask_cache = cached
+        return cached
+
     def _prepare_reset_randomization(
         self,
         randomization: Mapping[str, np.ndarray] | None,
@@ -4295,7 +4315,9 @@ class MuJoCoBackend(SimBackend):
         """Validate and prepare every model update before native state mutation."""
         if not randomization:
             return ()
-        unsupported = self.get_dr_capabilities().get_unsupported_reset_terms(randomization)
+        unsupported = self.get_dr_capabilities().get_unsupported_reset_terms(
+            name for name in randomization if name not in ACTUATOR_GAIN_MASK_FIELDS
+        )
         if unsupported:
             raise NotImplementedError(
                 f"MuJoCo reset randomization does not support terms: {sorted(unsupported)}"
@@ -4459,27 +4481,71 @@ class MuJoCoBackend(SimBackend):
             writes.append(ModelWrite("dof_frictionloss", dof_frictionloss))
 
         kp_field = randomization.get("kp")
-        if kp_field is not None:
-            kp = self._coerce_reset_field(
-                kp_field,
-                name="kp",
-                num_reset=num_reset,
-                shaped_tail=(self._model.nu,),
-            )
-            # Mirrors _apply_position_actuator_gains_to_mj_model.
-            writes.extend(
-                (ModelWrite("actuator_gainprm", kp, 0), ModelWrite("actuator_biasprm", -kp, 1))
-            )
-
         kd_field = randomization.get("kd")
-        if kd_field is not None:
-            kd = self._coerce_reset_field(
-                kd_field,
-                name="kd",
-                num_reset=num_reset,
-                shaped_tail=(self._model.nu,),
-            )
-            writes.append(ModelWrite("actuator_biasprm", -kd, 2))
+        if kp_field is not None or kd_field is not None:
+            pool = self._pool
+            assert pool is not None
+            position, velocity = self._reset_servo_actuator_masks()
+            gain0 = None
+            bias1 = None
+            bias2 = None
+            if kp_field is not None:
+                kp = self._coerce_reset_field(
+                    kp_field,
+                    name="kp",
+                    num_reset=num_reset,
+                    shaped_tail=(self._model.nu,),
+                )
+                if not np.isfinite(kp).all():
+                    raise ValueError("computed kp must be finite")
+                targets = resolve_actuator_gain_target_mask(
+                    "kp",
+                    randomization.get("kp_mask"),
+                    position=position,
+                    velocity=velocity,
+                )
+                if np.any(targets):
+                    gain0 = np.array(
+                        pool.expand("actuator_gainprm")[env_indices, :, 0], copy=True
+                    )
+                    bias1 = np.array(
+                        pool.expand("actuator_biasprm")[env_indices, :, 1], copy=True
+                    )
+                    gain0[:, targets] = kp[:, targets]
+                    bias1[:, targets] = -kp[:, targets]
+            if kd_field is not None:
+                kd = self._coerce_reset_field(
+                    kd_field,
+                    name="kd",
+                    num_reset=num_reset,
+                    shaped_tail=(self._model.nu,),
+                )
+                if not np.isfinite(kd).all():
+                    raise ValueError("computed kd must be finite")
+                targets = resolve_actuator_gain_target_mask(
+                    "kd",
+                    randomization.get("kd_mask"),
+                    position=position,
+                    velocity=velocity,
+                )
+                velocity_targets = targets & velocity
+                if np.any(targets):
+                    bias2 = np.array(
+                        pool.expand("actuator_biasprm")[env_indices, :, 2], copy=True
+                    )
+                    bias2[:, targets] = -kd[:, targets]
+                if np.any(velocity_targets):
+                    if gain0 is None:
+                        gain0 = np.array(
+                            pool.expand("actuator_gainprm")[env_indices, :, 0], copy=True
+                        )
+                    gain0[:, velocity_targets] = kd[:, velocity_targets]
+            if gain0 is not None:
+                writes.append(ModelWrite("actuator_gainprm", gain0, 0))
+            if bias1 is not None:
+                writes.append(ModelWrite("actuator_biasprm", bias1, 1))
+            if bias2 is not None:
+                writes.append(ModelWrite("actuator_biasprm", bias2, 2))
         for write in writes:
             if not np.isfinite(write.values).all():
                 raise ValueError(f"computed {write.field} must be finite")
