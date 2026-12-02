@@ -330,6 +330,7 @@ class MjwarpBackend(SimBackend):
 
     _fixed_variant_plan: FixedVariantPlan | None = None
     _fixed_variant_realization: FixedVariantRealization | None = None
+    _fixed_variant_dof_invweight0: Any | None = None
     # External-capture state defaults; the constructor overrides them. They are
     # declared here so constructor-free instances (contract tests built with
     # ``__new__``) take the ordinary, non-capturing, eagerly validated path.
@@ -689,11 +690,14 @@ class MjwarpBackend(SimBackend):
                 self._fixed_variant_realization,
                 self._fixed_variant_plan.assignment,
             )
-            # Variant sources carry independent mass/inertial differences, but
-            # compiler-derived invweight/acc0 tables are recomputed by Warp.
-            # Refresh them before any host mirror or CUDA graph captures these
-            # fixed per-world allocations.
+            # Refresh dependent constants before any host mirror or CUDA graph
+            # captures these fixed per-world allocations. The compiler's
+            # dof_invweight0 rows are variant inputs, not set_const outputs.
+            self._fixed_variant_dof_invweight0 = self._warp.clone(
+                self._device_model.dof_invweight0
+            )
             self._mujoco_warp.set_const(self._device_model, self._device_data)
+            self._restore_fixed_variant_inputs()
             self._refresh_fixed_variant_static_frames()
         self._bind_dr_host_mirrors()
         self._geom_bounds = PrimitiveGeomBounds(self._cpu_model.geom_type, deps.mujoco.mjtGeom)
@@ -2617,7 +2621,13 @@ class MjwarpBackend(SimBackend):
             groups=groups.ALL if level == 2 else groups.KIN0 | groups.INERT0,
             restore=restore,
         )
+        self._restore_fixed_variant_inputs()
         self._refresh_fixed_variant_static_frames()
+
+    def _restore_fixed_variant_inputs(self) -> None:
+        source = self._fixed_variant_dof_invweight0
+        if source is not None:
+            self._warp.copy(self._device_model.dof_invweight0, source)
 
     def _mark_reset_scratch_model_rows_nonuniform(self) -> None:
         """Disable scratch forwards after any per-world Model mutation."""

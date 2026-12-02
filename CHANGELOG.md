@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Fixed MJWarp fixed-variant physics (#588): static geom and site poses now follow each variant at initialization and every derived-constant refresh, including CUDA graph replay. Pooled meshes receive compiler-generated convex hulls without changing public geometry, sensor, or state layouts, and collision rows fail closed if valid hull data is unavailable.
+- Extended MJWarp fixed variants (#589) with per-world joint limits, springs, anchors/axes, limit solver parameters, armature, damping, friction loss, `dof_invweight0`, and `body_gravcomp`, while keeping `qpos0`, public topology, entity order, options, collision masks, and exclusion signatures fail-closed. Compiler `actuator_lengthrange` rows follow their joint limits, and a fixed device table restores variant `dof_invweight0` after every eager or captured `set_const` refresh. `uniform_public_layout` now makes only fully absent geometry subtrees inert: missing mesh slots stay disabled, dummy bodies use positive float32-epsilon mass/inertia and full gravity compensation, bounded dummy hinges use an epsilon range, and affected subtree masses stay coherent. Reset remains a dense state write; downstream reset owners must supply parked dummy positions and zero velocities and must not target dummy slots with sensors. Synthetic independent-compiler and real-CUDA coverage checks variant rows, repeated derived refreshes, dummy parking, and the absence of dummy contacts; real ARCTIC/OakInk2 rollout and performance acceptance remain unclaimed.
 
 ## 2.9.0 - 2026-11-28
 
