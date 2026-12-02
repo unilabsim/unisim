@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.9.1 - 2026-12-02
 
 - Fixed MJWarp fixed-variant follow-ups (#593–#596). Collision hull generation is now scoped to meshes bound to live collision rows, so planar visual-only `shell` meshes no longer fail compilation or receive unnecessary hulls. Inert slots install inverse-epsilon body/DoF weights and clear inherited spring, damping, friction-loss, and armature inputs. Per-variant `geom_friction`, `geom_solref`, `geom_solimp`, `geom_margin`, and `geom_gap` are supported while contact topology remains shared. Real H2R 960-step parity remains within `4.1e-6` qpos and `2.1e-5` qvel in both variant directions, and the bilingual MJWarp memory guide distinguishes persistent world-sized arrays from the measured CUDA-graph allocator high-water mark.
 - Fixed MJWarp fixed-variant physics (#588): static geom and site poses now follow each variant at initialization and every derived-constant refresh, including CUDA graph replay. Pooled meshes receive compiler-generated convex hulls without changing public geometry, sensor, or state layouts, and collision rows fail closed if valid hull data is unavailable.
