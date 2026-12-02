@@ -479,6 +479,7 @@ def _prepare_fixed_variants_retained(
         canonical_index,
     )
     canonical = canonical_spec.compile()
+    canonical = _variants._ensure_mesh_hulls(canonical_spec, canonical)
     canonical.opt.timestep = float(sim_dt)
 
     selected_geom_maps: dict[int, np.ndarray] = {}
@@ -516,10 +517,11 @@ def _prepare_fixed_variants_retained(
                 values = values.reshape(int(reference.ngeom), 2, 3)
             if name in _variants._GEOM_FIELDS:
                 field_values[name][row, geom_map] = values
-            elif name in _variants._BODY_FIELDS:
+            elif name in _variants._BODY_FIELDS | _variants._SITE_FIELDS:
+                kind = "body" if name in _variants._BODY_FIELDS else "site"
                 if values.shape != field_values[name].shape[1:]:
                     raise ValueError(
-                        f"fixed variant {source_index} changes body layout field {name}: "
+                        f"fixed variant {source_index} changes {kind} layout field {name}: "
                         f"{values.shape} != {field_values[name].shape[1:]}"
                     )
                 field_values[name][row] = values

@@ -694,6 +694,7 @@ class MjwarpBackend(SimBackend):
             # Refresh them before any host mirror or CUDA graph captures these
             # fixed per-world allocations.
             self._mujoco_warp.set_const(self._device_model, self._device_data)
+            self._refresh_fixed_variant_static_frames()
         self._bind_dr_host_mirrors()
         self._geom_bounds = PrimitiveGeomBounds(self._cpu_model.geom_type, deps.mujoco.mjtGeom)
         mocap_bodies = np.flatnonzero(self._cpu_model.body_mocapid >= 0)
@@ -2585,6 +2586,14 @@ class MjwarpBackend(SimBackend):
         if frozen:
             self._restore_contact_record_sensors()
 
+    def _refresh_fixed_variant_static_frames(self) -> None:
+        """Publish static frames that MJWarp does not recompute after variant installation."""
+        if getattr(self, "_fixed_variant_realization", None) is None:
+            return
+        from .static_frames import refresh_static_frames
+
+        refresh_static_frames(self._device_model, self._device_data)
+
     def _refresh_derived_constants(self, level: int, *, restore: bool) -> None:
         """Recompute derived model constants after a per-world model write.
 
@@ -2608,6 +2617,7 @@ class MjwarpBackend(SimBackend):
             groups=groups.ALL if level == 2 else groups.KIN0 | groups.INERT0,
             restore=restore,
         )
+        self._refresh_fixed_variant_static_frames()
 
     def _mark_reset_scratch_model_rows_nonuniform(self) -> None:
         """Disable scratch forwards after any per-world Model mutation."""

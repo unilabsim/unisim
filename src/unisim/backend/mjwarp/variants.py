@@ -23,9 +23,12 @@ VARIANT_FIELDS: tuple[str, ...] = (
     "body_invweight0",
     "body_ipos",
     "body_iquat",
+    "site_pos",
+    "site_quat",
 )
 _GEOM_FIELDS = frozenset(VARIANT_FIELDS[:5])
-_BODY_FIELDS = frozenset(VARIANT_FIELDS[5:])
+_BODY_FIELDS = frozenset(VARIANT_FIELDS[5:11])
+_SITE_FIELDS = frozenset(VARIANT_FIELDS[11:])
 _PUBLIC_LAYOUT_SCALARS = (
     "nq",
     "nv",
@@ -53,12 +56,13 @@ _NAMED_ENTITY_COUNTS = {
     "sensor": "nsensor",
     "tendon": "ntendon",
 }
-_ALLOWED_BODY_FIELDS = frozenset(VARIANT_FIELDS[5:])
+_ALLOWED_BODY_FIELDS = frozenset(VARIANT_FIELDS[5:11])
+_ALLOWED_SITE_FIELDS = frozenset(VARIANT_FIELDS[11:])
 _ALLOWED_GEOM_FIELDS = frozenset(VARIANT_FIELDS[:5]) | {"geom_dataid", "geom_matid"}
 # Compiler diagnostic flags can change with mesh geometry but are not runtime
 # per-world Model fields in the pinned mujoco-warp contract.
 _IGNORED_COMPILER_FLAGS = frozenset(
-    {"body_sameframe", "body_simple", "dof_simplenum", "geom_sameframe"}
+    {"body_sameframe", "body_simple", "dof_simplenum", "geom_sameframe", "site_sameframe"}
 )
 _IGNORED_COMPILER_METADATA_PREFIXES = ("body_geom", "body_bvh", "geom_bvh")
 _SHARED_PARAMETER_PREFIXES = (
@@ -79,7 +83,7 @@ _SHARED_PARAMETER_PREFIXES = (
     "qpos_spring",
 )
 # Compiler outputs which follow variant mass/geometry but are not part of the
-# eleven runtime Model fields installed by the MJWarp realization contract.
+# thirteen runtime Model fields installed by the MJWarp realization contract.
 _ALLOWED_DERIVED_FIELDS = frozenset(
     {
         "dof_M0",
@@ -179,7 +183,7 @@ class _VariantSnapshot:
     variant makes peak construction memory scale with the variant count.  The
     snapshot keeps only what the pooling and field-installation steps read:
     detached copies of the authoring asset fields, the compiled asset IDs, the
-    eleven runtime field rows, and the configuration report.
+    thirteen runtime field rows, and the configuration report.
     """
 
     modelfiledir: str
@@ -321,6 +325,7 @@ def prepare_fixed_variants(
         canonical_index,
     )
     canonical = canonical_spec.compile()
+    canonical = _ensure_mesh_hulls(canonical_spec, canonical)
     canonical.opt.timestep = float(sim_dt)
 
     # Pass two validates the complete catalog transiently.  Only selected
@@ -344,12 +349,12 @@ def prepare_fixed_variants(
     }
     dataids = np.full((len(selected_indices), int(canonical.ngeom)), -1, dtype=np.int32)
     matids = np.full((len(selected_indices), int(canonical.ngeom)), -1, dtype=np.int32)
+    geom_present = np.zeros((len(selected_indices), int(canonical.ngeom)), dtype=bool)
     for row, source_index in enumerate(selected_indices):
         geom_map = selected_geom_maps[source_index]
-        present = np.zeros(int(canonical.ngeom), dtype=bool)
-        present[geom_map] = True
+        geom_present[row, geom_map] = True
         for name in _GEOM_FIELDS:
-            field_values[name][row, ~present] = 0.0
+            field_values[name][row, ~geom_present[row]] = 0.0
 
     for row, source_index in enumerate(selected_indices):
         snapshot = snapshots[source_index]
@@ -358,10 +363,11 @@ def prepare_fixed_variants(
             values = snapshot.fields[name]
             if name in _GEOM_FIELDS:
                 field_values[name][row, geom_map] = values
-            elif name in _BODY_FIELDS:
+            elif name in _BODY_FIELDS | _SITE_FIELDS:
+                kind = "body" if name in _BODY_FIELDS else "site"
                 if values.shape != field_values[name].shape[1:]:
                     raise ValueError(
-                        f"fixed variant {source_index} changes body layout field {name}: "
+                        f"fixed variant {source_index} changes {kind} layout field {name}: "
                         f"{values.shape} != {field_values[name].shape[1:]}"
                     )
                 field_values[name][row] = values
@@ -382,6 +388,8 @@ def prepare_fixed_variants(
             source_matid = int(source_matids[source_geom])
             if source_matid >= 0:
                 matids[row, canonical_geom] = material_maps[source_index][source_matid]
+
+    _validate_collision_mesh_hulls(canonical, selected_indices, geom_present, dataids)
 
     for values in field_values.values():
         values.setflags(write=False)
@@ -498,6 +506,109 @@ def _canonical_field(model: Any, name: str) -> np.ndarray:
     if name == "geom_aabb":
         return values.reshape(int(model.ngeom), 2, 3)
     return values
+
+
+def _ensure_mesh_hulls(canonical_spec: Any, canonical: Any) -> Any:
+    """Build pooled-mesh hulls without changing geometry or inertia in the public model."""
+
+    import mujoco
+
+    missing = np.flatnonzero(
+        (np.asarray(canonical.mesh_graphadr) < 0) | (np.asarray(canonical.mesh_polynum) <= 0)
+    )
+    if not missing.size:
+        return canonical
+
+    # CONVEX makes the compiler generate the same collision hull as a
+    # collision-enabled holder geom, including for an otherwise unreferenced
+    # mesh. Restore every unrelated array because this temporary asset mode can
+    # also change mesh-derived body inertia.
+    hull_spec = canonical_spec.copy()
+    for mesh_id in missing:
+        hull_spec.meshes[int(mesh_id)].inertia = mujoco.mjtMeshInertia.mjMESH_INERTIA_CONVEX
+    hull_model = hull_spec.compile()
+    if (
+        int(hull_model.nmesh) != int(canonical.nmesh)
+        or int(hull_model.ngeom) != int(canonical.ngeom)
+        or not np.array_equal(hull_model.mesh_vertadr, canonical.mesh_vertadr)
+    ):
+        raise RuntimeError("temporary mesh-hull compilation changed the canonical asset layout")
+
+    for name in dir(canonical):
+        if name.startswith(("_", "mesh_graph", "mesh_poly")):
+            continue
+        values = getattr(canonical, name)
+        if not isinstance(values, np.ndarray):
+            continue
+        target = getattr(hull_model, name)
+        if not isinstance(target, np.ndarray) or target.shape != values.shape:
+            raise RuntimeError(f"temporary mesh-hull compilation changed model field {name}")
+        if not target.flags.writeable:
+            if not np.array_equal(target, values):
+                raise RuntimeError(f"temporary mesh-hull compilation changed model field {name}")
+            continue
+        target[...] = values
+    invalid = np.flatnonzero(
+        (np.asarray(hull_model.mesh_graphadr) < 0)
+        | (np.asarray(hull_model.mesh_polynum) <= 0)
+    )
+    if invalid.size:
+        raise ValueError(
+            "MuJoCo did not build convex-hull data for pooled meshes "
+            f"{invalid.tolist()} in CONVEX inertia mode"
+        )
+    return hull_model
+
+
+def _validate_collision_mesh_hulls(
+    canonical: Any,
+    source_indices: tuple[int, ...],
+    geom_present: np.ndarray,
+    dataids: np.ndarray,
+) -> None:
+    """Reject any live collision-mesh row whose pooled asset has no usable hull."""
+
+    mesh_type = _mesh_geom_type(canonical)
+    colliding = (np.asarray(canonical.geom_contype) != 0) | (
+        np.asarray(canonical.geom_conaffinity) != 0
+    )
+    if int(canonical.npair):
+        colliding[np.asarray(canonical.pair_geom1, dtype=np.intp)] = True
+        colliding[np.asarray(canonical.pair_geom2, dtype=np.intp)] = True
+    candidates = np.flatnonzero((np.asarray(canonical.geom_type) == mesh_type) & colliding)
+    graph = np.asarray(canonical.mesh_graph)
+    graph_addresses = np.asarray(canonical.mesh_graphadr)
+    polygon_counts = np.asarray(canonical.mesh_polynum)
+    polygon_addresses = np.asarray(canonical.mesh_polyadr)
+    polygon_face_addresses = np.asarray(canonical.mesh_polyvertadr)
+    polygon_face_counts = np.asarray(canonical.mesh_polyvertnum)
+    polygon_normals = np.asarray(canonical.mesh_polynormal)
+    for row, source_index in enumerate(source_indices):
+        present = candidates[geom_present[row, candidates]]
+        for geom_id in present:
+            mesh_id = int(dataids[row, geom_id])
+            valid = 0 <= mesh_id < int(canonical.nmesh)
+            if valid:
+                graph_address = int(graph_addresses[mesh_id])
+                polygon_count = int(polygon_counts[mesh_id])
+                polygon_address = int(polygon_addresses[mesh_id])
+                polygon_end = polygon_address + polygon_count
+                valid = (
+                    0 <= graph_address < len(graph)
+                    and polygon_count > 0
+                    and polygon_address >= 0
+                    and polygon_end <= len(polygon_face_addresses)
+                    and polygon_end <= len(polygon_face_counts)
+                    and polygon_end <= len(polygon_normals)
+                )
+            if not valid:
+                geom_name = str(canonical.geom(int(geom_id)).name)
+                raise ValueError(
+                    f"fixed variant {source_index} collision geom {geom_name!r} references "
+                    f"pooled mesh {mesh_id} without valid convex-hull data "
+                    "(requires mesh_graphadr >= 0, mesh_polynum > 0, and valid mesh_polyadr "
+                    "face tables)"
+                )
 
 
 def _pool_assets(
@@ -854,6 +965,7 @@ def _validate_shared_model_parameters(
             name in _IGNORED_COMPILER_FLAGS
             or name.startswith(_IGNORED_COMPILER_METADATA_PREFIXES)
             or name in _ALLOWED_BODY_FIELDS
+            or name in _ALLOWED_SITE_FIELDS
             or name in _ALLOWED_GEOM_FIELDS
             or name in _ALLOWED_DERIVED_FIELDS
         ):

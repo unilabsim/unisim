@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed MJWarp fixed-variant physics (#588): static geom and site poses now follow each variant at initialization and every derived-constant refresh, including CUDA graph replay. Pooled meshes receive compiler-generated convex hulls without changing public geometry, sensor, or state layouts, and collision rows fail closed if valid hull data is unavailable.
+
 ## 2.9.0 - 2026-11-28
 
 - Updated the `mujoco` extra to `mjbatch-uni==0.3.3` (unilabsim/mjbatch_uni#49), whose `reset(ids)` copies only the selected rows, and made `MuJoCoBackend` reset with `forward=False`. A state commit writes its state after the reset and forwards once at its end, so the forward the executor ran inside the reset was computed only to be overwritten, and it warmed the solver start of the second forward from the state before the write. Each reset row is now forwarded once and that forward starts from the reset data, as after `mj_resetData` alone; states and every derived view are unchanged bit for bit against 0.3.2 on the Unitree G1 scene, over the end-to-end reset schedule and against reference models. With 32 threads, a 32-row reset there takes 0.70 ms instead of 1.11 to 1.21 ms at 4096 environments, and 1.1 ms instead of 11 ms at 16384, where the old `reset(ids)` also copied the state of every simulation. A commit that fails between its reset and its forward leaves the derived views of those rows zero until their next call, where they held the results of the reset's own forward.
