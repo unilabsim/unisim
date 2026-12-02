@@ -128,25 +128,25 @@ def test_sparse_assignment_retains_selected_and_unassigned_canonical(
 
 
 def test_unassigned_catalog_variant_still_fails_closed(tmp_path: Path) -> None:
-    def source(path: Path, friction: float) -> str:
+    def source(path: Path, condim: int) -> str:
         path.write_text(
             "<mujoco><worldbody><body name='base'><joint name='joint'/>"
-            f"<geom name='shape' type='sphere' size='.1' friction='{friction} .005 .0001'/>"
+            f"<geom name='shape' type='sphere' size='.1' condim='{condim}'/>"
             "</body></worldbody></mujoco>"
         )
         return str(path)
 
     sources = (
-        source(tmp_path / "variant-0.xml", 0.9),
-        source(tmp_path / "variant-1.xml", 0.9),
-        source(tmp_path / "variant-2.xml", 0.1),
+        source(tmp_path / "variant-0.xml", 3),
+        source(tmp_path / "variant-1.xml", 3),
+        source(tmp_path / "variant-2.xml", 4),
     )
     plan = FixedVariantPlan(
         assignment=np.array([0, 0], dtype=np.int32),
         variants=tuple(ModelSourceDescriptor(item) for item in sources),
     )
 
-    with pytest.raises(ValueError, match="changes shared field geom_friction"):
+    with pytest.raises(ValueError, match="changes shared field geom_condim"):
         prepare_fixed_variants(plan, sim_dt=0.01)
 
 

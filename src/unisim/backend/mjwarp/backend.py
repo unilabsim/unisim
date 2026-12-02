@@ -346,6 +346,8 @@ class MjwarpBackend(SimBackend):
 
     _fixed_variant_plan: FixedVariantPlan | None = None
     _fixed_variant_realization: FixedVariantRealization | None = None
+    _fixed_variant_dof_invweight0: Any | None = None
+    _fixed_variant_body_invweight0: Any | None = None
     # External-capture state defaults; the constructor overrides them. They are
     # declared here so constructor-free instances (contract tests built with
     # ``__new__``) take the ordinary, non-capturing, eagerly validated path.
@@ -710,11 +712,18 @@ class MjwarpBackend(SimBackend):
                 self._fixed_variant_realization,
                 self._fixed_variant_plan.assignment,
             )
-            # Variant sources carry independent mass/inertial differences, but
-            # compiler-derived invweight/acc0 tables are recomputed by Warp.
-            # Refresh them before any host mirror or CUDA graph captures these
-            # fixed per-world allocations.
+            # Refresh dependent constants before any host mirror or CUDA graph
+            # captures these fixed per-world allocations. The compiler's
+            # inverse-weight rows are variant inputs, not set_const outputs.
+            self._fixed_variant_dof_invweight0 = self._warp.clone(
+                self._device_model.dof_invweight0
+            )
+            self._fixed_variant_body_invweight0 = self._warp.clone(
+                self._device_model.body_invweight0
+            )
             self._mujoco_warp.set_const(self._device_model, self._device_data)
+            self._restore_fixed_variant_inputs()
+            self._refresh_fixed_variant_static_frames()
         self._bind_dr_host_mirrors()
         self._geom_bounds = PrimitiveGeomBounds(self._cpu_model.geom_type, deps.mujoco.mjtGeom)
         mocap_bodies = np.flatnonzero(self._cpu_model.body_mocapid >= 0)
@@ -2651,6 +2660,14 @@ class MjwarpBackend(SimBackend):
         if frozen:
             self._restore_contact_record_sensors()
 
+    def _refresh_fixed_variant_static_frames(self) -> None:
+        """Publish static frames that MJWarp does not recompute after variant installation."""
+        if getattr(self, "_fixed_variant_realization", None) is None:
+            return
+        from .static_frames import refresh_static_frames
+
+        refresh_static_frames(self._device_model, self._device_data)
+
     def _refresh_derived_constants(self, level: int, *, restore: bool) -> None:
         """Recompute derived model constants after a per-world model write.
 
@@ -2674,6 +2691,16 @@ class MjwarpBackend(SimBackend):
             groups=groups.ALL if level == 2 else groups.KIN0 | groups.INERT0,
             restore=restore,
         )
+        self._restore_fixed_variant_inputs()
+        self._refresh_fixed_variant_static_frames()
+
+    def _restore_fixed_variant_inputs(self) -> None:
+        dof_source = self._fixed_variant_dof_invweight0
+        if dof_source is not None:
+            self._warp.copy(self._device_model.dof_invweight0, dof_source)
+        body_source = self._fixed_variant_body_invweight0
+        if body_source is not None:
+            self._warp.copy(self._device_model.body_invweight0, body_source)
 
     def _mark_reset_scratch_model_rows_nonuniform(self) -> None:
         """Disable scratch forwards after any per-world Model mutation."""
