@@ -45,6 +45,11 @@ def _write_variant(
     rgba: str = "1 0 0 1",
     mass: float = 1.0,
     friction: float = 0.9,
+    solref: tuple[float, float] | None = None,
+    solimp: tuple[float, float, float, float, float] | None = None,
+    margin: float | None = None,
+    gap: float | None = None,
+    condim: int | None = None,
 ) -> str:
     spec = mujoco.MjSpec()
     mesh = spec.add_mesh(name="primary")
@@ -67,6 +72,16 @@ def _write_variant(
     geom.material = "tool_material"
     geom.mass = mass
     geom.friction = (friction, 0.005, 0.0001)
+    if solref is not None:
+        geom.solref = solref
+    if solimp is not None:
+        geom.solimp = solimp
+    if margin is not None:
+        geom.margin = margin
+    if gap is not None:
+        geom.gap = gap
+    if condim is not None:
+        geom.condim = condim
     if extra_mesh:
         extra = spec.add_mesh(name="secondary")
         extra.make_sphere(1)
@@ -179,13 +194,18 @@ def _write_superset_variant(path: Path, *, full: bool) -> str:
     object_b.mass = 0.8
     object_b.inertia = (0.1, 0.1, 0.1)
     part = object_b.add_body(name="object_b_part")
-    part.add_joint(
+    hinge = part.add_joint(
         name="object_b_hinge",
         type=mujoco.mjtJoint.mjJNT_HINGE,
         axis=(0, 0, 1),
         limited=True,
         range=(-0.5, 0.6),
     )
+    hinge.stiffness = (0.4, 0.0, 0.0)
+    hinge.springref = 0.1
+    hinge.damping = (0.02, 0.0, 0.0)
+    hinge.armature = 0.002
+    hinge.frictionloss = 0.01
     part.explicitinertial = True
     part.ipos = (0, 0, 0)
     part.mass = 0.2
@@ -286,7 +306,11 @@ def test_joint_variant_install_survives_set_const_on_cuda(tmp_path: Path) -> Non
 
 def test_every_derived_refresh_restores_fixed_variant_invweight() -> None:
     expected = np.asarray([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
-    model = SimpleNamespace(dof_invweight0=np.zeros_like(expected))
+    expected_body = np.asarray([[5.0, 6.0], [7.0, 8.0]], dtype=np.float32)
+    model = SimpleNamespace(
+        dof_invweight0=np.zeros_like(expected),
+        body_invweight0=np.zeros_like(expected_body),
+    )
     calls: list[tuple[int, bool]] = []
 
     def set_const(
@@ -299,6 +323,7 @@ def test_every_derived_refresh_restores_fixed_variant_invweight() -> None:
         del data
         calls.append((groups, restore))
         model.dof_invweight0.fill(-1.0)
+        model.body_invweight0.fill(-1.0)
 
     class FakeWarp:
         @staticmethod
@@ -314,10 +339,12 @@ def test_every_derived_refresh_restores_fixed_variant_invweight() -> None:
     )
     backend._warp = FakeWarp()
     backend._fixed_variant_dof_invweight0 = expected
+    backend._fixed_variant_body_invweight0 = expected_body
 
     for restore in (False, True):
         backend._refresh_derived_constants(2, restore=restore)
         np.testing.assert_array_equal(model.dof_invweight0, expected)
+        np.testing.assert_array_equal(model.body_invweight0, expected_body)
     assert calls == [(7, False), (7, True)]
 
 
@@ -425,6 +452,19 @@ def test_uniform_public_layout_makes_only_fully_absent_subtrees_inert(
     np.testing.assert_array_equal(
         realization.fields["jnt_range"][0, hinge], [-epsilon, epsilon]
     )
+    inverse_epsilon = 1.0 / epsilon
+    np.testing.assert_allclose(
+        realization.fields["body_invweight0"][0, absent_bodies], inverse_epsilon
+    )
+    absent_dofs = np.isin(canonical.dof_bodyid, absent_bodies)
+    np.testing.assert_allclose(
+        realization.fields["dof_invweight0"][0, absent_dofs], inverse_epsilon
+    )
+    for field in ("dof_armature", "dof_damping", "dof_frictionloss"):
+        np.testing.assert_array_equal(realization.fields[field][0, absent_dofs], 0.0)
+    assert realization.fields["jnt_stiffness"][0, hinge] == 0.0
+    hinge_qposadr = int(canonical.jnt_qposadr[hinge])
+    assert realization.fields["qpos_spring"][0, hinge_qposadr] == canonical.qpos0[hinge_qposadr]
     dynamic_bodies = np.asarray([object_a, *absent_bodies])
     assert np.all(realization.fields["body_mass"][0, dynamic_bodies] > 0)
 
@@ -473,7 +513,7 @@ def test_uniform_public_dummy_slots_stay_parked_without_contacts_on_cuda(
     qpos[0, root_qposadr : root_qposadr + 3] = (20, 20, 20)
     data.qpos.assign(qpos)
     data.qvel.zero_()
-    for _ in range(10):
+    for _ in range(240):
         mujoco_warp.step(device_model, data)
     warp.synchronize()
 
@@ -608,13 +648,39 @@ def test_same_layout_rejects_unnamed_variant_geoms_with_packaging_diagnostic(
         prepare_fixed_variants(_plan((named, unnamed), FixedVariantLayout.SAME_LAYOUT), sim_dt=0.01)
 
 
-def test_variant_sources_cannot_change_shared_physics_parameters(tmp_path: Path) -> None:
+def test_contact_parameters_match_independent_compile_oracle(tmp_path: Path) -> None:
     sphere = _write_variant(tmp_path / "sphere.xml", "sphere")
-    slippery = _write_variant(tmp_path / "slippery.xml", "sphere", friction=0.1)
+    slippery = _write_variant(
+        tmp_path / "slippery.xml",
+        "sphere",
+        friction=0.1,
+        solref=(0.03, 1.4),
+        solimp=(0.8, 0.9, 0.95, 0.001, 0.5),
+        margin=0.002,
+        gap=0.001,
+    )
 
-    with pytest.raises(ValueError, match="changes shared field geom_friction"):
-        prepare_fixed_variants(
-            _plan((sphere, slippery), FixedVariantLayout.SAME_LAYOUT), sim_dt=0.01
+    realization = prepare_fixed_variants(
+        _plan((sphere, slippery), FixedVariantLayout.SAME_LAYOUT), sim_dt=0.01
+    )
+
+    for row, source in enumerate((sphere, slippery)):
+        oracle = mujoco.MjModel.from_xml_path(source)
+        for field in ("geom_friction", "geom_solref", "geom_solimp", "geom_margin", "geom_gap"):
+            np.testing.assert_allclose(
+                realization.fields[field][row], getattr(oracle, field), rtol=2e-6, atol=2e-6
+            )
+
+
+@pytest.mark.parametrize("field", ["geom_condim", "geom_priority", "geom_solmix"])
+def test_shared_contact_topology_fields_fail_closed(tmp_path: Path, field: str) -> None:
+    source = _write_variant(tmp_path / f"shared_{field}.xml", "sphere")
+    canonical = mujoco.MjModel.from_xml_path(source)
+    reference = mujoco.MjModel.from_xml_path(source)
+    getattr(reference, field)[...] += 1
+    with pytest.raises(ValueError, match=f"changes shared field {field}"):
+        _variants._validate_shared_model_parameters(
+            1, reference, canonical, np.arange(canonical.ngeom, dtype=np.int32)
         )
 
 
@@ -891,8 +957,6 @@ def _prepare_fixed_variants_retained(
         canonical_index,
     )
     canonical = canonical_spec.compile()
-    canonical = _variants._ensure_mesh_hulls(canonical_spec, canonical)
-    canonical.opt.timestep = float(sim_dt)
 
     selected_geom_maps: dict[int, np.ndarray] = {}
     for index, descriptor in enumerate(plan.variants):
@@ -913,12 +977,12 @@ def _prepare_fixed_variants_retained(
     }
     dataids = np.full((len(selected_indices), int(canonical.ngeom)), -1, dtype=np.int32)
     matids = np.full((len(selected_indices), int(canonical.ngeom)), -1, dtype=np.int32)
+    geom_present = np.zeros((len(selected_indices), int(canonical.ngeom)), dtype=bool)
     for row, source_index in enumerate(selected_indices):
         geom_map = selected_geom_maps[source_index]
-        present = np.zeros(int(canonical.ngeom), dtype=bool)
-        present[geom_map] = True
+        geom_present[row, geom_map] = True
         for name in _variants._GEOM_FIELDS:
-            field_values[name][row, ~present] = 0.0
+            field_values[name][row, ~geom_present[row]] = 0.0
 
     for row, source_index in enumerate(selected_indices):
         reference = retained_references[source_index]
@@ -962,6 +1026,10 @@ def _prepare_fixed_variants_retained(
                 canonical, selected_geom_maps[source_index]
             )
             _variants._make_absent_slots_inert(field_values, canonical, row, absent_bodies)
+    required_hulls = _variants._required_collision_mesh_ids(canonical, geom_present, dataids)
+    canonical = _variants._ensure_mesh_hulls(canonical_spec, canonical, required_hulls)
+    canonical.opt.timestep = float(sim_dt)
+    _variants._validate_collision_mesh_hulls(canonical, selected_indices, geom_present, dataids)
 
     for values in field_values.values():
         values.setflags(write=False)
@@ -1095,7 +1163,7 @@ def test_streaming_faults_match_retained_oracle(tmp_path: Path, fault: str) -> N
         other = _write_variant(tmp_path / "long.xml", "cone", extra_mesh=True)
         layout = FixedVariantLayout.SAME_LAYOUT
     else:
-        other = _write_variant(tmp_path / "slippery.xml", "sphere", friction=0.1)
+        other = _write_variant(tmp_path / "condim.xml", "sphere", condim=4)
         layout = FixedVariantLayout.SAME_LAYOUT
     plan = FixedVariantPlan(
         assignment=np.asarray([0], dtype=np.int32),

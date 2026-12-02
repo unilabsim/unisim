@@ -272,11 +272,57 @@ def test_pooled_meshes_have_hulls_without_public_layout_changes(tmp_path: Path) 
             assert canonical.mesh_polyadr[mesh_id] >= 0
 
 
+def test_visual_only_shell_mesh_does_not_request_a_hull(tmp_path: Path) -> None:
+    source = """<mujoco model="decal">
+  <asset>
+    <mesh name="decal" inertia="shell"
+          vertex="0 0 0  0.1 0 0  0.1 0.1 0  0 0.1 0" face="0 1 2  0 2 3"/>
+  </asset>
+  <worldbody>
+    <geom name="floor" type="plane" size="2 2 0.1"/>
+    <geom name="decal_geom" type="mesh" mesh="decal" contype="0" conaffinity="0"/>
+    <body name="box" pos="0 0 0.2">
+      <freejoint name="box_free"/>
+      <geom name="box_geom" type="box" size="0.05 0.05 0.05" mass="{mass}"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    paths = (tmp_path / "decal_a.xml", tmp_path / "decal_b.xml")
+    for path, mass in zip(paths, (0.3, 0.5), strict=True):
+        path.write_text(source.format(mass=mass))
+
+    realization = variants.prepare_fixed_variants(_plan(paths), sim_dt=0.005)
+
+    decal = realization.canonical_model.mesh("decal").id
+    assert realization.canonical_model.mesh_graphadr[decal] == -1
+    assert realization.canonical_model.mesh_polynum[decal] == 0
+
+    collision_paths = _mesh_sources(tmp_path)
+    for path in collision_paths:
+        text = path.read_text()
+        text = text.replace(
+            "</asset>",
+            '<mesh name="decal" inertia="shell" vertex="0 0 0  0.1 0 0  0.1 0.1 0  0 0.1 0" '
+            'face="0 1 2  0 2 3"/></asset>',
+        )
+        text = text.replace(
+            "</worldbody>",
+            '<geom name="decal_geom" type="mesh" mesh="decal" contype="0" conaffinity="0"/>'
+            "</worldbody>",
+        )
+        path.write_text(text)
+    realization = variants.prepare_fixed_variants(_plan(collision_paths), sim_dt=0.005)
+    decal = realization.canonical_model.mesh("decal").id
+    assert realization.canonical_model.mesh_graphadr[decal] == -1
+    assert realization.canonical_model.mesh_polynum[decal] == 0
+
+
 def test_missing_pooled_mesh_hull_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = _mesh_sources(tmp_path)
-    monkeypatch.setattr(variants, "_ensure_mesh_hulls", lambda _spec, model: model)
+    monkeypatch.setattr(variants, "_ensure_mesh_hulls", lambda _spec, model, _mesh_ids: model)
 
     with pytest.raises(ValueError, match="fixed variant 1.*without valid convex-hull data"):
         variants.prepare_fixed_variants(_plan(paths), sim_dt=0.005)
@@ -324,4 +370,69 @@ def test_noncanonical_variant_row_has_mesh_mesh_contact(tmp_path: Path) -> None:
         assert backend.get_geom_names() == ("surface", "object_geom")
     finally:
         reference.close()
+        backend.close()
+
+
+def test_variant_friction_matches_independent_backends_on_a_slope(tmp_path: Path) -> None:
+    warp = _require_cuda()
+    import torch
+
+    source = """<mujoco model="variant-slope">
+  <option timestep="0.002"/>
+  <worldbody>
+    <geom name="ramp" type="plane" size="4 4 0.1" quat="0.984807753 0 0.173648178 0"
+          friction="0.01 0.005 0.0001"/>
+    <body name="slider" pos="0 0 0.15">
+      <freejoint name="root"/>
+      <geom name="slider_geom" type="box" size="0.05 0.05 0.05" mass="0.5"
+            friction="{friction} 0.005 0.0001"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    paths = (tmp_path / "slope_low.xml", tmp_path / "slope_high.xml")
+    for path, friction in zip(paths, (0.05, 1.0), strict=True):
+        path.write_text(source.format(friction=friction))
+    backend = MjwarpBackend(
+        SceneCfg(model_file=str(paths[0]), fixed_variant_plan=_plan(paths)),
+        num_envs=2,
+        sim_dt=0.002,
+        nconmax=32,
+        njmax=64,
+    )
+    references = [
+        MjwarpBackend(
+            SceneCfg(
+                model_file=str(path),
+                fixed_variant_plan=FixedVariantPlan(
+                    assignment=np.array([0], dtype=np.int32),
+                    variants=(ModelSourceDescriptor(str(path)), ModelSourceDescriptor(str(path))),
+                    layout=FixedVariantLayout.SAME_LAYOUT,
+                ),
+            ),
+            num_envs=1,
+            sim_dt=0.002,
+            nconmax=32,
+            njmax=64,
+        )
+        for path in paths
+    ]
+    try:
+        initial = backend.get_state_views(("qpos",))["qpos"][:, :3].clone()
+        for _ in range(110):
+            backend.step_tensor(torch.zeros(2, 0, device="cuda"), nsteps=1)
+            for reference in references:
+                reference.step_tensor(torch.zeros(1, 0, device="cuda"), nsteps=1)
+        warp.synchronize()
+        views = backend.get_state_views(("qpos", "qvel"))
+        positions = views["qpos"][:, :3]
+        distances = torch.linalg.vector_norm(positions - initial, dim=1)
+        assert float(distances[0] / distances[1]) >= 1.1
+        for world, reference in enumerate(references):
+            expected = reference.get_state_views(("qpos", "qvel"))
+            torch.testing.assert_close(views["qpos"][world], expected["qpos"][0], atol=1e-4, rtol=0)
+            torch.testing.assert_close(views["qvel"][world], expected["qvel"][0], atol=1e-4, rtol=0)
+    finally:
+        for reference in references:
+            reference.close()
         backend.close()

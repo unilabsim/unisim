@@ -347,6 +347,7 @@ class MjwarpBackend(SimBackend):
     _fixed_variant_plan: FixedVariantPlan | None = None
     _fixed_variant_realization: FixedVariantRealization | None = None
     _fixed_variant_dof_invweight0: Any | None = None
+    _fixed_variant_body_invweight0: Any | None = None
     # External-capture state defaults; the constructor overrides them. They are
     # declared here so constructor-free instances (contract tests built with
     # ``__new__``) take the ordinary, non-capturing, eagerly validated path.
@@ -713,9 +714,12 @@ class MjwarpBackend(SimBackend):
             )
             # Refresh dependent constants before any host mirror or CUDA graph
             # captures these fixed per-world allocations. The compiler's
-            # dof_invweight0 rows are variant inputs, not set_const outputs.
+            # inverse-weight rows are variant inputs, not set_const outputs.
             self._fixed_variant_dof_invweight0 = self._warp.clone(
                 self._device_model.dof_invweight0
+            )
+            self._fixed_variant_body_invweight0 = self._warp.clone(
+                self._device_model.body_invweight0
             )
             self._mujoco_warp.set_const(self._device_model, self._device_data)
             self._restore_fixed_variant_inputs()
@@ -2691,9 +2695,12 @@ class MjwarpBackend(SimBackend):
         self._refresh_fixed_variant_static_frames()
 
     def _restore_fixed_variant_inputs(self) -> None:
-        source = self._fixed_variant_dof_invweight0
-        if source is not None:
-            self._warp.copy(self._device_model.dof_invweight0, source)
+        dof_source = self._fixed_variant_dof_invweight0
+        if dof_source is not None:
+            self._warp.copy(self._device_model.dof_invweight0, dof_source)
+        body_source = self._fixed_variant_body_invweight0
+        if body_source is not None:
+            self._warp.copy(self._device_model.body_invweight0, body_source)
 
     def _mark_reset_scratch_model_rows_nonuniform(self) -> None:
         """Disable scratch forwards after any per-world Model mutation."""

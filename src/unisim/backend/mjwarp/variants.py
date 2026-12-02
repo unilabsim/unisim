@@ -17,6 +17,11 @@ _GEOM_FIELD_NAMES = (
     "geom_aabb",
     "geom_pos",
     "geom_quat",
+    "geom_solref",
+    "geom_solimp",
+    "geom_friction",
+    "geom_margin",
+    "geom_gap",
 )
 _BODY_FIELD_NAMES = (
     "body_mass",
@@ -142,6 +147,7 @@ _ALLOWED_DERIVED_FIELDS = frozenset(
     {
         "dof_M0",
         "dof_length",
+        "body_margin",
         "actuator_acc0",
         "tendon_length0",
         "tendon_invweight0",
@@ -378,8 +384,6 @@ def prepare_fixed_variants(
         canonical_index,
     )
     canonical = canonical_spec.compile()
-    canonical = _ensure_mesh_hulls(canonical_spec, canonical)
-    canonical.opt.timestep = float(sim_dt)
 
     # Pass two validates the complete catalog transiently.  Only selected
     # geom mappings are retained for executor field installation.
@@ -445,6 +449,9 @@ def prepare_fixed_variants(
         for row, source_index in enumerate(selected_indices):
             absent_bodies = _absent_body_slots(canonical, selected_geom_maps[source_index])
             _make_absent_slots_inert(field_values, canonical, row, absent_bodies)
+    required_hulls = _required_collision_mesh_ids(canonical, geom_present, dataids)
+    canonical = _ensure_mesh_hulls(canonical_spec, canonical, required_hulls)
+    canonical.opt.timestep = float(sim_dt)
     _validate_collision_mesh_hulls(canonical, selected_indices, geom_present, dataids)
 
     for values in field_values.values():
@@ -553,6 +560,7 @@ def _make_absent_slots_inert(
         return
     fields["body_mass"][row, body_ids] = _INERT_SLOT_EPSILON
     fields["body_inertia"][row, body_ids] = _INERT_SLOT_EPSILON
+    fields["body_invweight0"][row, body_ids] = 1.0 / _INERT_SLOT_EPSILON
     fields["body_gravcomp"][row, body_ids] = 1.0
 
     parentid = np.asarray(canonical.body_parentid, dtype=np.intp)
@@ -572,13 +580,30 @@ def _make_absent_slots_inert(
     import mujoco
 
     joint_bodyid = np.asarray(canonical.jnt_bodyid, dtype=np.intp)
+    joint_type = np.asarray(canonical.jnt_type)
+    absent_joints = absent_bodies[joint_bodyid]
     bounded_hinges = (
-        absent_bodies[joint_bodyid]
-        & (np.asarray(canonical.jnt_type) == int(mujoco.mjtJoint.mjJNT_HINGE))
+        absent_joints
+        & (joint_type == int(mujoco.mjtJoint.mjJNT_HINGE))
         & np.asarray(canonical.jnt_limited, dtype=bool)
     )
     fields["jnt_range"][row, bounded_hinges, 0] = -_INERT_SLOT_EPSILON
     fields["jnt_range"][row, bounded_hinges, 1] = _INERT_SLOT_EPSILON
+    fields["jnt_stiffness"][row, absent_joints] = 0.0
+
+    spring_joints = np.flatnonzero(absent_joints & (joint_type != int(mujoco.mjtJoint.mjJNT_FREE)))
+    for joint in spring_joints:
+        address = int(canonical.jnt_qposadr[joint])
+        width = 4 if joint_type[joint] == int(mujoco.mjtJoint.mjJNT_BALL) else 1
+        fields["qpos_spring"][row, address : address + width] = canonical.qpos0[
+            address : address + width
+        ]
+
+    absent_dofs = absent_bodies[np.asarray(canonical.dof_bodyid, dtype=np.intp)]
+    fields["dof_armature"][row, absent_dofs] = 0.0
+    fields["dof_damping"][row, absent_dofs] = 0.0
+    fields["dof_frictionloss"][row, absent_dofs] = 0.0
+    fields["dof_invweight0"][row, absent_dofs] = 1.0 / _INERT_SLOT_EPSILON
 
 
 def _load_spec(path: Path) -> Any:
@@ -634,14 +659,39 @@ def _canonical_field(model: Any, name: str) -> np.ndarray:
     return values
 
 
-def _ensure_mesh_hulls(canonical_spec: Any, canonical: Any) -> Any:
-    """Build pooled-mesh hulls without changing geometry or inertia in the public model."""
+def _collision_mesh_geoms(canonical: Any) -> np.ndarray:
+    colliding = (np.asarray(canonical.geom_contype) != 0) | (
+        np.asarray(canonical.geom_conaffinity) != 0
+    )
+    if int(canonical.npair):
+        colliding[np.asarray(canonical.pair_geom1, dtype=np.intp)] = True
+        colliding[np.asarray(canonical.pair_geom2, dtype=np.intp)] = True
+    return np.flatnonzero(
+        (np.asarray(canonical.geom_type) == _mesh_geom_type(canonical)) & colliding
+    )
+
+
+def _required_collision_mesh_ids(
+    canonical: Any,
+    geom_present: np.ndarray,
+    dataids: np.ndarray,
+) -> np.ndarray:
+    candidates = _collision_mesh_geoms(canonical)
+    present = geom_present[:, candidates]
+    mesh_ids = dataids[:, candidates][present]
+    return np.unique(mesh_ids[mesh_ids >= 0])
+
+
+def _ensure_mesh_hulls(canonical_spec: Any, canonical: Any, mesh_ids: np.ndarray) -> Any:
+    """Build only collision-bound pooled-mesh hulls, preserving all other model arrays."""
 
     import mujoco
 
-    missing = np.flatnonzero(
-        (np.asarray(canonical.mesh_graphadr) < 0) | (np.asarray(canonical.mesh_polynum) <= 0)
-    )
+    required = np.asarray(mesh_ids, dtype=np.intp)
+    missing = required[
+        (np.asarray(canonical.mesh_graphadr)[required] < 0)
+        | (np.asarray(canonical.mesh_polynum)[required] <= 0)
+    ]
     if not missing.size:
         return canonical
 
@@ -674,10 +724,10 @@ def _ensure_mesh_hulls(canonical_spec: Any, canonical: Any) -> Any:
                 raise RuntimeError(f"temporary mesh-hull compilation changed model field {name}")
             continue
         target[...] = values
-    invalid = np.flatnonzero(
-        (np.asarray(hull_model.mesh_graphadr) < 0)
-        | (np.asarray(hull_model.mesh_polynum) <= 0)
-    )
+    invalid = required[
+        (np.asarray(hull_model.mesh_graphadr)[required] < 0)
+        | (np.asarray(hull_model.mesh_polynum)[required] <= 0)
+    ]
     if invalid.size:
         raise ValueError(
             "MuJoCo did not build convex-hull data for pooled meshes "
@@ -694,14 +744,7 @@ def _validate_collision_mesh_hulls(
 ) -> None:
     """Reject any live collision-mesh row whose pooled asset has no usable hull."""
 
-    mesh_type = _mesh_geom_type(canonical)
-    colliding = (np.asarray(canonical.geom_contype) != 0) | (
-        np.asarray(canonical.geom_conaffinity) != 0
-    )
-    if int(canonical.npair):
-        colliding[np.asarray(canonical.pair_geom1, dtype=np.intp)] = True
-        colliding[np.asarray(canonical.pair_geom2, dtype=np.intp)] = True
-    candidates = np.flatnonzero((np.asarray(canonical.geom_type) == mesh_type) & colliding)
+    candidates = _collision_mesh_geoms(canonical)
     graph = np.asarray(canonical.mesh_graph)
     graph_addresses = np.asarray(canonical.mesh_graphadr)
     polygon_counts = np.asarray(canonical.mesh_polynum)
