@@ -6,6 +6,7 @@ import gc
 import hashlib
 import weakref
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Mapping
 
 import mujoco
@@ -15,13 +16,16 @@ import pytest
 pytest.importorskip("mujoco_warp")
 pytest.importorskip("warp")
 
+import mujoco_warp  # noqa: E402
 import warp  # noqa: E402
 
 from unisim import MjwarpBackend
 from unisim.backend.mjwarp import variants as _variants
+from unisim.backend.mjwarp.randomization import expand_model_fields
 from unisim.backend.mjwarp.variants import (
     VARIANT_FIELDS,
     FixedVariantRealization,
+    install_fixed_variant_fields,
     prepare_fixed_variants,
 )
 from unisim.dr.types import (
@@ -84,6 +88,407 @@ def _plan(paths: tuple[str, str], layout: FixedVariantLayout) -> FixedVariantPla
         variants=tuple(ModelSourceDescriptor(path) for path in paths),
         layout=layout,
     )
+
+
+def _write_joint_variant(
+    path: Path,
+    variant: int,
+    *,
+    limited: bool = True,
+    contype: int = 1,
+    conaffinity: int = 1,
+    iterations: int = 100,
+) -> str:
+    if variant == 0:
+        axis, anchor = "0 0 1", "0 0 0"
+        joint_range = "-0.4 0.5"
+        stiffness, springref = "2.0", "0.1"
+        solref, solimp = "0.02 1.5", "0.8 0.9 0.95 0.001 0.5"
+        damping, armature, frictionloss = "0.2", "0.01", "0.05"
+        gravcomp = ("0.1", "0.2")
+    else:
+        axis, anchor = "0 1 0", "0.01 0.02 0"
+        joint_range = "-0.2 0.7"
+        stiffness, springref = "3.0", "-0.1"
+        solref, solimp = "0.04 1.2", "0.85 0.95 0.9 0.002 2"
+        damping, armature, frictionloss = "0.3", "0.02", "0.08"
+        gravcomp = ("0.3", "0.4")
+    path.write_text(
+        f"""
+        <mujoco>
+          <option timestep="0.002" iterations="{iterations}"/>
+          <worldbody>
+            <body name="object" pos="0 0 1" gravcomp="{gravcomp[0]}">
+              <freejoint name="root"/>
+              <geom name="object_collision" type="box" size="0.05 0.05 0.05"
+                    mass="1" contype="{contype}" conaffinity="{conaffinity}"/>
+              <body name="flap" gravcomp="{gravcomp[1]}">
+                <joint name="flap_hinge" type="hinge" axis="{axis}" pos="{anchor}"
+                       limited="{str(limited).lower()}" range="{joint_range}"
+                       stiffness="{stiffness}" springref="{springref}"
+                       solreflimit="{solref}" solimplimit="{solimp}" damping="{damping}"
+                       armature="{armature}" frictionloss="{frictionloss}"/>
+                <geom name="flap_collision" type="box" size="0.04 0.02 0.01"
+                      pos="0.05 0 0" mass="0.2"/>
+              </body>
+            </body>
+          </worldbody>
+          <contact><exclude body1="object" body2="flap"/></contact>
+          <actuator><motor name="flap_motor" joint="flap_hinge" gear="2"/></actuator>
+        </mujoco>
+        """
+    )
+    return str(path)
+
+
+def _write_superset_variant(path: Path, *, full: bool) -> str:
+    spec = mujoco.MjSpec()
+    spec.option.timestep = 0.002
+    floor = spec.worldbody.add_body(name="world_floor")
+    floor.add_geom(name="floor", type=mujoco.mjtGeom.mjGEOM_PLANE, size=(20, 20, 0.1))
+
+    robot_mesh = spec.add_mesh(name="robot_mesh")
+    robot_mesh.make_sphere(2)
+    robot = spec.worldbody.add_body(name="robot", pos=(-4, 0, 1))
+    robot.add_geom(name="robot_collision", type=mujoco.mjtGeom.mjGEOM_MESH, meshname="robot_mesh")
+
+    object_a = spec.worldbody.add_body(name="object_a", pos=(0, 0, 2))
+    object_a.add_freejoint(name="object_a_root")
+    main_mesh = spec.add_mesh(name="object_a_main_mesh")
+    main_mesh.make_sphere(2)
+    main = object_a.add_geom(
+        name="object_a_main",
+        type=mujoco.mjtGeom.mjGEOM_MESH,
+        meshname="object_a_main_mesh",
+    )
+    main.mass = 1.0
+    if full:
+        optional_mesh = spec.add_mesh(name="object_a_optional_mesh")
+        optional_mesh.make_sphere(1)
+        optional = object_a.add_geom(
+            name="object_a_optional",
+            type=mujoco.mjtGeom.mjGEOM_MESH,
+            meshname="object_a_optional_mesh",
+        )
+        optional.mass = 0.1
+
+    object_b = spec.worldbody.add_body(name="object_b", pos=(4, 0, 2))
+    object_b.add_freejoint(name="object_b_root")
+    object_b.explicitinertial = True
+    object_b.ipos = (0, 0, 0)
+    object_b.mass = 0.8
+    object_b.inertia = (0.1, 0.1, 0.1)
+    part = object_b.add_body(name="object_b_part")
+    part.add_joint(
+        name="object_b_hinge",
+        type=mujoco.mjtJoint.mjJNT_HINGE,
+        axis=(0, 0, 1),
+        limited=True,
+        range=(-0.5, 0.6),
+    )
+    part.explicitinertial = True
+    part.ipos = (0, 0, 0)
+    part.mass = 0.2
+    part.inertia = (0.01, 0.01, 0.01)
+    if full:
+        part_mesh = spec.add_mesh(name="object_b_part_mesh")
+        part_mesh.make_sphere(1)
+        part.add_geom(
+            name="object_b_part_collision",
+            type=mujoco.mjtGeom.mjGEOM_MESH,
+            meshname="object_b_part_mesh",
+        )
+
+    spec.add_sensor(
+        name="object_a_position",
+        type=mujoco.mjtSensor.mjSENS_FRAMEPOS,
+        objtype=mujoco.mjtObj.mjOBJ_BODY,
+        objname="object_a",
+    )
+    spec.compile()
+    spec.to_file(str(path))
+    return str(path)
+
+
+def test_joint_and_dof_variant_fields_match_independent_compile_oracle(
+    tmp_path: Path,
+) -> None:
+    sources = tuple(
+        _write_joint_variant(tmp_path / f"joint_{variant}.xml", variant)
+        for variant in range(2)
+    )
+    realization = prepare_fixed_variants(
+        _plan(sources, FixedVariantLayout.SAME_LAYOUT), sim_dt=0.002
+    )
+
+    for row, source in enumerate(sources):
+        oracle = mujoco.MjModel.from_xml_path(source)
+        for field in VARIANT_FIELDS:
+            actual = realization.fields[field][row]
+            expected = np.asarray(getattr(oracle, field), dtype=np.float32)
+            if field == "geom_aabb":
+                expected = expected.reshape(int(oracle.ngeom), 2, 3)
+            np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=2e-6)
+        assert realization.fields["jnt_range"][row, 1, 0] == pytest.approx(
+            oracle.jnt_range[1, 0]
+        )
+
+
+def test_joint_variant_install_survives_set_const_on_cuda(tmp_path: Path) -> None:
+    warp.init()
+    if not bool(warp.get_device().is_cuda):
+        pytest.skip("mjwarp fixed-variant runtime tests require CUDA")
+    sources = tuple(
+        _write_joint_variant(tmp_path / f"device_joint_{variant}.xml", variant)
+        for variant in range(2)
+    )
+    plan = FixedVariantPlan(
+        assignment=np.asarray([0, 1, 0], dtype=np.int32),
+        variants=tuple(ModelSourceDescriptor(source) for source in sources),
+        layout=FixedVariantLayout.SAME_LAYOUT,
+    )
+    realization = prepare_fixed_variants(plan, sim_dt=0.002)
+    device_model = mujoco_warp.put_model(realization.canonical_model)
+    expand_model_fields(warp, device_model, 3)
+    install_fixed_variant_fields(warp, device_model, realization, plan.assignment)
+    data = mujoco_warp.make_data(realization.canonical_model, nworld=3, njmax=64)
+    variant_invweight0 = warp.clone(device_model.dof_invweight0)
+    mujoco_warp.set_const(device_model, data)
+    warp.copy(device_model.dof_invweight0, variant_invweight0)
+    warp.synchronize()
+
+    rows = realization.executor_rows(plan.assignment)
+    for field in VARIANT_FIELDS:
+        np.testing.assert_allclose(
+            getattr(device_model, field).numpy(),
+            realization.fields[field][rows],
+            rtol=3e-5,
+            atol=3e-5,
+        )
+    np.testing.assert_array_equal(
+        device_model.dof_invweight0.numpy(), realization.fields["dof_invweight0"][rows]
+    )
+    oracles = [mujoco.MjModel.from_xml_path(source) for source in sources]
+    source_rows = np.asarray(plan.assignment, dtype=np.intp)
+    np.testing.assert_allclose(
+        device_model.actuator_lengthrange.numpy(),
+        np.stack([oracle.actuator_lengthrange for oracle in oracles])[source_rows],
+        rtol=2e-6,
+        atol=2e-6,
+    )
+    np.testing.assert_allclose(
+        device_model.actuator_acc0.numpy(),
+        np.stack([oracle.actuator_acc0 for oracle in oracles])[source_rows],
+        rtol=3e-5,
+        atol=3e-5,
+    )
+
+
+def test_every_derived_refresh_restores_fixed_variant_invweight() -> None:
+    expected = np.asarray([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    model = SimpleNamespace(dof_invweight0=np.zeros_like(expected))
+    calls: list[tuple[int, bool]] = []
+
+    def set_const(
+        model: Any,
+        data: Any,
+        *,
+        groups: int,
+        restore: bool,
+    ) -> None:
+        del data
+        calls.append((groups, restore))
+        model.dof_invweight0.fill(-1.0)
+
+    class FakeWarp:
+        @staticmethod
+        def copy(destination: np.ndarray, source: np.ndarray) -> None:
+            destination[...] = source
+
+    backend = MjwarpBackend.__new__(MjwarpBackend)
+    backend._device_model = model
+    backend._device_data = object()
+    backend._mujoco_warp = SimpleNamespace(
+        SetConstGroup=SimpleNamespace(ALL=7, KIN0=1, INERT0=2),
+        set_const=set_const,
+    )
+    backend._warp = FakeWarp()
+    backend._fixed_variant_dof_invweight0 = expected
+
+    for restore in (False, True):
+        backend._refresh_derived_constants(2, restore=restore)
+        np.testing.assert_array_equal(model.dof_invweight0, expected)
+    assert calls == [(7, False), (7, True)]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"limited": False}, "changes shared field jnt_limited"),
+        ({"contype": 2}, "changes shared field geom_contype"),
+        ({"conaffinity": 2}, "changes shared field geom_conaffinity"),
+        ({"iterations": 99}, "changes option iterations"),
+    ],
+)
+def test_joint_variants_still_reject_shared_layout_and_options(
+    tmp_path: Path,
+    overrides: dict[str, Any],
+    match: str,
+) -> None:
+    first = _write_joint_variant(tmp_path / "shared_first.xml", 0)
+    second = _write_joint_variant(tmp_path / "shared_second.xml", 0, **overrides)
+    with pytest.raises(ValueError, match=match):
+        prepare_fixed_variants(
+            _plan((first, second), FixedVariantLayout.SAME_LAYOUT), sim_dt=0.002
+        )
+
+
+@pytest.mark.parametrize("field", ["qpos0", "exclude_signature"])
+def test_shared_validator_rejects_qpos0_and_exclusion_changes(
+    tmp_path: Path,
+    field: str,
+) -> None:
+    source = _write_joint_variant(tmp_path / f"shared_{field}.xml", 0)
+    canonical = mujoco.MjModel.from_xml_path(source)
+    reference = mujoco.MjModel.from_xml_path(source)
+    getattr(reference, field)[...] += 1
+    with pytest.raises(ValueError, match=f"changes shared field {field}"):
+        _variants._validate_shared_model_parameters(
+            1, reference, canonical, np.arange(canonical.ngeom, dtype=np.int32)
+        )
+
+
+@pytest.mark.parametrize(
+    ("rewrite", "match"),
+    [
+        (
+            lambda xml: xml.replace("flap_hinge", "renamed_hinge"),
+            "changes joint names or order",
+        ),
+        (
+            lambda xml: xml.replace(
+                "</worldbody>", '<body name="extra_static"/></worldbody>'
+            ),
+            "changes public layout field nbody",
+        ),
+    ],
+)
+def test_variant_public_names_order_and_scalars_fail_closed(
+    tmp_path: Path,
+    rewrite: Any,
+    match: str,
+) -> None:
+    first = _write_joint_variant(tmp_path / "public_first.xml", 0)
+    second_path = tmp_path / "public_second.xml"
+    _write_joint_variant(second_path, 0)
+    second_path.write_text(rewrite(second_path.read_text()))
+    with pytest.raises(ValueError, match=match):
+        prepare_fixed_variants(
+            _plan((first, str(second_path)), FixedVariantLayout.SAME_LAYOUT), sim_dt=0.002
+        )
+
+
+def test_uniform_public_layout_makes_only_fully_absent_subtrees_inert(
+    tmp_path: Path,
+) -> None:
+    short = _write_superset_variant(tmp_path / "short_superset.xml", full=False)
+    full = _write_superset_variant(tmp_path / "full_superset.xml", full=True)
+    realization = prepare_fixed_variants(
+        _plan((short, full), FixedVariantLayout.UNIFORM_PUBLIC_LAYOUT), sim_dt=0.002
+    )
+    canonical = realization.canonical_model
+    def body_id(name: str) -> int:
+        return int(canonical.body(name).id)
+
+    object_a = body_id("object_a")
+    absent_bodies = np.asarray([body_id("object_b"), body_id("object_b_part")])
+    epsilon = _variants._INERT_SLOT_EPSILON
+
+    short_oracle = mujoco.MjModel.from_xml_path(short)
+    assert realization.fields["body_mass"][0, object_a] == pytest.approx(
+        short_oracle.body_mass[short_oracle.body("object_a").id]
+    )
+    assert realization.fields["body_gravcomp"][0, object_a] == 0.0
+    np.testing.assert_allclose(
+        realization.fields["body_mass"][0, absent_bodies], epsilon, rtol=0, atol=0
+    )
+    np.testing.assert_allclose(
+        realization.fields["body_inertia"][0, absent_bodies], epsilon, rtol=0, atol=0
+    )
+    np.testing.assert_allclose(
+        realization.fields["body_gravcomp"][0, absent_bodies], 1.0, rtol=0, atol=0
+    )
+    assert realization.fields["body_subtreemass"][0, body_id("object_b")] == pytest.approx(
+        2 * epsilon
+    )
+    hinge = canonical.joint("object_b_hinge").id
+    np.testing.assert_array_equal(
+        realization.fields["jnt_range"][0, hinge], [-epsilon, epsilon]
+    )
+    dynamic_bodies = np.asarray([object_a, *absent_bodies])
+    assert np.all(realization.fields["body_mass"][0, dynamic_bodies] > 0)
+
+    for geom_name in ("object_a_optional", "object_b_part_collision"):
+        geom = canonical.geom(geom_name).id
+        assert realization.geom_dataid[0, geom] == -1
+        assert np.all(realization.fields["geom_size"][0, geom] == 0.0)
+        assert realization.fields["geom_rbound"][0, geom] == 0.0
+    assert set(canonical.sensor(i).name for i in range(canonical.nsensor)) == {
+        "object_a_position"
+    }
+    assert np.all(canonical.sensor_objid == object_a)
+
+
+def test_uniform_public_dummy_slots_stay_parked_without_contacts_on_cuda(
+    tmp_path: Path,
+) -> None:
+    warp.init()
+    if not bool(warp.get_device().is_cuda):
+        pytest.skip("mjwarp dummy-slot runtime tests require CUDA")
+    short = _write_superset_variant(tmp_path / "parked_short.xml", full=False)
+    full = _write_superset_variant(tmp_path / "parked_full.xml", full=True)
+    plan = FixedVariantPlan(
+        assignment=np.asarray([0], dtype=np.int32),
+        variants=(ModelSourceDescriptor(short), ModelSourceDescriptor(full)),
+        layout=FixedVariantLayout.UNIFORM_PUBLIC_LAYOUT,
+    )
+    realization = prepare_fixed_variants(plan, sim_dt=0.002)
+    canonical = realization.canonical_model
+    device_model = mujoco_warp.put_model(canonical)
+    expand_model_fields(warp, device_model, 1)
+    install_fixed_variant_fields(warp, device_model, realization, plan.assignment)
+    data = mujoco_warp.make_data(canonical, nworld=1, nconmax=64, njmax=128)
+    variant_invweight0 = warp.clone(device_model.dof_invweight0)
+    mujoco_warp.set_const(device_model, data)
+    warp.copy(device_model.dof_invweight0, variant_invweight0)
+
+    qpos = np.asarray(canonical.qpos0, dtype=np.float32)[None].copy()
+    root = canonical.joint("object_b_root")
+    hinge = canonical.joint("object_b_hinge")
+    root_qposadr = int(canonical.jnt_qposadr[root.id])
+    hinge_qposadr = int(canonical.jnt_qposadr[hinge.id])
+    parked = np.concatenate(
+        [np.arange(root_qposadr, root_qposadr + 7), [hinge_qposadr]]
+    )
+    qpos[0, root_qposadr : root_qposadr + 3] = (20, 20, 20)
+    data.qpos.assign(qpos)
+    data.qvel.zero_()
+    for _ in range(10):
+        mujoco_warp.step(device_model, data)
+    warp.synchronize()
+
+    np.testing.assert_allclose(data.qpos.numpy()[0, parked], qpos[0, parked], atol=1e-5)
+    assert np.isfinite(data.qpos.numpy()).all()
+    assert np.isfinite(data.sensordata.numpy()).all()
+    contact_count = int(data.nacon.numpy()[0])
+    contact_geoms = data.contact.geom.numpy()[:contact_count]
+    absent_bodies = {canonical.body("object_b").id, canonical.body("object_b_part").id}
+    dummy_geoms = [
+        geom
+        for geom in range(canonical.ngeom)
+        if canonical.geom_bodyid[geom] in absent_bodies
+    ]
+    assert not np.isin(contact_geoms, dummy_geoms).any()
 
 
 def test_same_layout_preparation_matches_independent_compile_oracle(tmp_path: Path) -> None:
@@ -280,6 +685,12 @@ def test_mjwarp_fixed_variant_backend_defaults_playback_and_graph_safe_step(
     assert not size_default.flags.writeable
     assert not np.allclose(mass_default[0], mass_default[1])
 
+    expected_invweight0 = np.stack(
+        [
+            np.asarray(mujoco.MjModel.from_xml_path(source).dof_invweight0, dtype=np.float32)
+            for source in (sphere, cone)
+        ]
+    )[np.asarray(plan.assignment, dtype=np.intp)]
     for field in ("dof_invweight0", "actuator_acc0"):
         oracle = np.stack(
             [
@@ -319,6 +730,7 @@ def test_mjwarp_fixed_variant_backend_defaults_playback_and_graph_safe_step(
     np.testing.assert_allclose(committed_mass[0], original_mass[0], rtol=2e-6)
     np.testing.assert_allclose(committed_mass[1, -1], requested_mass[-1], rtol=2e-6)
     np.testing.assert_allclose(committed_mass[2], original_mass[2], rtol=2e-6)
+    np.testing.assert_array_equal(backend.model.dof_invweight0.numpy(), expected_invweight0)
     backend._host_step(np.zeros((3, backend.num_actuators), dtype=np.float32), nsteps=2)
     assert np.isfinite(backend.get_physics_state()).all()
     assert backend._cuda_graph_enabled
@@ -431,7 +843,7 @@ def _prepare_fixed_variants_retained(
     sim_dt: float,
     sensor_body_names: tuple[str, ...] = (),
 ) -> FixedVariantRealization:
-    """Pre-streaming prepare_fixed_variants, kept verbatim as an oracle."""
+    """Retained-memory realization oracle for the current variant contract."""
 
     assigned_indices = {int(source) for source in plan.assignment}
     retained_specs: dict[int, Any] = {}
@@ -516,10 +928,10 @@ def _prepare_fixed_variants_retained(
                 values = values.reshape(int(reference.ngeom), 2, 3)
             if name in _variants._GEOM_FIELDS:
                 field_values[name][row, geom_map] = values
-            elif name in _variants._BODY_FIELDS:
+            elif name in _variants._ALIGNED_VARIANT_FIELDS:
                 if values.shape != field_values[name].shape[1:]:
                     raise ValueError(
-                        f"fixed variant {source_index} changes body layout field {name}: "
+                        f"fixed variant {source_index} changes aligned layout field {name}: "
                         f"{values.shape} != {field_values[name].shape[1:]}"
                     )
                 field_values[name][row] = values
@@ -542,6 +954,13 @@ def _prepare_fixed_variants_retained(
             source_matid = int(source_matids[source_geom])
             if source_matid >= 0:
                 matids[row, canonical_geom] = material_maps[source_index][source_matid]
+
+    if plan.layout.value == "uniform_public_layout":
+        for row, source_index in enumerate(selected_indices):
+            absent_bodies = _variants._absent_body_slots(
+                canonical, selected_geom_maps[source_index]
+            )
+            _variants._make_absent_slots_inert(field_values, canonical, row, absent_bodies)
 
     for values in field_values.values():
         values.setflags(write=False)
@@ -610,8 +1029,10 @@ def _texture_backed_sources(tmp_path: Path) -> tuple[str, str]:
     ("catalog", "layout", "assignment"),
     [
         ("same_layout", FixedVariantLayout.SAME_LAYOUT, [0, 1, 0]),
+        ("joint_variant", FixedVariantLayout.SAME_LAYOUT, [0, 1, 0]),
         ("uniform_public", FixedVariantLayout.UNIFORM_PUBLIC_LAYOUT, [0, 1, 0]),
         ("uniform_public_unassigned_canonical", FixedVariantLayout.UNIFORM_PUBLIC_LAYOUT, [0]),
+        ("uniform_public_inert", FixedVariantLayout.UNIFORM_PUBLIC_LAYOUT, [0]),
         ("texture_backed", FixedVariantLayout.SAME_LAYOUT, [0, 1, 1]),
     ],
 )
@@ -626,6 +1047,16 @@ def test_streaming_preparation_is_bit_identical_to_retained_oracle(
         paths = (
             _write_variant(tmp_path / "sphere.xml", "sphere", rgba="1 0 0 1"),
             _write_variant(tmp_path / "cone.xml", "cone", rgba="0 0 1 1", mass=2.0),
+        )
+    elif catalog == "joint_variant":
+        paths = tuple(
+            _write_joint_variant(tmp_path / f"oracle_joint_{variant}.xml", variant)
+            for variant in range(2)
+        )
+    elif catalog == "uniform_public_inert":
+        paths = (
+            _write_superset_variant(tmp_path / "oracle_short.xml", full=False),
+            _write_superset_variant(tmp_path / "oracle_full.xml", full=True),
         )
     elif catalog.startswith("uniform_public"):
         paths = (
