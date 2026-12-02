@@ -67,8 +67,43 @@ def test_reset_randomization_conformance_round_trips_one_declared_term() -> None
             return None
 
     backend = RoundTripBackend()
+    assert not backend.get_dr_capabilities().supports_actuator_gain_masks
     assert_reset_randomization_conformance(backend)
     np.testing.assert_allclose(backend.kp_table, 20.05, rtol=1e-4)
+
+    class SelectiveBackend(RoundTripBackend):
+        def get_dr_capabilities(self) -> DomainRandomizationCapabilities:
+            return DomainRandomizationCapabilities(
+                supported_reset_terms=frozenset({"kp"}),
+                supports_actuator_gain_masks=True,
+            )
+
+        def get_reset_term_target_mask(self, term: str) -> np.ndarray:
+            assert term == "kp"
+            return np.array([True, False, False])
+
+        def set_state_tensor(self, env_indices, qpos, qvel, randomization=None):
+            if randomization is not None and randomization.kp is not None:
+                self.kp_table[0] = randomization.kp.detach().cpu().numpy()[0, 0].copy()
+            return None
+
+    selective = SelectiveBackend()
+    assert_reset_randomization_conformance(selective)
+    np.testing.assert_allclose(selective.kp_table, [20.05, 20.0, 20.0], rtol=1e-4)
+
+    class SilentSelectiveBackend(SelectiveBackend):
+        def set_state_tensor(self, env_indices, qpos, qvel, randomization=None):
+            return None
+
+    with pytest.raises((AssertionError, ValueError)):
+        assert_reset_randomization_conformance(SilentSelectiveBackend())
+
+    class NoCompatibleServoBackend(SilentSelectiveBackend):
+        def get_reset_term_target_mask(self, term: str) -> np.ndarray:
+            assert term == "kp"
+            return np.zeros(3, dtype=bool)
+
+    assert_reset_randomization_conformance(NoCompatibleServoBackend())
 
     class SilentBackend(RoundTripBackend):
         def set_state_tensor(self, env_indices, qpos, qvel, randomization=None):

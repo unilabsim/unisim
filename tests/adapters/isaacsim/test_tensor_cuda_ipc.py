@@ -27,6 +27,7 @@ from unisim.backend.isaacsim.tensor_ipc import (
 from unisim.backend.isaacsim.worker import _dispatch
 from unisim.backend.subprocess_ipc import protocol
 from unisim.backend.subprocess_ipc.cuda_ipc import CudaIpcEventHandle, CudaIpcMemHandle
+from unisim.dr.types import TensorResetRandomizationPayload
 from unisim.support import _assert_tensor_platform_capabilities
 
 
@@ -204,6 +205,23 @@ def test_cuda_ipc_capabilities_are_opt_in_and_minimal() -> None:
         backend.get_state_views()
     with pytest.raises(NotImplementedError):
         backend.bind_host_bridge_io(SimpleNamespace())  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("payload_kind", ["kp", "kd", "mask-only"])
+def test_cuda_reset_wire_payload_rejects_actuator_masks(payload_kind: str) -> None:
+    torch = pytest.importorskip("torch")
+    backend = IsaacSimBackend.__new__(IsaacSimBackend)
+    backend._entity_scene = SimpleNamespace(layout=SimpleNamespace(nu=1))
+    term = "kd" if payload_kind == "kd" else "kp"
+    fields = {f"{term}_mask": torch.ones(1, dtype=torch.bool)}
+    if payload_kind != "mask-only":
+        fields[term] = torch.ones((1, 1), dtype=torch.float32)
+    with pytest.raises(ValueError, match=f"{term}_mask.*not supported"):
+        backend._cuda_tensor_reset_wire_payload(
+            TensorResetRandomizationPayload(**fields),
+            row_count=1,
+            device="cpu",
+        )
 
 
 def test_cuda_ipc_tensor_step_fails_closed_with_host_pre_step_callback() -> None:

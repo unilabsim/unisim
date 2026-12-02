@@ -37,6 +37,7 @@ def tensor_capabilities(backend: SuperDexBackend) -> TensorLifecycleCapabilities
         state_fields=frozenset({"qpos", "qvel", "ctrl"}),
         sensor_views=True,
         stepping=True,
+        generalized_force_injection=True,
         selected_reset=True,
         reset_randomization=False,
         fixed_variants=False,

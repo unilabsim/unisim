@@ -1135,12 +1135,15 @@ class IsaacGymBackend(MjcfSubprocessBackend):
     ) -> dict[str, Any] | None:
         """Validate PD gains and cross the worker reset-property boundary."""
 
-        if randomization is None or randomization.is_empty():
+        if randomization is None:
             return None
         if not isinstance(randomization, TensorResetRandomizationPayload):
             raise TypeError(
                 "isaacgym CUDA IPC reset randomization requires a TensorResetRandomizationPayload"
             )
+        if randomization.is_empty():
+            return None
+        validate_tensor_reset_payload(randomization, device=device)
         supported = {RESET_TERM_KP, RESET_TERM_KD}
         unsupported = set(randomization.requested_terms()) - supported
         if unsupported:

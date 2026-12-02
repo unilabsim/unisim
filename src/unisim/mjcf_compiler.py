@@ -218,7 +218,7 @@ _COMPOSITE_BASE_RULE = (
 _IDENTITY_QUAT = (1.0, 0.0, 0.0, 0.0)
 
 
-def _composite_floating_base_joints(
+def composite_floating_base_joints(
     model: mujoco.MjModel, root_body: int
 ) -> tuple[int, ...] | str:
     """Return the ordered composite-base joint ids below ``root_body``.
@@ -399,7 +399,7 @@ def load_entity_source(
     # angular units, defaults and keyframe widths independently of the scene.
     original_model = spec.compile()
     if composite_base:
-        resolved = _composite_floating_base_joints(original_model, 1)
+        resolved = composite_floating_base_joints(original_model, 1)
         if isinstance(resolved, str):
             raise ValueError(
                 f"floating entity {entity.name!r} requires one root free joint or {resolved}"
@@ -497,7 +497,7 @@ def compile_scene_layout(
             and int(model.jnt_bodyid[jid]) in bodies
             for jid in range(model.njnt)
         ):
-            resolved = _composite_floating_base_joints(model, root)
+            resolved = composite_floating_base_joints(model, root)
             if isinstance(resolved, str):
                 raise ValueError(
                     f"floating entity {entity.name!r} requires one root free joint or {resolved}"

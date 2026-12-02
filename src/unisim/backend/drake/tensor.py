@@ -38,13 +38,13 @@ _TRACKED_SENSOR_PREFIXES = {
 def tensor_capabilities(backend: DrakeBackend) -> TensorLifecycleCapabilities:
     """Return the initial, fail-closed Drake tensor capability matrix."""
 
-    del backend
     return TensorLifecycleCapabilities(
         execution=TensorExecution.HOST_BRIDGE,
         state_views=True,
         state_fields=frozenset({"qpos", "qvel"}),
         sensor_views=True,
         stepping=True,
+        generalized_force_injection=backend._generalized_force_runtime_available,
         selected_reset=True,
         reset_randomization=False,
         fixed_variants=False,
@@ -81,10 +81,6 @@ def require_drake_tensor_runtime(
     backend._require_entity_healthy()
     if backend._variant_assignment is not None:
         raise NotImplementedError("Drake tensor I/O does not support fixed variants")
-    if np.any(backend._pending_body_forces):
-        raise NotImplementedError(
-            "Drake tensor I/O does not support interval randomization body forces"
-        )
     if require_callback_free and backend._pre_step_control_fn is not None:
         raise NotImplementedError(
             "Drake tensor stepping does not support host pre-step control callbacks"

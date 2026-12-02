@@ -62,6 +62,7 @@ from unisim.dr.types import (
     TensorResetRandomizationPayload,
     _validate_reset_term,
     require_op_body_ids,
+    validate_tensor_reset_payload,
 )
 from unisim.entity_state import entity_state_snapshot, prepare_scene_reset
 from unisim.scene import SceneCfg, require_scene_composition_support
@@ -2156,6 +2157,7 @@ class GenesisBackend(SimBackend):
             )
         if randomization.is_empty():
             return None
+        validate_tensor_reset_payload(randomization, device=self._device)
         unsupported = self.get_dr_capabilities().get_unsupported_reset_terms(
             randomization.requested_terms()
         )
@@ -4049,7 +4051,7 @@ class GenesisBackend(SimBackend):
     ) -> dict[str, dict[str, float]]:
         if randomization is not None:
             requested = (
-                randomization.requested_terms()
+                randomization.requested_fields()
                 if isinstance(randomization, TensorResetRandomizationPayload)
                 else None
             )

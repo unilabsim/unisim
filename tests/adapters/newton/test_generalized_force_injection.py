@@ -2,9 +2,10 @@
 
 Covers the public ``set_generalized_force_tensor`` contract: per-substep
 ``body_f`` gravity compensation on a free body (the VOC smoke case), a
-hinge-only ``joint_f`` PD servo, ball-joint torque frame conversion (public
-body-frame columns rotate into Newton's parent anchor frame with the ball's
-current orientation at injection time), per-substep semantic parity with
+hinge-only ``joint_f`` PD servo, free-root origin/body-to-COM/world wrench
+conversion, ball-joint torque frame conversion (public body-frame columns
+rotate into Newton's parent anchor frame with the ball's current orientation
+at injection time), per-substep semantic parity with
 native Newton, the clearing/ownership contract, validation boundaries, and
 CUDA graph replay. Scenes use primitive geoms and ball/hinge/free joints
 only.
@@ -34,6 +35,20 @@ _FREE_BODY_MODEL = """
     <body name="object" pos="0 0 0.5">
       <joint name="root" type="free"/>
       <geom name="object_geom" type="sphere" size="0.08" mass="1"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+
+_OFFSET_FREE_MODEL = """
+<mujoco model="unisim-newton-offset-free-force">
+  <option timestep="0.005" gravity="0 0 0"/>
+  <worldbody>
+    <body name="root" pos="0.2 -0.1 0.3"
+          quat="0.18257418583505536 0.3651483716701107 0.5477225575051661 0.7302967433402214">
+      <freejoint name="root_joint"/>
+      <inertial pos="0.03 -0.02 0.04" mass="2" diaginertia="0.02 0.03 0.04"/>
+      <geom name="root_geom" type="sphere" size="0.05" mass="0" contype="0" conaffinity="0"/>
     </body>
   </worldbody>
 </mujoco>
@@ -459,6 +474,39 @@ def test_joint_f_injection_matches_eager_under_cuda_graph_replay(tmp_path: Path)
         eager.close()
 
 
+def test_joint_f_free_root_converts_origin_body_wrench_to_native_com_world(
+    tmp_path: Path,
+) -> None:
+    torch = pytest.importorskip("torch")
+    backend = _cuda_backend(tmp_path, _OFFSET_FREE_MODEL)
+    try:
+        views = backend.get_state_views()
+        device = views["qpos"].device
+        joint_f = torch.zeros((_NUM_ENVS, 6), dtype=torch.float32, device=device)
+        values = np.array(
+            [[1.2, -0.7, 0.4, 0.15, -0.1, 0.2], [-0.3, 0.8, 0.5, -0.2, 0.25, 0.1]],
+            dtype=np.float32,
+        )
+        joint_f[:] = torch.as_tensor(values, device=device)
+        snapshot = joint_f.clone()
+        backend.set_generalized_force_tensor(joint_f=joint_f)
+
+        native = np.asarray(backend._control.joint_f.numpy(), dtype=np.float32).reshape(2, 6)
+        root_quat = views["qpos"][:, 3:7].cpu().numpy()
+        root_ipos = np.broadcast_to(
+            backend._metadata.body_ipos[backend._base_body_id + 1], (_NUM_ENVS, 3)
+        )
+        root_offset = np_quat_apply(root_quat, root_ipos)
+        expected_torque = np_quat_apply(root_quat, values[:, 3:6]) - np.cross(
+            root_offset, values[:, :3]
+        )
+        np.testing.assert_allclose(native[:, :3], values[:, :3], rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(native[:, 3:6], expected_torque, rtol=1e-6, atol=1e-7)
+        assert torch.equal(joint_f, snapshot)
+    finally:
+        backend.close()
+
+
 def _posed_ball_backend(tmp_path: Path) -> NewtonBackend:
     """Materialize the ball model at a non-identity wrist pose on every env."""
     backend = _cuda_backend(tmp_path, _BALL_MODEL)
@@ -493,7 +541,7 @@ def test_joint_f_ball_torque_injection_converts_body_to_anchor_frame(tmp_path: P
         )
         expected = np_quat_apply(_BALL_QUATS, _BALL_TORQUES_BODY)
         np.testing.assert_allclose(native[:, _BALL_QD_SLICE], expected, rtol=1e-6, atol=1e-7)
-        # Hinge and root columns pass through unconverted.
+        # Hinge columns pass through; an all-zero root wrench remains zero.
         np.testing.assert_allclose(native[:, _BALL_HINGE_QD_INDEX], [0.7, -0.6], atol=1e-7)
         np.testing.assert_allclose(native[:, :6], 0.0, atol=1e-7)
         # The conversion never mutates the caller's tensor.
