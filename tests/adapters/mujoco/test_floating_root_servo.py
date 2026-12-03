@@ -340,7 +340,8 @@ def test_batched_servo_matches_numpy_reference_at_every_substep(
 
         assert len(calls) == 1
         assert calls[0]["nstep"] == nsteps
-        assert calls[0]["substep_sensor_copyout"] is None
+        assert calls[0].get("callback") is None
+        assert calls[0].get("substep_sensor_copyout") is None
         layout = declared._state_layout
         for index in range(nsteps):
             reference.apply_body_force(
@@ -365,10 +366,6 @@ def test_batched_servo_matches_numpy_reference_at_every_substep(
         reference.close()
 
 
-@pytest.mark.xfail(
-    reason="#587: mjbatch-uni 0.3.3 has no native floating-root servo program",
-    strict=True,
-)
 def test_declared_servo_step_has_no_python_callback(tmp_path, monkeypatch) -> None:
     backend = _backend(tmp_path)
     try:
