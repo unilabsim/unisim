@@ -262,6 +262,38 @@ def test_reset_rows_read_zero_until_the_next_solve(tmp_path: Path, reset_kind: s
         backend.close()
 
 
+def test_partial_sensor_refresh_preserves_contact_wrench_complement(tmp_path: Path) -> None:
+    backend, _ = _backend(tmp_path, "partial-refresh", TORSION_MODEL)
+    try:
+        geom_body = np.asarray(backend._cpu_model.geom_bodyid, dtype=np.int32).copy()
+        views = backend.get_contact_wrench_views(geom_body)
+        _step(backend)
+        state = backend.get_state_views(("qpos", "qvel"))
+        rows = torch.tensor([0, 2], dtype=torch.int64, device="cuda")
+        backend.set_state_tensor(
+            rows,
+            state["qpos"][rows].clone(),
+            torch.zeros_like(state["qvel"][rows]),
+        )
+        before = {
+            field: getattr(views, field).clone()
+            for field in ("wrench_w", "count", "position_w")
+        }
+        for field, value in before.items():
+            assert torch.count_nonzero(value[rows]) == 0
+        assert int(views.count[1].sum()) > 0
+
+        backend.refresh_sensors([1])
+
+        for field, expected in before.items():
+            current = getattr(views, field)
+            torch.testing.assert_close(current[rows], expected[rows], rtol=0, atol=0)
+        assert int(views.count[1].sum()) > 0
+        assert backend.get_contact_wrench_views() is views
+    finally:
+        backend.close()
+
+
 def test_contact_wrench_graph_is_owned_replayed_and_retired(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

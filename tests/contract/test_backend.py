@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+import unisim
 from unisim import (
     ADAPTER_SPECS,
     BackendCapability,
@@ -10,9 +11,19 @@ from unisim import (
     TensorIOSpec,
     TensorLifecycleCapabilities,
     assert_backend_conformance,
+    contract,
     create_backend,
 )
-from unisim.backend.base import HostBridgeTransferPlan, PreStepControlOutput
+from unisim.backend import base as backend_base
+from unisim.backend.base import ContactWrenchViews, HostBridgeTransferPlan, PreStepControlOutput
+
+
+def test_contact_wrench_views_is_one_public_contract() -> None:
+    assert unisim.ContactWrenchViews is ContactWrenchViews
+    assert contract.ContactWrenchViews is ContactWrenchViews
+    assert backend_base.ContactWrenchViews is ContactWrenchViews
+    for module in (unisim, contract, backend_base):
+        assert "ContactWrenchViews" in module.__all__
 
 
 def test_fake_backend_conforms() -> None:

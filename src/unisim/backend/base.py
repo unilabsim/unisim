@@ -169,6 +169,7 @@ __all__ = [
     "CapabilityReport",
     "CompiledSceneLayout",
     "CompletionToken",
+    "ContactWrenchViews",
     "DebugOverlayGetter",
     "DebugPrimitiveKind",
     "DomainRandomizationCapabilities",
