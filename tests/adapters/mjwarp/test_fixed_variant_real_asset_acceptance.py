@@ -140,6 +140,8 @@ class AssetCatalog:
     canonical_task: str
     canonical_model: Path | None
     performance_canonical_model: Path | None
+    spring_task: TaskAsset | None
+    spring_canonical_model: Path | None
     performance_tasks: tuple[str, ...]
     parked_qpos: dict[str, tuple[float, ...]]
     tasks: tuple[TaskAsset, ...]
@@ -195,6 +197,32 @@ def _resolve(base: Path, value: str) -> Path:
     return path if path.is_absolute() else base / path
 
 
+def _parse_task(item: dict[str, Any], base: Path) -> TaskAsset:
+    objects = tuple(
+        RealObject(
+            slot=obj["slot"],
+            normalized_root=obj["normalized_root"],
+            sealed_root=obj["sealed_root"],
+            normalized_hinges=dict(obj.get("normalized_hinges", {})),
+        )
+        for obj in item["objects"]
+    )
+    if len({obj.slot for obj in objects}) != len(objects):
+        raise ValueError(f"task {item['id']!r} repeats an object slot")
+    return TaskAsset(
+        task_id=item["id"],
+        dataset=item["dataset"],
+        kind=item["kind"],
+        roles=frozenset(item.get("roles", ())),
+        normalized_model=_resolve(base, item["normalized_model"]),
+        performance_model=_resolve(
+            base, item.get("performance_normalized_model", item["normalized_model"])
+        ),
+        sealed_model=_resolve(base, item["sealed_model"]),
+        objects=objects,
+    )
+
+
 def _parse_catalog(raw: dict[str, Any], path: Path) -> AssetCatalog:
     if raw.get("schema_version") != 1:
         raise ValueError("real-asset catalog schema_version must be 1")
@@ -212,34 +240,8 @@ def _parse_catalog(raw: dict[str, Any], path: Path) -> AssetCatalog:
     performance_tasks = tuple(raw["performance_tasks"])
     if len(performance_tasks) != 10 or set(performance_tasks) != set(ARCTIC_TRAINING_TASKS):
         raise ValueError("performance_tasks must be exactly the ten FlashDexRetarget ARCTIC tasks")
-    tasks = []
     base = path.parent
-    for item in raw["tasks"]:
-        objects = tuple(
-            RealObject(
-                slot=obj["slot"],
-                normalized_root=obj["normalized_root"],
-                sealed_root=obj["sealed_root"],
-                normalized_hinges=dict(obj.get("normalized_hinges", {})),
-            )
-            for obj in item["objects"]
-        )
-        if len({obj.slot for obj in objects}) != len(objects):
-            raise ValueError(f"task {item['id']!r} repeats an object slot")
-        tasks.append(
-            TaskAsset(
-                task_id=item["id"],
-                dataset=item["dataset"],
-                kind=item["kind"],
-                roles=frozenset(item.get("roles", ())),
-                normalized_model=_resolve(base, item["normalized_model"]),
-                performance_model=_resolve(
-                    base, item.get("performance_normalized_model", item["normalized_model"])
-                ),
-                sealed_model=_resolve(base, item["sealed_model"]),
-                objects=objects,
-            )
-        )
+    tasks = [_parse_task(item, base) for item in raw["tasks"]]
     catalog = AssetCatalog(
         path=path,
         sim_dt=sim_dt,
@@ -254,6 +256,12 @@ def _parse_catalog(raw: dict[str, Any], path: Path) -> AssetCatalog:
         performance_canonical_model=(
             _resolve(base, raw["performance_canonical_model"])
             if "performance_canonical_model" in raw
+            else None
+        ),
+        spring_task=_parse_task(raw["spring_task"], base) if "spring_task" in raw else None,
+        spring_canonical_model=(
+            _resolve(base, raw["spring_canonical_model"])
+            if "spring_canonical_model" in raw
             else None
         ),
         performance_tasks=performance_tasks,
@@ -296,7 +304,6 @@ def _parse_catalog(raw: dict[str, Any], path: Path) -> AssetCatalog:
             if previous != obj.normalized_root:
                 raise ValueError(f"object slot {obj.slot!r} changes its normalized root")
             slot_joints.update(obj.normalized_joints)
-    slot_joints.update(root.removesuffix("_root") + "_hinge" for root in slot_roots.values())
     if slot_joints != set(catalog.parked_qpos):
         missing = sorted(slot_joints - set(catalog.parked_qpos))
         extra = sorted(set(catalog.parked_qpos) - slot_joints)
@@ -308,10 +315,15 @@ def _parse_catalog(raw: dict[str, Any], path: Path) -> AssetCatalog:
 
 def _load_catalog(path: Path) -> AssetCatalog:
     catalog = _parse_catalog(json.loads(path.read_text()), path)
-    for path in (catalog.canonical_model, catalog.performance_canonical_model):
+    for path in (
+        catalog.canonical_model,
+        catalog.performance_canonical_model,
+        catalog.spring_canonical_model,
+    ):
         if path is not None and not path.is_file():
             raise ValueError(f"canonical layout XML does not exist: {path}")
-    for task in catalog.tasks:
+    tasks = (*catalog.tasks, *((catalog.spring_task,) if catalog.spring_task else ()))
+    for task in tasks:
         if not task.normalized_model.is_file() or not task.sealed_model.is_file():
             raise ValueError(f"task {task.task_id!r} is missing normalized or sealed XML")
         if task.normalized_model.resolve() == task.sealed_model.resolve():
@@ -722,6 +734,44 @@ def _assert_hinge_evidence(task: TaskAsset, sealed: Any, result: dict[str, Any])
     return False
 
 
+def _spring_rollout(catalog: AssetCatalog) -> tuple[TaskAsset, Any, dict[str, Any]]:
+    task = catalog.spring_task
+    assert task is not None and catalog.spring_canonical_model is not None
+    plan = FixedVariantPlan(
+        assignment=np.asarray([1, 1], dtype=np.int32),
+        variants=(
+            ModelSourceDescriptor(str(catalog.spring_canonical_model)),
+            ModelSourceDescriptor(str(task.normalized_model)),
+        ),
+        layout=FixedVariantLayout.UNIFORM_PUBLIC_LAYOUT,
+    )
+    pooled = _make_backend(catalog, catalog.spring_canonical_model, 2, plan)
+    sealed = _make_backend(catalog, task.sealed_model, 2)
+    try:
+        sealed_model = mujoco.MjModel.from_xml_path(str(task.sealed_model))
+        pooled_qpos = _initial_qpos(pooled._cpu_model, sealed_model, task, catalog.parked_qpos)
+        sealed_qpos = np.asarray(sealed_model.qpos0, dtype=np.float32)
+        _initialize(pooled, pooled_qpos, _default_ctrl(pooled._cpu_model, pooled_qpos))
+        _initialize(sealed, sealed_qpos, _default_ctrl(sealed_model, sealed_qpos))
+        contact_bodies = {
+            obj.slot: _subtree_bodies(sealed_model, obj.sealed_root)
+            for obj in task.objects
+            if obj.normalized_hinges
+        }
+        result = _rollout(
+            catalog,
+            pooled,
+            sealed,
+            _pairs(pooled._cpu_model, sealed_model, task, sealed_names=True),
+            contact_bodies=contact_bodies,
+        )
+        _emit("spring_parity", {"task": task.task_id, **result})
+        return task, sealed_model, result
+    finally:
+        sealed.close()
+        pooled.close()
+
+
 def test_real_noncanonical_rollout_parity(catalog: AssetCatalog) -> None:
     _require_cuda()
     _validate_catalog_models(catalog)
@@ -754,6 +804,10 @@ def test_real_noncanonical_rollout_parity(catalog: AssetCatalog) -> None:
         finally:
             sealed.close()
             pooled.close()
+    if catalog.spring_task is not None:
+        spring_task, spring_model, spring_result = _spring_rollout(catalog)
+        assert not spring_result["errors"], spring_result["errors"]
+        hinge_evidence.append(_assert_hinge_evidence(spring_task, spring_model, spring_result))
     assert any(hinge_evidence), (
         "neither real comparison had a moving hinge with contact and nonzero spring, damping, "
         "and friction loss"

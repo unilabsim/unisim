@@ -159,7 +159,7 @@ def _write_joint_variant(
     return str(path)
 
 
-def _write_superset_variant(path: Path, *, full: bool) -> str:
+def _write_superset_variant(path: Path, *, full: bool, rooted_dummy: bool = False) -> str:
     spec = mujoco.MjSpec()
     spec.option.timestep = 0.002
     floor = spec.worldbody.add_body(name="world_floor")
@@ -196,6 +196,14 @@ def _write_superset_variant(path: Path, *, full: bool) -> str:
     object_b.ipos = (0, 0, 0)
     object_b.mass = 0.8
     object_b.inertia = (0.1, 0.1, 0.1)
+    if rooted_dummy:
+        root_mesh = spec.add_mesh(name="object_b_root_mesh")
+        root_mesh.make_sphere(1)
+        object_b.add_geom(
+            name="object_b_root_collision",
+            type=mujoco.mjtGeom.mjGEOM_MESH,
+            meshname="object_b_root_mesh",
+        )
     part = object_b.add_body(name="object_b_part")
     hinge = part.add_joint(
         name="object_b_hinge",
@@ -463,8 +471,11 @@ def test_uniform_public_layout_makes_only_fully_absent_subtrees_inert(
     np.testing.assert_allclose(
         realization.fields["dof_invweight0"][0, absent_dofs], inverse_epsilon
     )
-    for field in ("dof_armature", "dof_damping", "dof_frictionloss"):
+    for field in ("dof_armature", "dof_frictionloss"):
         np.testing.assert_array_equal(realization.fields[field][0, absent_dofs], 0.0)
+    np.testing.assert_allclose(
+        realization.fields["dof_damping"][0, absent_dofs], inverse_epsilon
+    )
     assert realization.fields["jnt_stiffness"][0, hinge] == 0.0
     hinge_qposadr = int(canonical.jnt_qposadr[hinge])
     assert realization.fields["qpos_spring"][0, hinge_qposadr] == canonical.qpos0[hinge_qposadr]
@@ -532,6 +543,38 @@ def test_uniform_public_dummy_slots_stay_parked_without_contacts_on_cuda(
         if canonical.geom_bodyid[geom] in absent_bodies
     ]
     assert not np.isin(contact_geoms, dummy_geoms).any()
+
+
+def test_absent_hinge_stays_parked_behind_a_colliding_parent_on_cuda(tmp_path: Path) -> None:
+    warp.init()
+    if not bool(warp.get_device().is_cuda):
+        pytest.skip("mjwarp dummy-slot runtime tests require CUDA")
+    short = _write_superset_variant(tmp_path / "rooted_short.xml", full=False, rooted_dummy=True)
+    full = _write_superset_variant(tmp_path / "rooted_full.xml", full=True, rooted_dummy=True)
+    plan = FixedVariantPlan(
+        assignment=np.asarray([0, 0], dtype=np.int32),
+        variants=(ModelSourceDescriptor(short), ModelSourceDescriptor(full)),
+        layout=FixedVariantLayout.UNIFORM_PUBLIC_LAYOUT,
+    )
+    realization = prepare_fixed_variants(plan, sim_dt=0.002)
+    canonical = realization.canonical_model
+    device_model = mujoco_warp.put_model(canonical)
+    expand_model_fields(warp, device_model, 2)
+    install_fixed_variant_fields(warp, device_model, realization, plan.assignment)
+    data = mujoco_warp.make_data(canonical, nworld=2, nconmax=64, njmax=128)
+    mujoco_warp.set_const(device_model, data)
+    data.qpos.assign(np.tile(canonical.qpos0, (2, 1)).astype(np.float32))
+    data.qvel.zero_()
+    hinge = canonical.joint("object_b_hinge")
+    qposadr = int(canonical.jnt_qposadr[hinge.id])
+    dofadr = int(canonical.jnt_dofadr[hinge.id])
+    for _ in range(240):
+        mujoco_warp.step(device_model, data)
+    warp.synchronize()
+
+    np.testing.assert_allclose(data.qpos.numpy()[:, qposadr], 0.0, atol=1e-5)
+    np.testing.assert_allclose(data.qvel.numpy()[:, dofadr], 0.0, atol=1e-5)
+    assert int(data.nacon.numpy()[0]) > 0
 
 
 def test_same_layout_preparation_matches_independent_compile_oracle(tmp_path: Path) -> None:

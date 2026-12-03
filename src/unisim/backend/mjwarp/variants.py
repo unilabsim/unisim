@@ -602,7 +602,7 @@ def _make_absent_slots_inert(
 
     absent_dofs = absent_bodies[np.asarray(canonical.dof_bodyid, dtype=np.intp)]
     fields["dof_armature"][row, absent_dofs] = 0.0
-    fields["dof_damping"][row, absent_dofs] = 0.0
+    fields["dof_damping"][row, absent_dofs] = 1.0 / _INERT_SLOT_EPSILON
     fields["dof_frictionloss"][row, absent_dofs] = 0.0
     fields["dof_invweight0"][row, absent_dofs] = 1.0 / _INERT_SLOT_EPSILON
 

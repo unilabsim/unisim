@@ -8,9 +8,11 @@ Example::
 
 The sealed suite is read-only. Generated XML contains absolute asset paths and
 is not intended for submission. Object roots are ordered by their sealed free
-joints. Every combined-layout row has two free object slots and one hinge per
-slot; empty geometry subtrees are real fixed-variant dummy slots. Performance
-copies retain the ARCTIC group's actual single-object layout.
+joints. Every combined-layout row has two free object slots and one slot-0
+hinge; empty geometry subtrees are real fixed-variant dummy slots. Performance
+copies retain the ARCTIC group's actual single-object layout. An independent
+right-hand OakInk2 tongs comparison supplies nonzero spring evidence without
+mixing robot layouts.
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ ARCTIC_TASKS = (
 )
 OAK_TASK = "scene_04__A005++seq__5d49e661a8fd8b21f4e1__2023-04-25-20-21-13__st03"
 RIGID_TASK = "seq_20230930_121"
+SPRING_TASK = "scene_01__A005++seq__529d7c756240d5a9d5b3__2023-04-24-18-30-05__st06"
 TASKS = (
     *(("arctic", task_id) for task_id in ARCTIC_TASKS),
     ("oakink2", OAK_TASK),
@@ -51,7 +54,6 @@ PARKED_QPOS = {
     "object_0_root": [20.0, 20.0, 20.0, 1.0, 0.0, 0.0, 0.0],
     "object_0_hinge": [0.0],
     "object_1_root": [23.0, 20.0, 20.0, 1.0, 0.0, 0.0, 0.0],
-    "object_1_hinge": [0.0],
 }
 
 
@@ -153,15 +155,20 @@ def _rename_object(
         _bake_body_frame(part)
         renames[hinge_body_name] = f"object_{slot}_part"
         part.set("name", f"object_{slot}_part")
-    else:
+    elif slot == 0:
         part = _dummy_body(slot, root=False)
         root.append(part)
-    hinge = next(joint for joint in part.findall("joint") if joint.get("type") != "free")
-    old_hinge = hinge.get("name", "")
-    hinge.set("name", f"object_{slot}_hinge")
-    hinge_map = {} if hinge_body_name is None else {f"object_{slot}_hinge": old_hinge}
+    old_hinge = ""
+    hinge_map = {}
+    if part is not None:
+        hinge = next(joint for joint in part.findall("joint") if joint.get("type") != "free")
+        old_hinge = hinge.get("name", "")
+        hinge.set("name", f"object_{slot}_hinge")
+        if hinge_body_name is not None:
+            hinge_map = {f"object_{slot}_hinge": old_hinge}
 
-    for owner, is_part in ((root, False), (part, True)):
+    owners = [(root, False)] if part is None else [(root, False), (part, True)]
+    for owner, is_part in owners:
         counters = {"visual": 0, "collision": 0}
         prefix = f"object_{slot}{'_part' if is_part else ''}"
         for geom in owner.findall("geom"):
@@ -246,7 +253,8 @@ def _normalize(
             renames[old_hinge] = f"object_{slot}_hinge"
     for slot in range(len(free_bodies), slot_count):
         dummy = _dummy_body(slot, root=True)
-        dummy.append(_dummy_body(slot, root=False))
+        if slot == 0:
+            dummy.append(_dummy_body(slot, root=False))
         first_robot = next(
             body for body in world.findall("body") if not body.get("name", "").startswith("object_")
         )
@@ -275,9 +283,8 @@ def _normalize(
             "body2", ""
         ).startswith("object_"):
             contact.remove(exclusion)
-    for slot in range(slot_count):
-        exclusion = ET.Element("exclude", body1=f"object_{slot}", body2=f"object_{slot}_part")
-        contact.insert(0, exclusion)
+    exclusion = ET.Element("exclude", body1="object_0", body2="object_0_part")
+    contact.insert(0, exclusion)
     for exclusion in contact.findall("exclude"):
         for field in ("body1", "body2"):
             old = exclusion.get(field, "")
@@ -382,12 +389,45 @@ def main() -> None:
         tasks.append(entry)
     combined_canonical = output / "combined" / "layout.xml"
     performance_canonical = output / "performance" / "layout.xml"
-    _union_layout(combined_paths[0], combined_paths, combined_canonical)
+    _union_layout(combined_paths[-2], combined_paths, combined_canonical)
     _union_layout(performance_paths[0], performance_paths, performance_canonical)
     _validate_plan(combined_canonical, combined_paths, FixedVariantLayout.UNIFORM_PUBLIC_LAYOUT)
     _validate_plan(
         performance_canonical, performance_paths, FixedVariantLayout.UNIFORM_PUBLIC_LAYOUT
     )
+    spring_sealed = suite / "tasks" / "oakink2" / SPRING_TASK / "sharpa_wave" / "scene.xml"
+    spring_metadata = json.loads((spring_sealed.parent / "task.json").read_text())
+    spring_portable = spring_sealed.read_text()
+    for kind in ("demo", "robot"):
+        spring_portable = spring_portable.replace(
+            f'file="{spring_metadata[kind]["path"]}/', f'file="{kind}/'
+        )
+    spring_digest = hashlib.sha256(spring_portable.encode()).hexdigest()
+    spring_compiled_digest = hashlib.sha256(
+        (spring_sealed.parent / "compiled.json").read_bytes()
+    ).hexdigest()
+    if (
+        spring_digest != spring_metadata["scene_sha256"]
+        or spring_compiled_digest != spring_metadata["compiled_sha256"]
+    ):
+        raise ValueError("sealed scene hash mismatch for the spring OakInk2 task")
+    if spring_metadata["robot"]["path"] != "../../../../robots/sharpa_wave-right":
+        raise ValueError("spring OakInk2 task must use the independent right-hand robot")
+    spring_normalized = output / "spring" / f"{SPRING_TASK}.xml"
+    spring_objects, spring_dimensions = _normalize(spring_sealed, spring_normalized, slot_count=2)
+    spring_canonical = output / "spring" / "layout.xml"
+    _union_layout(spring_normalized, [spring_normalized], spring_canonical)
+    _validate_plan(spring_canonical, [spring_normalized], FixedVariantLayout.UNIFORM_PUBLIC_LAYOUT)
+    spring_task = {
+        "id": SPRING_TASK,
+        "dataset": "oakink2",
+        "kind": "composite",
+        "roles": ["spring_oakink2"],
+        "normalized_model": str(spring_normalized),
+        "sealed_model": str(spring_sealed),
+        "objects": spring_objects,
+        "dimensions": spring_dimensions,
+    }
     for task in tasks:
         if task["id"] == "s01-mixer_use_01":
             task["roles"] = ["parity_arctic", "lazy_articulated"]
@@ -405,6 +445,8 @@ def main() -> None:
         "canonical_task": "s01-box_use_01",
         "canonical_model": str(combined_canonical),
         "performance_canonical_model": str(performance_canonical),
+        "spring_task": spring_task,
+        "spring_canonical_model": str(spring_canonical),
         "performance_tasks": list(ARCTIC_TASKS),
         "parked_qpos": PARKED_QPOS,
         "source_suite": str(suite),
