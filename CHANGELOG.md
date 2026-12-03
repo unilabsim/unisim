@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Added opt-in MJWarp solver capacity diagnostics (#590). `overflow_check_interval=N` (`mjwarp_overflow_check_interval=N` through the factory) records native overflow bits and per-world occupancy every N control steps without changing the default hot path; host steps reuse their existing barrier, while tensor steps publish detailed `MjwarpCapacityError` diagnostics through host-blocking completion waits or `flush_tensor_validation()`. Errors include the environment index, decoded overflow types, `nacon`/`nconmax`, `nefc`/`njmax`, and global contact allocation. New `get_solver_occupancy_views()` and `get_solver_occupancy()` expose per-world contact/constraint occupancy and limits through live device views or detached host snapshots. Fixed-address kernels and device scheduling support eager, backend-owned, and external CUDA graphs. The bilingual memory guide now distinguishes MuJoCo-Warp 4.0's global `naconmax = nworld * nconmax` contact pool from the hard per-world `njmax` limit.
+
 ## 2.9.1 - 2026-12-02
 
 - Fixed MJWarp fixed-variant follow-ups (#593–#596). Collision hull generation is now scoped to meshes bound to live collision rows, so planar visual-only `shell` meshes no longer fail compilation or receive unnecessary hulls. Inert slots install inverse-epsilon body/DoF weights and clear inherited spring, damping, friction-loss, and armature inputs. Per-variant `geom_friction`, `geom_solref`, `geom_solimp`, `geom_margin`, and `geom_gap` are supported while contact topology remains shared. Real H2R 960-step parity remains within `4.1e-6` qpos and `2.1e-5` qvel in both variant directions, and the bilingual MJWarp memory guide distinguishes persistent world-sized arrays from the measured CUDA-graph allocator high-water mark.
