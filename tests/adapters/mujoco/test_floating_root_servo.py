@@ -47,6 +47,17 @@ _FREE_XML = """
   <actuator><motor name="finger_motor" joint="hinge"/></actuator>
 </mujoco>
 """
+_TRANSLATION_XML = """
+<mujoco>
+  <option timestep="0.002" gravity="0 0 0" integrator="{integrator}"/>
+  <worldbody>
+    <body name="root">
+      <freejoint name="root_free"/>
+      <geom type="box" size="0.05 0.05 0.05" mass="1" contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
 _COMPOSITE_XML = _FREE_XML.replace(
     '<body name="root">\n      <freejoint name="root_free"/>',
     '<body name="mount_x"><joint name="px" type="slide" axis="1 0 0"/>'
@@ -62,12 +73,24 @@ _COMPOSITE_XML = _FREE_XML.replace(
 )
 
 
-def _backend(tmp_path: Path, xml: str = _FREE_XML, name: str = "model.xml", num_envs: int = 2):
+def _backend(
+    tmp_path: Path,
+    xml: str = _FREE_XML,
+    name: str = "model.xml",
+    num_envs: int = 2,
+    np_dtype=np.float64,
+    **options,
+):
     path = tmp_path / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(xml)
     backend = create_backend(
-        "mujoco", SceneCfg(model_file=str(path)), num_envs=num_envs, sim_dt=_DT, np_dtype=np.float64
+        "mujoco",
+        SceneCfg(model_file=str(path)),
+        num_envs=num_envs,
+        sim_dt=_DT,
+        np_dtype=np_dtype,
+        **options,
     )
     backend.materialize()
     return backend
@@ -293,6 +316,62 @@ def test_declared_servo_step_has_no_python_callback(tmp_path, monkeypatch) -> No
         monkeypatch.setattr(backend._pool, "step", checked_step)
         monkeypatch.setattr(FloatingRootServo, "evaluate", reject_numpy_evaluate)
         backend._host_step(np.zeros((2, 1)), nsteps=3)
+    finally:
+        backend.close()
+
+
+def _translation_backend(tmp_path: Path, integrator: str):
+    return _backend(
+        tmp_path,
+        xml=_TRANSLATION_XML.format(integrator=integrator),
+        name=f"{integrator}.xml",
+        num_envs=1,
+        np_dtype=np.float32,
+        base_name="root",
+        add_body_sensors=True,
+    )
+
+
+def _configure_translation_servo(backend) -> None:
+    backend.configure_floating_root_servo(
+        FloatingRootServoConfig("root", kp_t=100.0, kd_t=20.0)
+    )
+    backend.set_floating_root_servo_target("root", [0.1, 0, 0, 1, 0, 0, 0])
+
+
+@pytest.mark.parametrize("nsteps", (1, 2, 4))
+def test_body_sensors_preserve_declared_servo_euler_substeps(tmp_path, nsteps) -> None:
+    backend = _translation_backend(tmp_path, "Euler")
+    try:
+        _configure_translation_servo(backend)
+        backend._host_step(np.zeros((1, 0), dtype=np.float32), nsteps=nsteps)
+        expected_x = expected_v = 0.0
+        for _ in range(nsteps):
+            expected_v += _DT * (100.0 * (0.1 - expected_x) - 20.0 * expected_v)
+            expected_x += _DT * expected_v
+        np.testing.assert_allclose(backend._qpos_view[0, 0], expected_x, rtol=2e-6, atol=1e-9)
+        np.testing.assert_allclose(backend._qvel_view[0, 0], expected_v, rtol=2e-6, atol=1e-9)
+        np.testing.assert_array_equal(
+            backend._time_view, np.asarray([_DT * nsteps], dtype=np.float32)
+        )
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("integrator", ("implicitfast", "implicit", "RK4"))
+def test_body_sensors_do_not_split_declared_servo_for_non_euler(
+    tmp_path, integrator: str
+) -> None:
+    backend = _translation_backend(tmp_path, integrator)
+    try:
+        _configure_translation_servo(backend)
+        backend._host_step(np.zeros((1, 0), dtype=np.float32), nsteps=4)
+        assert backend._qpos_view[0, 0] > 0.0
+        assert np.isfinite(backend._qpos_view).all()
+        assert np.isfinite(backend._qvel_view).all()
+        np.testing.assert_array_equal(
+            backend._time_view, np.asarray([4 * _DT], dtype=np.float32)
+        )
     finally:
         backend.close()
 

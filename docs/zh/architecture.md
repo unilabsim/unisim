@@ -40,7 +40,7 @@ body 质心偏移（`body_ipos`，即质心在各 body 局部坐标系中的位�
 
 上述 callback 段落描述的是支持动态 callback 的适配器。Mapped IsaacSim entity scene 通过每个公开物理子步执行一次 worker STEP，并在每次 callback 前刷新共享状态来支持宿主 callback；这是正确性路径，不是 #152 跟踪的 device-resident controller 或性能路径。legacy IsaacSim model-file callback 仍不支持。
 
-MuJoCo factory 选项 `refresh_pre_step_body_state` 只控制上述 callback 时间的 tracked-body 刷新。默认值 `True` 保持上述契约；显式传入 `False` 时仍保留注入的 body sensors 和 body-state getters，广义状态与动态 wrench 仍逐子步更新，但 callback 内的 body-sensor 视图不保证新鲜。这样依赖广义状态的控制器可以在 `implicitfast` 积分器下运行，无需访问执行器私有选项。
+MuJoCo factory 选项 `refresh_pre_step_body_state` 只控制上述 callback 时间的 tracked-body 刷新。默认值 `True` 保持上述契约；显式传入 `False` 时仍保留注入的 body sensors 和 body-state getters，广义状态与动态 wrench 仍逐子步更新，但 callback 内的 body-sensor 视图不保证新鲜。Split-substep 拷出要求 Euler：宿主回调使用其他积分器时会在注册时被拒绝，延迟传感器设置则由首次 step 兜底检查。诊断会指引只使用广义状态的回调设置为 `False`。没有宿主回调的声明式浮动根伺服只读取广义状态，从不请求该拷出，因此 body sensors 和默认 refresh 设置不会限制其积分器。
 
 在 MJWarp 上，callback 循环仍在 host 执行，但每次上传后的物理子步在可用时回放已捕获的固定地址 step graph；捕获不可用或失败时保留 eager kernel launch。step 后首次张量读取发布的末态运动学/传感器刷新，以及 reset 随机化之后的派生常量刷新，在同一轮捕获中录制，并按同一规则回放。Graph 回放只是执行调度优化，不承诺与 eager 输出逐位一致：短时程 float32 比较必须说明容差，而重接触轨迹可能放大微小的执行顺序差异。
 
