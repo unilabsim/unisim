@@ -65,13 +65,11 @@ scene-compiler = ["mujoco~=4.0.1 ; python_version >= '3.11'"]
 # VariantPack, split-substep sensor-copyout, and selective sensor-refresh APIs
 # from the 0.2.2+ line remain available, as do reset(forward=False) from 0.3.3
 # and the worker-native floating_root_servo() from 0.3.4. The MuJoCo 4.0 line
-# requires Python >=3.11, so the engine requirements contribute nothing on 3.10
-# and the adapter fails closed with its dependency diagnostic. Numba compiles
-# the shared host floating-root servo law; the base package remains NumPy-only.
+# requires Python >=3.11, so the extra contributes nothing on 3.10 and the
+# adapter fails closed with its dependency diagnostic.
 mujoco = [
     "mujoco~=4.0.1 ; python_version >= '3.11'",
     "mjbatch-uni==0.3.4 ; python_version >= '3.11'",
-    "numba>=0.61,<0.68",
 ]
 motrix = ["motrixsim-core==1.0.0"]
 # The adapter currently supports the Linux x86-64 CUDA profile.

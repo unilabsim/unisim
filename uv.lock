@@ -3275,7 +3275,6 @@ motrix-gpu = [
 mujoco = [
     { name = "mjbatch-uni", marker = "python_full_version >= '3.11'" },
     { name = "mujoco", version = "4.0.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
-    { name = "numba" },
 ]
 newton = [
     { name = "imgui-bundle" },
@@ -3324,7 +3323,6 @@ requires-dist = [
     { name = "mujoco-warp", marker = "python_full_version >= '3.11' and extra == 'mjwarp'", specifier = "~=4.1.0" },
     { name = "mujoco-warp", marker = "extra == 'newton'", specifier = "==3.11.0" },
     { name = "newton", marker = "extra == 'newton'", specifier = "==1.5.1" },
-    { name = "numba", marker = "extra == 'mujoco'", specifier = ">=0.61,<0.68" },
     { name = "numpy" },
     { name = "pyglet", marker = "extra == 'newton'", specifier = ">=2.1.6,<3" },
     { name = "superdex-physics-uni", marker = "python_full_version >= '3.12' and python_full_version < '3.14' and extra == 'superdex'", specifier = "==1.3.0" },

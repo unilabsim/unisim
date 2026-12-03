@@ -4,7 +4,7 @@
 
 | Backend | Public class | Install and runtime boundary | Status |
 | --- | --- | --- | --- |
-| MuJoCo | `unisim.MuJoCoBackend` | `uv sync --extra mujoco` (mjbatch-uni 0.3.4 runtime, Numba compiled host servo law) | available |
+| MuJoCo | `unisim.MuJoCoBackend` | `uv sync --extra mujoco` (mjbatch-uni 0.3.4 runtime) | available |
 | Motrix | `unisim.MotrixBackend` | `uv sync --extra motrix` | available |
 | Motrix GPU | `unisim.MotrixGpuBackend` | `uv sync --extra motrix-gpu`, MotrixSim 1.0.0, Warp 1.17.0, Linux x86-64 NVIDIA CUDA | available |
 | Drake | `unisim.DrakeBackend` | `uv sync --extra drake` (`drake-uni`) plus its native batch extension | available |

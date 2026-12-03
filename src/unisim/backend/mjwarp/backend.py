@@ -4543,7 +4543,6 @@ class MjwarpBackend(SimBackend):
             qvel_indices=qvel_ids,
             initial_pose=initial_pose,
             dtype=np.float32,
-            use_compiled=False,
         )
         from .floating_root_servo import MjwarpFloatingRootServo
 

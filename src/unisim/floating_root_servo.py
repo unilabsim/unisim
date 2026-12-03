@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -147,136 +145,8 @@ def clip_vector_norm(values: np.ndarray, limit: float | None) -> np.ndarray:
     return values * scale
 
 
-def _compiled_control_law(
-    qpos: np.ndarray,
-    qvel: np.ndarray,
-    body_ipos: np.ndarray,
-    gains: np.ndarray,
-    target: np.ndarray,
-    qpos_indices: tuple[int, ...],
-    qvel_indices: tuple[int, ...],
-    body_id: int,
-    max_force: float,
-    max_torque: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    force = np.empty((qpos.shape[0], 3), dtype=gains.dtype)
-    torque = np.empty((qpos.shape[0], 3), dtype=gains.dtype)
-    torque_world = np.empty((qpos.shape[0], 3), dtype=gains.dtype)
-    for row in range(qpos.shape[0]):
-        px = qpos[row, qpos_indices[0]]
-        py = qpos[row, qpos_indices[1]]
-        pz = qpos[row, qpos_indices[2]]
-        qw = qpos[row, qpos_indices[3]]
-        qx = qpos[row, qpos_indices[4]]
-        qy = qpos[row, qpos_indices[5]]
-        qz = qpos[row, qpos_indices[6]]
-        quaternion_norm = np.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
-        qw /= quaternion_norm
-        qx /= quaternion_norm
-        qy /= quaternion_norm
-        qz /= quaternion_norm
-
-        fx = gains[row, 0] * (target[row, 0] - px) - gains[row, 1] * qvel[
-            row, qvel_indices[0]
-        ]
-        fy = gains[row, 0] * (target[row, 1] - py) - gains[row, 1] * qvel[
-            row, qvel_indices[1]
-        ]
-        fz = gains[row, 0] * (target[row, 2] - pz) - gains[row, 1] * qvel[
-            row, qvel_indices[2]
-        ]
-        force_norm = np.sqrt(fx * fx + fy * fy + fz * fz)
-        if force_norm > max_force:
-            scale = max_force / force_norm
-            fx *= scale
-            fy *= scale
-            fz *= scale
-        force[row, 0] = fx
-        force[row, 1] = fy
-        force[row, 2] = fz
-
-        tw = target[row, 3]
-        tx = target[row, 4]
-        ty = target[row, 5]
-        tz = target[row, 6]
-        rw = qw * tw + qx * tx + qy * ty + qz * tz
-        rx = qw * tx - qx * tw - qy * tz + qz * ty
-        ry = qw * ty + qx * tz - qy * tw - qz * tx
-        rz = qw * tz - qx * ty + qy * tx - qz * tw
-        flip = rw < 0.0
-        if rw == 0.0:
-            if rx != 0.0:
-                flip = rx < 0.0
-            elif ry != 0.0:
-                flip = ry < 0.0
-            elif rz != 0.0:
-                flip = rz < 0.0
-        if flip:
-            rw = -rw
-            rx = -rx
-            ry = -ry
-            rz = -rz
-        vector_norm = np.sqrt(rx * rx + ry * ry + rz * rz)
-        half_angle = np.arctan2(vector_norm, rw)
-        angle = 2.0 * half_angle
-        if abs(angle) < 1e-6:
-            ratio = 0.5 - angle * angle / 48.0
-        else:
-            ratio = np.sin(half_angle) / angle
-        ex = rx / ratio
-        ey = ry / ratio
-        ez = rz / ratio
-        tx = gains[row, 2] * ex - gains[row, 3] * qvel[row, qvel_indices[3]]
-        ty = gains[row, 2] * ey - gains[row, 3] * qvel[row, qvel_indices[4]]
-        tz = gains[row, 2] * ez - gains[row, 3] * qvel[row, qvel_indices[5]]
-        torque_norm = np.sqrt(tx * tx + ty * ty + tz * tz)
-        if torque_norm > max_torque:
-            scale = max_torque / torque_norm
-            tx *= scale
-            ty *= scale
-            tz *= scale
-        torque[row, 0] = tx
-        torque[row, 1] = ty
-        torque[row, 2] = tz
-
-        rx = 2.0 * (qy * tz - qz * ty)
-        ry = 2.0 * (qz * tx - qx * tz)
-        rz = 2.0 * (qx * ty - qy * tx)
-        world_tx = tx + qw * rx + qy * rz - qz * ry
-        world_ty = ty + qw * ry + qz * rx - qx * rz
-        world_tz = tz + qw * rz + qx * ry - qy * rx
-
-        cx = body_ipos[row, body_id, 0]
-        cy = body_ipos[row, body_id, 1]
-        cz = body_ipos[row, body_id, 2]
-        rx = 2.0 * (qy * cz - qz * cy)
-        ry = 2.0 * (qz * cx - qx * cz)
-        rz = 2.0 * (qx * cy - qy * cx)
-        cx += qw * rx + qy * rz - qz * ry
-        cy += qw * ry + qz * rx - qx * rz
-        cz += qw * rz + qx * ry - qy * rx
-        torque_world[row, 0] = world_tx - cy * fz + cz * fy
-        torque_world[row, 1] = world_ty - cz * fx + cx * fz
-        torque_world[row, 2] = world_tz - cx * fy + cy * fx
-    return force, torque, torque_world
-
-
-@lru_cache(maxsize=1)
-def _load_compiled_control_law() -> Any:
-    try:
-        from numba import njit
-    except ImportError as error:
-        from .optional import OptionalDependencyError
-
-        raise OptionalDependencyError(
-            "compiled floating-root servo evaluation requires the optional 'numba' package; "
-            "install unisim-core[mujoco], or call evaluate_numpy()/use_compiled=False"
-        ) from error
-    return njit(_compiled_control_law)
-
-
 class FloatingRootServo:
-    """Adapter-owned state with a normative NumPy and an optional compiled control law."""
+    """Adapter-owned NumPy state and normative control law for conformance."""
 
     def __init__(
         self,
@@ -288,7 +158,6 @@ class FloatingRootServo:
         qvel_indices: tuple[int, ...],
         initial_pose: np.ndarray,
         dtype: Any,
-        use_compiled: bool = True,
     ) -> None:
         self.config = config
         self.body_name = config.body_name
@@ -297,7 +166,6 @@ class FloatingRootServo:
         self.qvel_indices = tuple(int(index) for index in qvel_indices)
         self.num_envs = int(num_envs)
         self.dtype = np.dtype(dtype)
-        self._use_compiled = bool(use_compiled)
         self.target = np.asarray(initial_pose, dtype=self.dtype).copy()
         self.gains = np.tile(
             np.asarray([getattr(config, name) for name in FLOATING_ROOT_SERVO_GAINS]),
@@ -353,49 +221,6 @@ class FloatingRootServo:
         body_ipos: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Return origin/body wrench and its equivalent world COM wrench."""
-        if not self._use_compiled:
-            return self.evaluate_numpy(qpos, qvel, body_ipos)
-        try:
-            return self.evaluate_compiled(qpos, qvel, body_ipos)
-        except ImportError as error:
-            self._use_compiled = False
-            warnings.warn(
-                f"{error}; falling back to the normative NumPy floating-root servo law",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            return self.evaluate_numpy(qpos, qvel, body_ipos)
-
-    def evaluate_compiled(
-        self,
-        qpos: np.ndarray,
-        qvel: np.ndarray,
-        body_ipos: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Evaluate through Numba, failing closed if the optional compiler is unavailable."""
-        force, torque, torque_world = _load_compiled_control_law()(
-            qpos,
-            qvel,
-            body_ipos,
-            self.gains,
-            self.target,
-            self.qpos_indices,
-            self.qvel_indices,
-            self.body_id,
-            np.inf if self.config.max_force is None else self.config.max_force,
-            np.inf if self.config.max_torque is None else self.config.max_torque,
-        )
-        self.applied_force[:] = force
-        self.applied_torque[:] = torque
-        return force, torque, force, torque_world
-
-    def evaluate_numpy(
-        self,
-        qpos: np.ndarray,
-        qvel: np.ndarray,
-        body_ipos: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Evaluate the normative NumPy control law without optional dependencies."""
         root_pose = qpos[:, self.qpos_indices]
         root_velocity = qvel[:, self.qvel_indices]
         position = root_pose[:, :3]
