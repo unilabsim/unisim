@@ -67,6 +67,8 @@ e = Log(q^-1 * q_target)                   本体系旋转向量
 
 伺服输出与执行器 `ctrl`、`joint_f`、持久 `body_f`、pre-step callback wrench 以及区间 wrench 相加，绝不覆盖这些通道。`nsteps=k` 在每个内部子步重新计算伺服，等价于连续 k 次单子步调用。MJWarp 完全在固定地址设备 kernel 中求值，包括内部 CUDA graph 回放，不需要逐子步 host 读回或上传。未声明伺服时保留原执行路径。
 
+MuJoCo CPU 当前的执行方式不同（#587）。锁定的 `mjbatch-uni==0.3.3` 只为逐子步控制提供 `Batch.step(..., callback=...)`，因此适配器对 `nsteps=k` 仍只做一次批调度，但在每个子步前通过 Python 回调执行 `FloatingRootServo.evaluate`。伺服自身不要求 body 传感器的逐子步拆分拷出，因此不受积分器限制。PyPI 与上游各分支均未提供原生固定形式浮动根伺服程序；要在工作线程中执行并完全去掉 Python 回调，必须先由上游提供对应 API。NumPy 实现仍是规范参照，`tensor.floating_root_servo=exact` 只描述语义支持，不代表原生执行方式或性能。
+
 ## 施加 wrench 读回与张量写入
 
 ```python
@@ -87,4 +89,4 @@ torque = wrench.torque  # (num_envs, 3)，本体系力矩
 
 ## Conformance
 
-`assert_floating_root_servo_conformance(backend, body_name)` 检查能力门控声明、持续目标/增益写入、零输出步进、wrench 读回和 selected reset 随机化。该检查会声明伺服并修改状态，应在独立 fixture 上运行。适配器验收套件还对照独立宿主 pre-step 基准、单步与多子步、free/复合根、最短路径和 180°、COM 耦合、加性控制通道，以及 MJWarp eager/CUDA graph 执行。
+`assert_floating_root_servo_conformance(backend, body_name)` 检查能力门控声明、持续目标/增益写入、零输出步进、wrench 读回和 selected reset 随机化。该检查会声明伺服并修改状态，应在独立 fixture 上运行。适配器验收套件还在每个记录的子步对照独立宿主 pre-step 基准，并覆盖单步与多子步、free/复合根、最短路径和 180°、COM 耦合、加性控制通道，以及 MJWarp eager/CUDA graph 执行。MuJoCo 套件当前检查单次批调度和无传感器拆分；原生无 Python 回调验收在上游执行器提供支持前保留为严格预期失败。

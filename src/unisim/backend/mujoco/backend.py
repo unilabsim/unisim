@@ -3060,7 +3060,10 @@ class MuJoCoBackend(SimBackend):
     ) -> dict[str, dict[str, float]]:
         # Single batch dispatch for all substeps (#1259 M1b): the upstream
         # pre-step control hook recomputes the Manager-Based action before
-        # every substep through mjbatch's native per-substep callback.  Joint
+        # every substep through mjbatch's per-substep Python callback. Declared
+        # servos share this fallback because mjbatch 0.3.3 has no native fixed
+        # servo program (#587); the NumPy implementation remains the reference.
+        # Joint
         # state comes from the callback's state rows, and the tracked
         # world-frame sensor views are refreshed by the executor's split-
         # substep copyout at every substep boundary (including substep 0) at
