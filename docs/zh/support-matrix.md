@@ -4,7 +4,7 @@
 
 | 后端 | 公共类 | 安装与运行时边界 | 状态 |
 | --- | --- | --- | --- |
-| MuJoCo | `unisim.MuJoCoBackend` | `uv sync --extra mujoco`（mjbatch-uni 0.3.4 运行时） | available |
+| MuJoCo | `unisim.MuJoCoBackend` | `uv sync --extra mujoco`（mjbatch-uni 0.3.4 运行时，Numba 编译宿主伺服控制律） | available |
 | Motrix | `unisim.MotrixBackend` | `uv sync --extra motrix` | available |
 | Motrix GPU | `unisim.MotrixGpuBackend` | `uv sync --extra motrix-gpu`, MotrixSim 1.0.0, Warp 1.17.0, Linux x86-64 NVIDIA CUDA | 可用 |
 | Drake | `unisim.DrakeBackend` | `uv sync --extra drake`（`drake-uni`）及其原生批处理扩展 | available |

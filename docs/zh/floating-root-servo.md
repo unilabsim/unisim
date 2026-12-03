@@ -69,6 +69,8 @@ e = Log(q^-1 * q_target)                   本体系旋转向量
 
 MuJoCo CPU 自 `mjbatch-uni==0.3.4` 起原生执行伺服（#587，unilabsim/mjbatch_uni#51）：批工作线程在每个子步前求值该固定形式程序，不运行任何 Python 回调，`nsteps=k` 的代价就是一次批调度。NumPy 实现仍是规范参照；`tensor.floating_root_servo=exact` 同时描述语义与这种原生执行方式。
 
+共享的 `FloatingRootServo.evaluate()` 也具有真正的编译实现（#599）。`mujoco` extra 会安装 Numba，求值在首次调用时按输入布局和 dtype 惰性 JIT 编译标量循环 kernel，后续调用直接接收 NumPy 数组，无需 Torch 转换。`evaluate_numpy()` 保留原向量化实现作为规范参照；`evaluate_compiled()` 要求 Numba，缺少时抛出 `OptionalDependencyError`。自动 `evaluate()` 在缺少 Numba 时会为每个伺服发出一次 `RuntimeWarning`，随后使用相同的 NumPy 控制律；`use_compiled=False` 可显式选择 NumPy。除缺少可选依赖导入之外的编译失败会直接抛出，不会静默回退。该实现不会替代上述更快的 mjbatch 原生 worker 路径，MJWarp 设备实现也不变。基础 wheel 仍仅依赖 NumPy，包导入时不会导入 Numba。
+
 在 MuJoCo CPU 上，声明式伺服只读取 `qpos` 和 `qvel`，其自身不会请求 split-substep tracked-body 传感器拷出。因此在 Euler、`implicitfast`、`implicit` 和 RK4 下都可以保留 body sensors 以及默认的 `refresh_pre_step_body_state=True`。该 refresh 选项只作用于注册了宿主 `set_pre_step_control()` 回调的路径；该回调路径启用 tracked-body 拷出时仍要求 Euler；其他积分器会在回调注册时报错（延迟传感器设置则由首次 step 兜底检查），并指引只使用广义状态的回调设置 `refresh_pre_step_body_state=False`。
 
 ## 施加 wrench 读回与张量写入
@@ -91,4 +93,4 @@ torque = wrench.torque  # (num_envs, 3)，本体系力矩
 
 ## Conformance
 
-`assert_floating_root_servo_conformance(backend, body_name)` 检查能力门控声明、持续目标/增益写入、零输出步进、wrench 读回和 selected reset 随机化。该检查会声明伺服并修改状态，应在独立 fixture 上运行。适配器验收套件还在每个记录的子步对照独立宿主 pre-step 基准，并覆盖单步与多子步、free/复合根、最短路径和 180°、COM 耦合、加性控制通道，以及 MJWarp eager/CUDA graph 执行。MuJoCo 套件检查声明式伺服的单次批调度、无 Python 回调、无传感器拆分的执行方式，覆盖 tracked body sensors 与非 Euler 积分器、Euler `nsteps` 1/2/4 的解析参照，以及独立的宿主回调 split-copyout 路径和诊断。
+`assert_floating_root_servo_conformance(backend, body_name)` 检查能力门控声明、持续目标/增益写入、零输出步进、wrench 读回和 selected reset 随机化。该检查会声明伺服并修改状态，应在独立 fixture 上运行。编译控制律测试在 float32/float64、非连续根索引、逐环境写入、恰好 180° 的符号等价目标、启用/禁用限幅、COM 转换和读回下比较 `evaluate()` 与 `evaluate_numpy()`，并验证真实 JIT 分派及缺少编译器时的行为。适配器验收套件还在每个记录的子步对照独立宿主 pre-step 基准，并覆盖单步与多子步、free/复合根、最短路径和 180°、COM 耦合、加性控制通道，以及 MJWarp eager/CUDA graph 执行。MuJoCo 套件检查声明式伺服的单次批调度、无 Python 回调、无传感器拆分的执行方式，覆盖 tracked body sensors 与非 Euler 积分器、Euler `nsteps` 1/2/4 的解析参照，以及独立的宿主回调 split-copyout 路径和诊断。

@@ -186,12 +186,17 @@ def test_matches_independent_host_pre_step_baseline_over_short_horizon(tmp_path)
         baseline.close()
 
 
-def test_native_servo_matches_numpy_reference_substep_by_substep(tmp_path) -> None:
-    # The workers evaluate the declared servo natively (#587); the adapter's
-    # NumPy FloatingRootServo stays the reference control law.  Both run from
-    # identical states with per-env gains/targets, an off-COM inertial, active
-    # force/torque limits, and a mid-run retarget, and must agree after every
-    # substep, including the last-substep wrench readback.
+@pytest.mark.parametrize("use_compiled", (False, True))
+def test_native_servo_matches_host_reference_substep_by_substep(
+    tmp_path, use_compiled: bool
+) -> None:
+    # The workers evaluate the declared servo natively (#587). Compare them
+    # with both the normative NumPy law and its compiled implementation (#599).
+    # Both run from identical states with per-env gains/targets, an off-COM
+    # inertial, active force/torque limits, and a mid-run retarget, and must
+    # agree after every substep, including last-substep wrench readback.
+    if use_compiled:
+        pytest.importorskip("numba")
     native = _backend(tmp_path, name="native.xml", num_envs=4)
     reference = _backend(tmp_path, name="reference.xml", num_envs=4)
     try:
@@ -208,6 +213,7 @@ def test_native_servo_matches_numpy_reference_substep_by_substep(tmp_path) -> No
             qvel_indices=tuple(range(6)),
             initial_pose=reference._qpos_view[:, :7],
             dtype=np.float64,
+            use_compiled=use_compiled,
         )
         body_ipos = np.asarray(reference._pool.expand("body_ipos"))
 

@@ -11,7 +11,7 @@ def test_import_does_not_pull_unilab_or_engine_modules():
         "import sys, unisim; "
         "blocked = [name for name in sys.modules if name == 'unilab' or "
         "name.startswith(('hydra', 'torch', 'gymnasium', 'mujoco', 'mjbatch', 'motrixsim', "
-        "'newton', 'warp', 'superdex'))]; "
+        "'newton', 'warp', 'superdex', 'numba'))]; "
         "assert not blocked, blocked"
     )
     result = subprocess.run(
