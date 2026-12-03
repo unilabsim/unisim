@@ -26,9 +26,9 @@ CUDA graph 捕获还会形成独立的进程级、与图关联的分配器高水
 
 ## 求解器占用与溢出
 
-`get_solver_occupancy_views()` 在 CUDA 上根据 `contact.worldid` 重新计算每个 world 已存储的接触数，返回 live `nacon`、`nefc` 与原生整批 `nacon_total` 视图，以及 `nconmax`、`njmax`、`naconmax`；该调用不做 host 读取。`get_solver_occupancy()` 在显式同步边界返回相同字段的独立 NumPy 快照。正常步进时，`nacon_total` 等于逐 world `nacon` 之和；接触存储溢出后，原生计数与已存储记录可能被截断，因此应依据溢出诊断，不能把这些计数当作未截断的尝试接触数。
+`get_solver_occupancy_views()` 在 CUDA 上根据 `contact.worldid` 重新计算每个 world 已存储的接触数，返回 live `nacon`、`nefc`、原生整批 `nacon_total` 与原生逐 world `overflow` 视图，以及 `nconmax`、`njmax`、`naconmax`；该调用不做 host 读取。`get_solver_occupancy()` 在显式同步边界返回相同字段的独立 NumPy 快照。正常步进时，`nacon_total` 等于逐 world `nacon` 之和；接触存储溢出后，原生计数与已存储记录可能被截断，因此应依据溢出诊断，不能把这些计数当作未截断的尝试接触数。
 
-设置 `overflow_check_interval=N` 后，每 N 个公共控制步快照一次原生 `Data.overflow` 位与占用。默认 0 不增加 kernel、传输、host transition 或同步。Host step 在已有屏障发布检查；tensor stepping 保持异步，并在阻塞 host 的 `completion.wait_before_read()` 或显式 `flush_tensor_validation()` 中发布。错误包含首个溢出 environment、全部置位 overflow 类型、逐 world 接触/约束计数与配置容量，以及全局接触分配。设备端计数器使同一 N 步调度在 external CUDA graph 内同样有效；仍需按现有捕获契约回放 host transition。
+设置 `overflow_check_interval=N` 后，每 N 个公共控制步快照一次原生 `Data.overflow` 位与占用。默认 0 不增加 kernel、传输、host transition 或同步。只有容量位（`OverflowType.ALL & ~(ITERATIONS | LS_ITERATIONS)`）会抛出 `MjwarpCapacityError` 并使后端 fault。求解器迭代上限位仍可通过 occupancy 的 `overflow` 字段观察，不会中断步进；与原生字段一样，达到上限后这些位可能保持置位。Host step 在已有屏障发布检查；tensor stepping 保持异步，并在阻塞 host 的 `completion.wait_before_read()` 或显式 `flush_tensor_validation()` 中发布。容量错误包含首个溢出 environment、分别解码的容量位与任何迭代上限位、逐 world 接触/约束计数与配置容量，以及全局接触分配。设备端计数器使同一 N 步调度在 external CUDA graph 内同样有效；仍需按现有捕获契约回放 host transition。
 
 ### 2048-world 验收实测
 

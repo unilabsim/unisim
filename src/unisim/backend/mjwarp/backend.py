@@ -3075,7 +3075,7 @@ class MjwarpBackend(SimBackend):
         return self._tensor_verdicts
 
     def get_solver_occupancy(self) -> Mapping[str, Any]:
-        """Synchronously snapshot per-world contacts, constraints, and capacities."""
+        """Synchronously snapshot occupancy, native overflow bits, and capacities."""
         self._require_entity_healthy()
         if self._external_capture is not None:
             raise GraphCaptureError(
@@ -3085,7 +3085,7 @@ class MjwarpBackend(SimBackend):
             return cast(Mapping[str, Any], self._solver_capacity.snapshot())
 
     def get_solver_occupancy_views(self) -> Mapping[str, Any]:
-        """Refresh and return live device occupancy views without a host read."""
+        """Refresh and return live occupancy and overflow views without a host read."""
         self._require_entity_healthy()
         monitor = self._solver_capacity
         monitor.launch_occupancy()
@@ -3093,6 +3093,7 @@ class MjwarpBackend(SimBackend):
             "nacon": self._torch_view(monitor.nacon),
             "nefc": self._stable_tensor_field_view("nefc"),
             "nacon_total": self._stable_tensor_field_view("nacon"),
+            "overflow": self._stable_tensor_field_view("overflow"),
             "nconmax": monitor.nconmax,
             "njmax": monitor.njmax,
             "naconmax": monitor.data.naconmax,
