@@ -602,7 +602,12 @@ def _make_absent_slots_inert(
 
     absent_dofs = absent_bodies[np.asarray(canonical.dof_bodyid, dtype=np.intp)]
     fields["dof_armature"][row, absent_dofs] = 0.0
-    fields["dof_damping"][row, absent_dofs] = 1.0 / _INERT_SLOT_EPSILON
+    # RK4 evaluates damping explicitly, so inverse-epsilon damping on epsilon inertia diverges.
+    fields["dof_damping"][row, absent_dofs] = (
+        0.0
+        if int(canonical.opt.integrator) == int(mujoco.mjtIntegrator.mjINT_RK4)
+        else 1.0 / _INERT_SLOT_EPSILON
+    )
     fields["dof_frictionloss"][row, absent_dofs] = 0.0
     fields["dof_invweight0"][row, absent_dofs] = 1.0 / _INERT_SLOT_EPSILON
 

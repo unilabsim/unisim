@@ -36,6 +36,13 @@ from unisim.dr.types import (
 )
 from unisim.scene import SceneCfg
 
+_INERT_SLOT_INTEGRATORS = (
+    mujoco.mjtIntegrator.mjINT_EULER,
+    mujoco.mjtIntegrator.mjINT_IMPLICITFAST,
+    mujoco.mjtIntegrator.mjINT_IMPLICIT,
+    mujoco.mjtIntegrator.mjINT_RK4,
+)
+
 
 def _write_variant(
     path: Path,
@@ -159,9 +166,16 @@ def _write_joint_variant(
     return str(path)
 
 
-def _write_superset_variant(path: Path, *, full: bool, rooted_dummy: bool = False) -> str:
+def _write_superset_variant(
+    path: Path,
+    *,
+    full: bool,
+    rooted_dummy: bool = False,
+    integrator: mujoco.mjtIntegrator = mujoco.mjtIntegrator.mjINT_EULER,
+) -> str:
     spec = mujoco.MjSpec()
     spec.option.timestep = 0.002
+    spec.option.integrator = integrator
     floor = spec.worldbody.add_body(name="world_floor")
     floor.add_geom(name="floor", type=mujoco.mjtGeom.mjGEOM_PLANE, size=(20, 20, 0.1))
 
@@ -426,15 +440,23 @@ def test_variant_public_names_order_and_scalars_fail_closed(
         )
 
 
+@pytest.mark.parametrize("integrator", _INERT_SLOT_INTEGRATORS)
 def test_uniform_public_layout_makes_only_fully_absent_subtrees_inert(
     tmp_path: Path,
+    integrator: mujoco.mjtIntegrator,
 ) -> None:
-    short = _write_superset_variant(tmp_path / "short_superset.xml", full=False)
-    full = _write_superset_variant(tmp_path / "full_superset.xml", full=True)
+    short = _write_superset_variant(
+        tmp_path / "short_superset.xml", full=False, integrator=integrator
+    )
+    full = _write_superset_variant(
+        tmp_path / "full_superset.xml", full=True, integrator=integrator
+    )
     realization = prepare_fixed_variants(
         _plan((short, full), FixedVariantLayout.UNIFORM_PUBLIC_LAYOUT), sim_dt=0.002
     )
     canonical = realization.canonical_model
+    assert canonical.opt.integrator == integrator
+
     def body_id(name: str) -> int:
         return int(canonical.body(name).id)
 
@@ -473,8 +495,11 @@ def test_uniform_public_layout_makes_only_fully_absent_subtrees_inert(
     )
     for field in ("dof_armature", "dof_frictionloss"):
         np.testing.assert_array_equal(realization.fields[field][0, absent_dofs], 0.0)
+    expected_damping = (
+        0.0 if integrator == mujoco.mjtIntegrator.mjINT_RK4 else inverse_epsilon
+    )
     np.testing.assert_allclose(
-        realization.fields["dof_damping"][0, absent_dofs], inverse_epsilon
+        realization.fields["dof_damping"][0, absent_dofs], expected_damping
     )
     assert realization.fields["jnt_stiffness"][0, hinge] == 0.0
     hinge_qposadr = int(canonical.jnt_qposadr[hinge])
@@ -543,6 +568,74 @@ def test_uniform_public_dummy_slots_stay_parked_without_contacts_on_cuda(
         if canonical.geom_bodyid[geom] in absent_bodies
     ]
     assert not np.isin(contact_geoms, dummy_geoms).any()
+
+
+@pytest.mark.parametrize("integrator", _INERT_SLOT_INTEGRATORS)
+def test_uniform_public_inert_row_matches_independent_model_on_cuda(
+    tmp_path: Path,
+    integrator: mujoco.mjtIntegrator,
+) -> None:
+    warp.init()
+    if not bool(warp.get_device().is_cuda):
+        pytest.skip("mjwarp dummy-slot runtime tests require CUDA")
+    short = _write_superset_variant(
+        tmp_path / "independent_short.xml", full=False, integrator=integrator
+    )
+    full = _write_superset_variant(
+        tmp_path / "independent_full.xml", full=True, integrator=integrator
+    )
+    plan = FixedVariantPlan(
+        assignment=np.asarray([0], dtype=np.int32),
+        variants=(ModelSourceDescriptor(short), ModelSourceDescriptor(full)),
+        layout=FixedVariantLayout.UNIFORM_PUBLIC_LAYOUT,
+    )
+    realization = prepare_fixed_variants(plan, sim_dt=0.002)
+    canonical = realization.canonical_model
+    assert canonical.opt.integrator == integrator
+    device_model = mujoco_warp.put_model(canonical)
+    expand_model_fields(warp, device_model, 1)
+    install_fixed_variant_fields(warp, device_model, realization, plan.assignment)
+    data = mujoco_warp.make_data(canonical, nworld=1, nconmax=64, njmax=128)
+    variant_invweight0 = warp.clone(device_model.dof_invweight0)
+    mujoco_warp.set_const(device_model, data)
+    warp.copy(device_model.dof_invweight0, variant_invweight0)
+    data.qpos.assign(np.asarray(canonical.qpos0, dtype=np.float32)[None])
+    data.qvel.zero_()
+
+    reference_model = mujoco.MjModel.from_xml_path(short)
+    reference_device_model = mujoco_warp.put_model(reference_model)
+    reference_data = mujoco_warp.make_data(
+        reference_model, nworld=1, nconmax=64, njmax=128
+    )
+    reference_data.qpos.assign(np.asarray(reference_model.qpos0, dtype=np.float32)[None])
+    reference_data.qvel.zero_()
+    for _ in range(960):
+        mujoco_warp.step(device_model, data)
+        mujoco_warp.step(reference_device_model, reference_data)
+    warp.synchronize()
+
+    qpos = data.qpos.numpy()[0]
+    qvel = data.qvel.numpy()[0]
+    reference_qpos = reference_data.qpos.numpy()[0]
+    root = canonical.joint("object_a_root")
+    reference_root = reference_model.joint("object_a_root")
+    root_qposadr = int(canonical.jnt_qposadr[root.id])
+    reference_qposadr = int(reference_model.jnt_qposadr[reference_root.id])
+    error = np.max(
+        np.abs(
+            qpos[root_qposadr : root_qposadr + 7]
+            - reference_qpos[reference_qposadr : reference_qposadr + 7]
+        )
+    )
+    hinge = canonical.joint("object_b_hinge")
+    hinge_qposadr = int(canonical.jnt_qposadr[hinge.id])
+    absent_bodies = (canonical.body("object_b").id, canonical.body("object_b_part").id)
+    absent_dofs = np.isin(canonical.dof_bodyid, absent_bodies)
+    assert error <= 1e-5
+    assert abs(qpos[hinge_qposadr] - canonical.qpos0[hinge_qposadr]) <= 1e-5
+    assert np.max(np.abs(qvel[absent_dofs])) <= 1e-5
+    assert np.isfinite(qpos).all()
+    assert np.isfinite(qvel).all()
 
 
 def test_absent_hinge_stays_parked_behind_a_colliding_parent_on_cuda(tmp_path: Path) -> None:
