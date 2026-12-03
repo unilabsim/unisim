@@ -1,6 +1,6 @@
 """Reset isolation of MJWarp contact-record sensors evaluated by the pos/vel kernels.
 
-MuJoCo-Warp 4.0 evaluates contact sensors that need only the position or
+MuJoCo-Warp 4.1 evaluates contact sensors that need only the position or
 velocity stage, and the geom distance, normal, and from-to sensors, from the
 live contact records inside ``sensor_pos`` and ``sensor_vel``.  The backend's
 lazy final-state refresh runs those kernels on the first read after a step or a

@@ -19,7 +19,7 @@ def _geom_pose(
     xpos: wp.array2d[wp.vec3],
     xquat: wp.array2d[wp.quat],
     geom_xpos: wp.array2d[wp.vec3],
-    geom_xmat: wp.array2d[wp.mat33],
+    geom_xquat: wp.array2d[wp.quat],
 ):
     world, geom = wp.tid()  # pyright: ignore[reportAssignmentType,reportGeneralTypeIssues]
     body = geom_bodyid[geom]  # pyright: ignore[reportIndexIssue]
@@ -32,8 +32,8 @@ def _geom_pose(
     geom_xpos[world, geom] = xpos[world, body] + mjw_math.rot_vec_quat(  # pyright: ignore[reportIndexIssue]
         local_pos, body_quat
     )
-    geom_xmat[world, geom] = mjw_math.quat_to_mat(  # pyright: ignore[reportIndexIssue]
-        mjw_math.mul_quat(body_quat, local_quat)
+    geom_xquat[world, geom] = mjw_math.mul_quat(  # pyright: ignore[reportIndexIssue]
+        body_quat, local_quat
     )
 
 
@@ -48,7 +48,7 @@ def _site_pose(
     xpos: wp.array2d[wp.vec3],
     xquat: wp.array2d[wp.quat],
     site_xpos: wp.array2d[wp.vec3],
-    site_xmat: wp.array2d[wp.mat33],
+    site_xquat: wp.array2d[wp.quat],
 ):
     world, site = wp.tid()  # pyright: ignore[reportAssignmentType,reportGeneralTypeIssues]
     body = site_bodyid[site]  # pyright: ignore[reportIndexIssue]
@@ -61,8 +61,8 @@ def _site_pose(
     site_xpos[world, site] = xpos[world, body] + mjw_math.rot_vec_quat(  # pyright: ignore[reportIndexIssue]
         local_pos, body_quat
     )
-    site_xmat[world, site] = mjw_math.quat_to_mat(  # pyright: ignore[reportIndexIssue]
-        mjw_math.mul_quat(body_quat, local_quat)
+    site_xquat[world, site] = mjw_math.mul_quat(  # pyright: ignore[reportIndexIssue]
+        body_quat, local_quat
     )
 
 
@@ -82,7 +82,7 @@ def refresh_static_frames(model: Any, data: Any) -> None:
             data.xpos,
             data.xquat,
         ],
-        outputs=[data.geom_xpos, data.geom_xmat],
+        outputs=[data.geom_xpos, data.geom_xquat],
     )
     if model.nsite:
         wp.launch(
@@ -98,5 +98,5 @@ def refresh_static_frames(model: Any, data: Any) -> None:
                 data.xpos,
                 data.xquat,
             ],
-            outputs=[data.site_xpos, data.site_xmat],
+            outputs=[data.site_xpos, data.site_xquat],
         )

@@ -5932,7 +5932,7 @@ class MjwarpBackend(SimBackend):
         # both recompute those fields for every world from qpos/qvel and the
         # live model — for reset and non-reset rows alike.  Row-scoped
         # derived-constant refresh is not available either: mujoco_warp
-        # 4.0.1's set_const accepts no world mask and launches every kernel
+        # 4.1.0's set_const accepts no world mask and launches every kernel
         # with dim=(d.nworld, ...), so full-model recompute is the narrowest
         # correct option upstream exposes.
         self._refresh_derived_constants(refresh, restore=False)

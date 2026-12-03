@@ -4,7 +4,7 @@
 
 ## 哪些内容随 `nworld` 增长
 
-MJWarp 在构造期间分配持久的 `Model` 与 `Data` 数组。状态、接触存储、约束行、稀疏 Jacobian 非零项以及扩展后的逐 world 模型字段都随 world 数增长。在 MuJoCo-Warp 4.0 中，`nconmax` 是逐 world 的分配倍率：接触记录位于一个全局异构数组，其容量为 `naconmax = nworld * nconmax`，因此只要整批总量未超限，单个 world 可以使用超过 `nconmax` 的记录。`njmax` 则预留逐 world 的约束行硬上限。两者都不是当前占用量。Fixed variants 还会把 variant 字段扩展为每个 world 一行，但不会为每个 task 保留一张完整的设备模型。
+MJWarp 在构造期间分配持久的 `Model` 与 `Data` 数组。状态、接触存储、约束行、稀疏 Jacobian 非零项以及扩展后的逐 world 模型字段都随 world 数增长。在 MuJoCo-Warp 4.1 中，`nconmax` 是逐 world 的分配倍率：接触记录位于一个全局异构数组，其容量为 `naconmax = nworld * nconmax`，因此只要整批总量未超限，单个 world 可以使用超过 `nconmax` 的记录。`njmax` 则预留逐 world 的约束行硬上限。两者都不是当前占用量。Fixed variants 还会把 variant 字段扩展为每个 world 一行，但不会为每个 task 保留一张完整的设备模型。
 
 最大分配项不一定是 mesh 资产。在实测的真实 H2R 场景中，当 world 数为 2048、`njmax=1536`、每个 world 有 33,892 个 Jacobian 非零项时，稀疏 `efc.J` 与 `efc.J_colind` 数组分别占用 264.78 MiB。两者合计 529.56 MiB，占 1033.5 MiB 持久 `Data` 分配的大部分。Variant 模型行比对应单模型多占 32.0 MiB。
 

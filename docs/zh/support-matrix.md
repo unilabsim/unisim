@@ -8,7 +8,7 @@
 | Motrix | `unisim.MotrixBackend` | `uv sync --extra motrix` | available |
 | Motrix GPU | `unisim.MotrixGpuBackend` | `uv sync --extra motrix-gpu`, MotrixSim 1.0.0, Warp 1.17.0, Linux x86-64 NVIDIA CUDA | 可用 |
 | Drake | `unisim.DrakeBackend` | `uv sync --extra drake`（`drake-uni`）及其原生批处理扩展 | available |
-| MJWarp | `unisim.MjwarpBackend` | `uv sync --extra mjwarp`，CUDA，MuJoCo-Warp 4.0.1 | available |
+| MJWarp | `unisim.MjwarpBackend` | `uv sync --extra mjwarp`，CUDA，MuJoCo-Warp 4.1.0 | available |
 | Genesis | `unisim.GenesisBackend` | `uv sync --extra genesis`（`genesis-world==1.3.3`） | available（CPU state/playback profile；exact-`gs.cuda`/`gs.amdgpu` zero-copy tensor profile） |
 | Newton | `unisim.NewtonBackend` | `uv sync --extra newton`，Newton 1.5.1 与 MuJoCo-Warp 3.11.0 | available（CUDA） |
 | SuperDex | `unisim.SuperDexBackend` | `uv sync --extra superdex`，CPython 3.12 或 3.13，SuperDex 1.3.0 | 实验性 CPU；见[配置说明](superdex.md) |
@@ -18,6 +18,8 @@
 Motrix GPU（`motrix_gpu`）支持单机器人整体 MJCF 和任务片段训练，提供 CUDA Torch 状态、命名传感器、连杆跟踪、选行与 packed reset，并支持固定宽度重置掩码的外部 Torch CUDA Graph。常规步进通过 CUDA event 对专用 Warp stream 排序。选行重置会刷新运动学，姿态相关传感器随之更新，加速度和接触值来自上一个已求解子步。几何体对的 `data="found"` 接触传感器返回标量标志。根据模型可支持关节驱动增益、连杆质量和质心、几何体摩擦的重置随机化。暂不支持 portable entities、固定变体、生成地形或 host 控制回调。`motrix-gpu` extra 使用 Warp 1.17.0，可与任一 MuJoCo 版本线分别安装。
 
 基础 wheel 不导入以上任何 SDK。构造执行冷路径运行时发现，并在运行不可用时抛出适配器专属、可操作的错误。本矩阵是适配器与 API 支持声明，不是每台主机都具备每个厂商 SDK 或 GPU 能力的声明。
+
+MJWarp 只接受 4.1 版本线，并在导入运行时前拒绝 4.0。4.0.1→4.1.0 兼容审查覆盖四元数姿态存储、确定性 contact/constraint 排序、稀疏约束/Jacobian 整合以及拆分的前向运动学。Fixed-variant 静态帧刷新改写替代后的 `Data.geom_xquat`/`site_xquat` 数组，不再使用已删除的矩阵数组。UniSim 不依赖约束行顺序：接触解码使用稳定的 `contact.worldid`/`geom` 记录，`contact_force()` 按各记录的 `efc_address` 取力。公开 `kinematics()` 包装仍依次执行两个 FK 阶段；本仓库使用的 `put_model`、`make_data`、`reset_data`、`set_const`、`step`/`forward`、sensor pass 与 `contact_force` 调用签名保持兼容。发布包已包含上游批量加载 mesh hull 邻居的优化；UniSim 不携带第三方 solver kernel 补丁。
 
 Genesis 1.3.3 引擎原生支持 `gs.metal`、`gs.amdgpu` 与 `gs.cuda`。该引擎能力与 UniSim 已审查的 tensor 生命周期不同。Genesis adapter 的 whole-MJCF 与 portable `DEVICE_RESIDENT / DIRECT` profile 支持 exact `gs.cuda` + 非 HIP Torch CUDA，以及 exact `gs.amdgpu` + HIP/ROCm Torch，两者均要求 Genesis zero-copy。ROCm PyTorch 保留公开 `cuda` device namespace，并复用同一 direct 热路径。不匹配的 runtime family 与超出该 adapter 边界的请求会 fail closed，不会回退到 CPU、Metal 或其他后端。Runtime diagnostics 分别记录 `exact_cuda_profile` 与 `exact_amdgpu_profile`，使 benchmark provenance 同时保留 Torch runtime family 与 Genesis backend enum。
 
@@ -71,7 +73,7 @@ MuJoCo 适配器的原生执行器是 [mjbatch](https://github.com/unilabsim/mjb
 
 MuJoCo 与 MJWarp 另外提供显式可选的 `refresh_sensors(rows=None)` 边界，并声明 `state.sensor_refresh` 能力。该入口根据已提交 qpos/qvel 和当前原生 control/applied-force 通道执行完整 forward，重算位置、速度、加速度、contact 和 force sensor，不推进时间，也不改变 qpos/qvel/ctrl。`rows` 是一维且无重复的整数行选择；`None` 选择全批，空选择为 no-op。未选中行的每个公开 sensor 字段及 `qacc_warmstart` 逐字段保持完全不变；选中行接受本次 forward 求解写回的新 warmstart 和 tracked-body 状态。为下一 step 暂存的 wrench 会保留且不参与本次求解。MJWarp 复用其它显式 forward 边界所用的 eager 或后端自有 CUDA graph 路径。
 
-MuJoCo 相关 extra 分成两条版本线。`mujoco`（mjbatch-uni 0.3.4）、`mjwarp` 与 `scene-compiler` 跟踪 MuJoCo 4.0.1 版本线（`mujoco~=4.0.1` / `mujoco-warp~=4.0.1` / `warp-lang>=1.15`；MuJoCo core 4.0.1 以 `mujoco-core` 发行版形式提供，由 `mujoco` 元发行版精确固定），三者可以联合安装。`newton` 保留与上游精确耦合的固定版本，留在 MuJoCo 3.11 版本线（`newton==1.5.1`、`mujoco-warp==3.11.0`、`mujoco==3.11.0`、`warp-lang==1.17.0`）；`superdex` 保留 `mujoco~=3.11.0` 作为冷路径 MJCF 解析器。`[tool.uv]` conflicts 声明了所有跨线组合，共同选择时 resolver 会给出明确报错。MuJoCo 4.0 线要求 Python >=3.11，因此 4.0 线 extra 带有 `python_version >= '3.11'` 环境标记，在 Python 3.10 上 adapter 会以定向依赖诊断快速失败。安装后运行 `uv run scripts/diagnostics/check_newton_runtime.py` 执行仅元数据探测；需要显式导入原生运行时时添加 `--import`。Newton 冷路径校准会采样求解器计数，并在 `nconmax` 或 `njmax` 过小时抛出显式容量错误；它绝不接受静默约束截断。
+MuJoCo 相关 extra 分成两条版本线。`mujoco`（mjbatch-uni 0.3.4）、`mjwarp` 与 `scene-compiler` 共用 MuJoCo core 4.0.1（`mujoco~=4.0.1`；MuJoCo core 以 `mujoco-core` 发行版形式提供，由 `mujoco` 元发行版精确固定），`mjwarp` 跟踪 `mujoco-warp~=4.1.0` 与 `warp-lang>=1.15`；三者可以联合安装。`newton` 保留与上游精确耦合的固定版本，留在 MuJoCo 3.11 版本线（`newton==1.5.1`、`mujoco-warp==3.11.0`、`mujoco==3.11.0`、`warp-lang==1.17.0`）；`superdex` 保留 `mujoco~=3.11.0` 作为冷路径 MJCF 解析器。`[tool.uv]` conflicts 声明了所有跨线组合，共同选择时 resolver 会给出明确报错。MuJoCo 4.0 线要求 Python >=3.11，因此 4.0 线 extra 带有 `python_version >= '3.11'` 环境标记，在 Python 3.10 上 adapter 会以定向依赖诊断快速失败。安装后运行 `uv run scripts/diagnostics/check_newton_runtime.py` 执行仅元数据探测；需要显式导入原生运行时时添加 `--import`。Newton 冷路径校准会采样求解器计数，并在 `nconmax` 或 `njmax` 过小时抛出显式容量错误；它绝不接受静默约束截断。
 
 Newton 的 portable entity profile 有明确边界：它把独立的同布局 variant builder 物化到显式世界，并为每个物理实体绑定一个公开 articulation view。覆盖范围包含固定/浮动/物理 kinematic 根（含保留 free-root 状态并可碰撞的 kinematic support）、被动/静态实体、同 shape 类型的异构身份与力响应、局部状态 reset、带逐世界归因的具名 found contact，以及逐 variant playback。局部 reset 清空选中 control 并保留无关 control；`restore_default_controls` 与 keyframe control 恢复均快速失败。kinematic mirror 与混合 shape 类型 assignment 均快速失败。audit 与原生验证边界见[实体场景执行](entity-scenes.md)。
 

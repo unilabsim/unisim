@@ -8,10 +8,10 @@ module-name = "unisim"
 [tool.uv]
 # The MuJoCo-related extras are split across two version lines that cannot
 # coexist in one environment. The `mujoco` (mjbatch_uni 0.3.4), `mjwarp`, and
-# `scene-compiler` extras track the MuJoCo 4.0.1 line (`mujoco~=4.0.1` /
-# `mujoco-warp~=4.0.1`; MuJoCo core 4.0.1 ships as the `mujoco-core`
-# distribution, and the `mujoco` meta-distribution and `mujoco-core` both
-# provide the `mujoco` import package). The `newton` extra pins
+# `scene-compiler` extras share MuJoCo core 4.0.1 (`mujoco~=4.0.1`; MuJoCo core
+# ships as the `mujoco-core` distribution, and the `mujoco` meta-distribution
+# and `mujoco-core` both provide the `mujoco` import package), while `mjwarp`
+# tracks `mujoco-warp~=4.1.0`. The `newton` extra pins
 # mujoco-warp==3.11.0 and mujoco==3.11.0, and `superdex` keeps mujoco~=3.11.0
 # as its cold-path parser, so both stay on the MuJoCo 3.11 line. Keep every
 # extra available while making the resolver fail with an explicit, actionable
@@ -55,8 +55,8 @@ classifiers = [
 # track the MuJoCo 4.0.1 line and stay jointly installable; the MuJoCo 4.0
 # line requires Python >=3.11.
 scene-compiler = ["mujoco~=4.0.1 ; python_version >= '3.11'"]
-# MuJoCo 4.0.1 alignment: the `mujoco`, `mjwarp`, and `scene-compiler` extras
-# share one MuJoCo 4.0.1 / MuJoCo-Warp 4.0.1 line with a warp-lang >=1.15 floor
+# MuJoCo 4.0.1 core alignment: the `mujoco`, `mjwarp`, and `scene-compiler` extras
+# share MuJoCo core 4.0.1, with MJWarp 4.1.0 and a warp-lang >=1.15 floor
 # (MuJoCo core ships as the `mujoco-core` distribution; the `mujoco`
 # meta-distribution pins it exactly) and are jointly installable. The bounds
 # are compatible-release specifiers; `uv.lock` pins the exact versions. The
@@ -80,16 +80,16 @@ motrix-gpu = [
     "motrixsim-gpu==1.0.0 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 drake = ["drake-uni==0.2.0"]
-# The mjwarp extra tracks the MuJoCo-Warp 4.0.1 line (MuJoCo core 4.0.1 via
+# The mjwarp extra tracks the MuJoCo-Warp 4.1.0 line (MuJoCo core 4.0.1 via
 # the `mujoco-core` distribution) and is jointly installable with the
-# `mujoco` and `scene-compiler` extras on the same 4.0.1 line. warp-lang>=1.15
-# matches mujoco-warp 4.0.1's own upstream requirement and lets the extra share
+# `mujoco` and `scene-compiler` extras on the same core 4.0.1 line. warp-lang>=1.15
+# matches mujoco-warp 4.1.0's own upstream requirement and lets the extra share
 # an environment with Motrix GPU (motrixsim-gpu 1.0.0 resolves warp-lang
 # 1.17.0, which satisfies this floor). The MuJoCo 4.0 line requires Python
 # >=3.11; on 3.10 the extra contributes only warp-lang and the backend fails
 # closed with its dependency diagnostic (the superdex pattern).
 mjwarp = [
-    "mujoco-warp~=4.0.1 ; python_version >= '3.11'",
+    "mujoco-warp~=4.1.0 ; python_version >= '3.11'",
     "warp-lang>=1.15",
 ]
 genesis = ["genesis-world==1.3.3"]

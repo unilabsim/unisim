@@ -80,12 +80,19 @@ def _static_sources(tmp_path: Path) -> tuple[Path, Path]:
     return canonical, variant
 
 
+def _quat_matrices(quaternions: np.ndarray) -> np.ndarray:
+    matrices = np.empty(quaternions.shape[:-1] + (9,), dtype=np.float64)
+    for index in np.ndindex(quaternions.shape[:-1]):
+        mujoco.mju_quat2Mat(matrices[index], quaternions[index].astype(np.float64))
+    return matrices
+
+
 def _assert_static_frames(backend: MjwarpBackend, paths: tuple[Path, Path]) -> None:
     data = backend._device_data
     geom_positions = data.geom_xpos.numpy()
-    geom_matrices = data.geom_xmat.numpy().reshape(2, -1, 9)
+    geom_matrices = _quat_matrices(data.geom_xquat.numpy())
     site_positions = data.site_xpos.numpy()
-    site_matrices = data.site_xmat.numpy().reshape(2, -1, 9)
+    site_matrices = _quat_matrices(data.site_xquat.numpy())
     geom_id = backend.get_geom_id("table")
     site_id = mujoco.mj_name2id(
         backend._cpu_model, mujoco.mjtObj.mjOBJ_SITE, "table_site"
@@ -135,9 +142,13 @@ def test_static_geom_and_site_follow_variant_rows_and_set_const(
         _assert_static_frames(backend, paths)
 
         backend._device_data.geom_xpos.assign(np.zeros_like(backend._device_data.geom_xpos.numpy()))
-        backend._device_data.geom_xmat.assign(np.zeros_like(backend._device_data.geom_xmat.numpy()))
+        backend._device_data.geom_xquat.assign(
+            np.zeros_like(backend._device_data.geom_xquat.numpy())
+        )
         backend._device_data.site_xpos.assign(np.zeros_like(backend._device_data.site_xpos.numpy()))
-        backend._device_data.site_xmat.assign(np.zeros_like(backend._device_data.site_xmat.numpy()))
+        backend._device_data.site_xquat.assign(
+            np.zeros_like(backend._device_data.site_xquat.numpy())
+        )
         backend._refresh_derived_constants(2, restore=False)
         warp.synchronize()
         _assert_static_frames(backend, paths)
