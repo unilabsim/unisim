@@ -7,6 +7,8 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any, cast
 
+import numpy as np
+
 from .adapters import adapter_spec
 from .contract import BackendError, SimBackend
 from .optional import OptionalDependencyError
@@ -158,6 +160,14 @@ def _create_backend(
     bench_nsteps = kwargs.pop("bench_nsteps", 1)
     mjwarp_nconmax = kwargs.pop("mjwarp_nconmax", None)
     mjwarp_njmax = kwargs.pop("mjwarp_njmax", None)
+    mjwarp_overflow_check_interval = kwargs.pop("mjwarp_overflow_check_interval", None)
+    if mjwarp_overflow_check_interval is not None:
+        if isinstance(mjwarp_overflow_check_interval, (bool, np.bool_)) or not isinstance(
+            mjwarp_overflow_check_interval, (int, np.integer)
+        ):
+            raise TypeError("mjwarp_overflow_check_interval must be an integer or None")
+        if mjwarp_overflow_check_interval < 0:
+            raise ValueError("mjwarp_overflow_check_interval must be non-negative")
     mjwarp_validate_tensor_finite = kwargs.pop("mjwarp_validate_tensor_finite", None)
     if mjwarp_validate_tensor_finite is not None and not isinstance(
         mjwarp_validate_tensor_finite, bool
@@ -325,6 +335,8 @@ def _create_backend(
         )
         kwargs["nconmax"] = mjwarp_nconmax
         kwargs["njmax"] = mjwarp_njmax
+        if mjwarp_overflow_check_interval is not None:
+            kwargs["overflow_check_interval"] = mjwarp_overflow_check_interval
         # ``None`` keeps the adapter default (blocking hot-path finite checks).
         if mjwarp_validate_tensor_finite is not None:
             kwargs["validate_tensor_finite"] = mjwarp_validate_tensor_finite

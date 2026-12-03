@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 
 import unisim
@@ -171,6 +172,49 @@ def test_factory_drops_mjwarp_validate_tensor_finite_for_other_backends(tmp_path
 
     assert calls == [{"drake_backend_mode": "batch"}]
 
+
+
+def test_factory_routes_mjwarp_overflow_check_interval(tmp_path, monkeypatch):
+    from unisim.backend.mjwarp import backend as mjwarp_backend
+    from unisim.scene import SceneCfg
+
+    calls: list[dict[str, object]] = []
+
+    class _RoutedBackend:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            calls.append(kwargs)
+
+    monkeypatch.setattr(mjwarp_backend, "MjwarpBackend", _RoutedBackend)
+    unisim.create_backend(
+        "mjwarp",
+        scene=SceneCfg(model_file=str(tmp_path / "mjwarp.xml")),
+        num_envs=2,
+        sim_dt=0.002,
+        mjwarp_overflow_check_interval=np.int64(4),
+    )
+
+    assert len(calls) == 1
+    assert "mjwarp_overflow_check_interval" not in calls[0]
+    assert calls[0]["overflow_check_interval"] == 4
+
+
+def test_factory_validates_mjwarp_overflow_check_interval(tmp_path):
+    from unisim.scene import SceneCfg
+
+    scene = SceneCfg(model_file=str(tmp_path / "mjwarp.xml"))
+    for invalid in (True, np.bool_(False)):
+        with pytest.raises(TypeError, match="mjwarp_overflow_check_interval must be an integer"):
+            unisim.create_backend(
+                "mjwarp",
+                scene=scene,
+                num_envs=2,
+                sim_dt=0.002,
+                mjwarp_overflow_check_interval=invalid,
+            )
+    with pytest.raises(ValueError, match="mjwarp_overflow_check_interval must be non-negative"):
+        unisim.create_backend(
+            "mjwarp", scene=scene, num_envs=2, sim_dt=0.002, mjwarp_overflow_check_interval=-1
+        )
 
 
 def test_protocol_round_trip():

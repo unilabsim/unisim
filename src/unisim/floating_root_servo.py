@@ -146,7 +146,7 @@ def clip_vector_norm(values: np.ndarray, limit: float | None) -> np.ndarray:
 
 
 class FloatingRootServo:
-    """Adapter-owned NumPy state and control law shared with the host baseline."""
+    """Adapter-owned NumPy state and normative control law for conformance."""
 
     def __init__(
         self,

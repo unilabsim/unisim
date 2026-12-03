@@ -139,6 +139,10 @@ dev = ["pytest", "ruff", "mypy", "pyright==1.1.408"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "real_assets: requires externally supplied preserved task assets",
+    "slow: long-running runtime or performance acceptance",
+]
 
 [tool.ruff]
 line-length = 100
