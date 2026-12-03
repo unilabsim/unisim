@@ -94,6 +94,7 @@ from ..base import (
     PhysicsStateLayout,
     PlayCapabilities,
     PlayRenderPlan,
+    PreStepControlFn,
     PublicStateWidths,
     RootStateLayout,
     SelectedResetPublication,
@@ -2935,6 +2936,26 @@ class MuJoCoBackend(SimBackend):
         # return, so it emits no completion receipt (async step receipts only).
         return {"timing": timing}
 
+    def _require_euler_for_pre_step_sensor_copyout(self) -> None:
+        if self._model.opt.integrator == mujoco.mjtIntegrator.mjINT_EULER:
+            return
+        integrator = mujoco.mjtIntegrator(self._model.opt.integrator).name
+        raise ValueError(
+            "MuJoCo host pre-step control with tracked-body refresh requires the Euler "
+            "integrator for substep_sensor_copyout "
+            f"(got {integrator}); set refresh_pre_step_body_state=False for "
+            "generalized-state-only callbacks"
+        )
+
+    def set_pre_step_control(self, fn: PreStepControlFn | None) -> None:
+        if (
+            fn is not None
+            and self._refresh_pre_step_body_state
+            and self._tracked_sensor_copyout_range is not None
+        ):
+            self._require_euler_for_pre_step_sensor_copyout()
+        super().set_pre_step_control(fn)
+
     def configure_floating_root_servo(self, config: FloatingRootServoConfig) -> None:
         self._require_entity_healthy()
         if not isinstance(config, FloatingRootServoConfig):
@@ -3058,21 +3079,24 @@ class MuJoCoBackend(SimBackend):
     def _step_with_pre_step_control(
         self, ctrl: np.ndarray, nsteps: int
     ) -> dict[str, dict[str, float]]:
-        # Single batch dispatch for all substeps (#1259 M1b): the upstream
-        # pre-step control hook recomputes the Manager-Based action before
-        # every substep through mjbatch's native per-substep callback.  Joint
-        # state comes from the callback's state rows, and the tracked
-        # world-frame sensor views are refreshed by the executor's split-
-        # substep copyout at every substep boundary (including substep 0) at
-        # memcpy cost. xfrc_applied is recomposed and written absolutely before
-        # every substep as the sum of the staged interval wrench, the callback's
+        # The upstream pre-step control hook recomputes the Manager-Based
+        # action before every substep through mjbatch's native callback. Joint
+        # state comes from the callback's state rows. Only a host callback may
+        # read tracked world-frame sensors; declared servos read qpos/qvel and
+        # do not need the executor's split-substep sensor copyout.
+        # xfrc_applied is recomposed and written absolutely before every
+        # substep as the sum of the staged interval wrench, the callback's
         # dynamic wrench, and any declared floating-root servo wrench.
         set_ctrl_ms = 0.0
         refresh_cache_ms = 0.0
         layout = self._state_layout
         sensor_copyout = (
-            self._tracked_sensor_copyout_range if self._refresh_pre_step_body_state else None
+            self._tracked_sensor_copyout_range
+            if self._pre_step_control_fn is not None and self._refresh_pre_step_body_state
+            else None
         )
+        if sensor_copyout is not None:
+            self._require_euler_for_pre_step_sensor_copyout()
 
         def _callback(k, state_view, ctrl_view, sensor_view=None) -> None:
             nonlocal set_ctrl_ms, refresh_cache_ms
@@ -3113,11 +3137,22 @@ class MuJoCoBackend(SimBackend):
         t0 = time.perf_counter()
         self._pre_step_control_active = True
         try:
-            self._pool.step(  # type: ignore[union-attr]
-                nstep=nsteps,
-                callback=_callback,
-                substep_sensor_copyout=sensor_copyout,
-            )
+            if sensor_copyout is None:
+                self._pool.step(  # type: ignore[union-attr]
+                    nstep=nsteps,
+                    callback=_callback,
+                    substep_sensor_copyout=None,
+                )
+            else:
+                # Split copyout can reuse stale converted state rows after two
+                # substeps. A separate dispatch keeps each callback on the
+                # just-completed native state for every configured public dtype.
+                for _ in range(nsteps):
+                    self._pool.step(  # type: ignore[union-attr]
+                        nstep=1,
+                        callback=_callback,
+                        substep_sensor_copyout=sensor_copyout,
+                    )
             self._sync_sensor_mirror()
         finally:
             self._pre_step_control_active = False

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed MuJoCo declarative floating-root servo stepping with tracked body sensors (#586). Built-in servos now request split-substep sensor copyout only when a host pre-step callback actually needs it, so the default `refresh_pre_step_body_state=True` works with `implicitfast`, `implicit`, and RK4 as well as Euler. The remaining host-callback split path dispatches each substep separately to prevent stale float32 callback state from freezing physics after two substeps while time advances. Non-Euler host callbacks that still require copyout are rejected at registration, with a first-step guard for deferred sensor setup and a diagnostic pointing generalized-state-only users to `refresh_pre_step_body_state=False`. Regression coverage checks Euler `nsteps` 1/2/4 against an analytic reference, non-Euler declared servos, fresh host-callback state, and the actionable diagnostic; bilingual servo and architecture documentation now distinguishes the two control paths.
+
 ## 2.9.1 - 2026-12-02
 
 - Fixed MJWarp fixed-variant follow-ups (#593–#596). Collision hull generation is now scoped to meshes bound to live collision rows, so planar visual-only `shell` meshes no longer fail compilation or receive unnecessary hulls. Inert slots install inverse-epsilon body/DoF weights and clear inherited spring, damping, friction-loss, and armature inputs. Per-variant `geom_friction`, `geom_solref`, `geom_solimp`, `geom_margin`, and `geom_gap` are supported while contact topology remains shared. Real H2R 960-step parity remains within `4.1e-6` qpos and `2.1e-5` qvel in both variant directions, and the bilingual MJWarp memory guide distinguishes persistent world-sized arrays from the measured CUDA-graph allocator high-water mark.

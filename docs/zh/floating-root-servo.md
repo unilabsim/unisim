@@ -67,6 +67,8 @@ e = Log(q^-1 * q_target)                   本体系旋转向量
 
 伺服输出与执行器 `ctrl`、`joint_f`、持久 `body_f`、pre-step callback wrench 以及区间 wrench 相加，绝不覆盖这些通道。`nsteps=k` 在每个内部子步重新计算伺服，等价于连续 k 次单子步调用。MJWarp 完全在固定地址设备 kernel 中求值，包括内部 CUDA graph 回放，不需要逐子步 host 读回或上传。未声明伺服时保留原执行路径。
 
+在 MuJoCo CPU 上，声明式伺服只读取 `qpos` 和 `qvel`，其自身不会请求 split-substep tracked-body 传感器拷出。因此在 Euler、`implicitfast`、`implicit` 和 RK4 下都可以保留 body sensors 以及默认的 `refresh_pre_step_body_state=True`。该 refresh 选项只作用于注册了宿主 `set_pre_step_control()` 回调的路径；该回调路径启用 tracked-body 拷出时仍要求 Euler；其他积分器会在回调注册时报错（延迟传感器设置则由首次 step 兜底检查），并指引只使用广义状态的回调设置 `refresh_pre_step_body_state=False`。
+
 ## 施加 wrench 读回与张量写入
 
 ```python
@@ -87,4 +89,4 @@ torque = wrench.torque  # (num_envs, 3)，本体系力矩
 
 ## Conformance
 
-`assert_floating_root_servo_conformance(backend, body_name)` 检查能力门控声明、持续目标/增益写入、零输出步进、wrench 读回和 selected reset 随机化。该检查会声明伺服并修改状态，应在独立 fixture 上运行。适配器验收套件还对照独立宿主 pre-step 基准、单步与多子步、free/复合根、最短路径和 180°、COM 耦合、加性控制通道，以及 MJWarp eager/CUDA graph 执行。
+`assert_floating_root_servo_conformance(backend, body_name)` 检查能力门控声明、持续目标/增益写入、零输出步进、wrench 读回和 selected reset 随机化。该检查会声明伺服并修改状态，应在独立 fixture 上运行。适配器验收套件还对照独立宿主 pre-step 基准、单步与多子步、free/复合根、最短路径和 180°、COM 耦合、加性控制通道，以及 MJWarp eager/CUDA graph 执行。MuJoCo 回归测试还覆盖 tracked body sensors 与非 Euler 积分器下的声明式伺服、Euler `nsteps` 1/2/4 的解析参照，以及独立的宿主回调 split-copyout 路径和诊断。

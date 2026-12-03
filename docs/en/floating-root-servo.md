@@ -67,6 +67,8 @@ The COM offset uses the current root orientation and each environment's effectiv
 
 Servo output adds to actuator `ctrl`, `joint_f`, persistent `body_f`, pre-step callback wrenches, and interval wrenches. It never overwrites those channels. `nsteps=k` evaluates the servo at every internal substep and is equivalent to `k` consecutive single-substep calls. MJWarp evaluates entirely in fixed-address device kernels, including internal CUDA graph replay; no per-substep host readback or upload is required. Undeclared servos leave the previous execution path unchanged.
 
+On MuJoCo CPU, a declared servo reads only `qpos` and `qvel`; by itself it never requests split-substep tracked-body sensor copyout. Body sensors can therefore remain enabled with the default `refresh_pre_step_body_state=True` under Euler, `implicitfast`, `implicit`, and RK4. The refresh option applies only when a host `set_pre_step_control()` callback is registered. That callback path still requires Euler when tracked-body copyout is enabled; other integrators reject callback registration (with a first-step guard for deferred sensor setup) with a diagnostic directing generalized-state-only callbacks to `refresh_pre_step_body_state=False`.
+
 ## Applied-wrench readback and tensor writes
 
 ```python
@@ -87,4 +89,4 @@ Unsupported tensor methods on other adapters fail closed rather than silently fa
 
 ## Conformance
 
-`assert_floating_root_servo_conformance(backend, body_name)` checks capability-gated declaration, persistent target/gain writes, zero-output stepping, wrench readback, and selected-row reset randomization. Run it on a dedicated fixture because it declares a servo and mutates state. Adapter acceptance suites additionally compare an independent host pre-step baseline, single versus batched substeps, free and composite roots, shortest-path and 180-degree cases, COM coupling, additive control channels, and MJWarp eager/CUDA-graph execution.
+`assert_floating_root_servo_conformance(backend, body_name)` checks capability-gated declaration, persistent target/gain writes, zero-output stepping, wrench readback, and selected-row reset randomization. Run it on a dedicated fixture because it declares a servo and mutates state. Adapter acceptance suites additionally compare an independent host pre-step baseline, single versus batched substeps, free and composite roots, shortest-path and 180-degree cases, COM coupling, additive control channels, and MJWarp eager/CUDA-graph execution. MuJoCo regressions cover declared servos with tracked body sensors under non-Euler integrators, Euler `nsteps` 1/2/4 against an analytic reference, and the distinct host-callback split-copyout path and diagnostic.
