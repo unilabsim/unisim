@@ -7,6 +7,8 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any, cast
 
+import numpy as np
+
 from .adapters import adapter_spec
 from .contract import BackendError, SimBackend
 from .optional import OptionalDependencyError
@@ -160,8 +162,8 @@ def _create_backend(
     mjwarp_njmax = kwargs.pop("mjwarp_njmax", None)
     mjwarp_overflow_check_interval = kwargs.pop("mjwarp_overflow_check_interval", None)
     if mjwarp_overflow_check_interval is not None:
-        if isinstance(mjwarp_overflow_check_interval, bool) or not isinstance(
-            mjwarp_overflow_check_interval, int
+        if isinstance(mjwarp_overflow_check_interval, (bool, np.bool_)) or not isinstance(
+            mjwarp_overflow_check_interval, (int, np.integer)
         ):
             raise TypeError("mjwarp_overflow_check_interval must be an integer or None")
         if mjwarp_overflow_check_interval < 0:
