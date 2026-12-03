@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Added an asset-gated MJWarp fixed-variant superset acceptance harness (#597) for independently sealed ARCTIC and OakInk2 models. It enforces the ten-task FlashDexRetarget ARCTIC group and the #588 960-step `1e-5` qpos/`1e-4` qvel thresholds, reports each hinge separately, checks real rigid and articulated dummy-slot inertia and packed-DR reset parking, and measures 2048-world single-versus-superset control-step cost, model widths, and process GPU memory in clean subprocesses. The catalog and runtime checks are implemented; no real articulated rollout or performance result is claimed because the required ARCTIC and composite OakInk2 assets are unavailable locally.
+
 ## 2.9.1 - 2026-12-02
 
 - Fixed MJWarp fixed-variant follow-ups (#593–#596). Collision hull generation is now scoped to meshes bound to live collision rows, so planar visual-only `shell` meshes no longer fail compilation or receive unnecessary hulls. Inert slots install inverse-epsilon body/DoF weights and clear inherited spring, damping, friction-loss, and armature inputs. Per-variant `geom_friction`, `geom_solref`, `geom_solimp`, `geom_margin`, and `geom_gap` are supported while contact topology remains shared. Real H2R 960-step parity remains within `4.1e-6` qpos and `2.1e-5` qvel in both variant directions, and the bilingual MJWarp memory guide distinguishes persistent world-sized arrays from the measured CUDA-graph allocator high-water mark.
