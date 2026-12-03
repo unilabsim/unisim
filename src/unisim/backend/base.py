@@ -1214,6 +1214,24 @@ class BodyPairContactData:
 
 
 @dataclass(frozen=True)
+class ContactWrenchViews:
+    """Per-body aggregate of the latest completed contact solve.
+
+    Fields are backend-owned live tensors with leading axes
+    ``(num_envs, num_bodies)``. ``wrench_w`` is float32 with a final axis of six:
+    world-frame force followed by world-frame torque about each assigned body's
+    link origin. ``count`` is int32 and counts each native contact once per
+    assigned body. ``position_w`` is the float32 arithmetic mean of the native
+    world-frame contact midpoints and is zero when ``count`` is zero. A caller's
+    geom-to-body assignment can attribute fixed child geometry to a parent link.
+    """
+
+    wrench_w: Any
+    count: Any
+    position_w: Any
+
+
+@dataclass(frozen=True)
 class BodyPairContactBatch:
     """Stable caller-ordered aggregation of body-pair contact sensors.
 
@@ -1732,6 +1750,21 @@ class SimBackend(abc.ABC):
         """
         raise NotImplementedError(
             f"{self.backend_type} does not support tracked-body views: "
+            f"{self.get_tensor_execution()}"
+        )
+
+    def get_contact_wrench_views(
+        self, geom_body: Any | None = None, device: Any | None = None
+    ) -> ContactWrenchViews:
+        """Return stable per-body contact wrench, count, and position views.
+
+        The first call binds one immutable geom-to-body assignment on the cold
+        path; later calls may omit it. Entry ``-1`` excludes a geom, and every
+        other entry is the assigned body ID. Values describe the latest
+        completed physics substep. Reset rows remain zero until the next solve.
+        """
+        raise NotImplementedError(
+            f"{self.backend_type} does not support contact wrench views: "
             f"{self.get_tensor_execution()}"
         )
 

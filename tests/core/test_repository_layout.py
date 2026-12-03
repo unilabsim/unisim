@@ -145,6 +145,7 @@ def test_scripts_are_explicit_maintainer_entry_points() -> None:
         "benchmarks/mujoco_reset_dr_ablation.py",
         "benchmarks/mujoco_floating_root_servo.py",
         "benchmarks/mjwarp_refresh_graph_ablation.py",
+        "benchmarks/mjwarp_contact_wrench_ablation.py",
         "benchmarks/isaacsim_contact_throughput.py",
         "benchmarks/isaacsim_kprototype_scale.py",
         "benchmarks/isaacsim_issue350_phase_probe.py",

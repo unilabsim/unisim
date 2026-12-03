@@ -124,6 +124,7 @@ def test_disabling_backend_graphs_retires_every_graph_handle() -> None:
         "_reset_scratch_reset_graph": object(),
         "_reset_scratch_forward_graph": object(),
         "_refresh_graph": object(),
+        "_contact_wrench_graph": object(),
     }
     for name, handle in handles.items():
         setattr(backend, name, handle)
