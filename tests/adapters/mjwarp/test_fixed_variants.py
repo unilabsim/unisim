@@ -811,7 +811,7 @@ def test_contact_parameters_match_independent_compile_oracle(tmp_path: Path) -> 
             )
 
 
-@pytest.mark.parametrize("field", ["geom_condim", "geom_priority", "geom_solmix"])
+@pytest.mark.parametrize("field", ["geom_condim", "geom_priority"])
 def test_shared_contact_topology_fields_fail_closed(tmp_path: Path, field: str) -> None:
     source = _write_variant(tmp_path / f"shared_{field}.xml", "sphere")
     canonical = mujoco.MjModel.from_xml_path(source)

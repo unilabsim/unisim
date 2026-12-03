@@ -148,7 +148,7 @@ def runtime_diagnostic(name: str) -> dict:
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True))
     packages = {}
-    # The MuJoCo 4.0 line splits the `mujoco` module across the `mujoco-core`
+    # The MuJoCo 4.1 line splits the `mujoco` module across the `mujoco-core`
     # distribution (mjwarp) and the `mujoco` meta-distribution (mjbatch CPU
     # backend); probe both spellings.
     for package in (
