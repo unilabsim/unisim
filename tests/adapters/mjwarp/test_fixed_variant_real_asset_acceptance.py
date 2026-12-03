@@ -26,6 +26,13 @@ Each task entry has this shape::
       }]
     }
 
+``canonical_model`` and ``performance_canonical_model`` optionally name union
+layout XML that defines every optional mesh slot without being assigned to an
+environment.  ``performance_normalized_model`` optionally selects a smaller
+ARCTIC-only layout for the performance baseline and superset.  The preparation
+entry point in ``prepare_fixed_variant_real_assets.py`` generates all three from
+a sealed H2R suite and writes only disposable copies.
+
 ``kind`` is ``rigid``, ``articulated`` or ``composite``.  The required roles
 are ``parity_arctic``, ``parity_oakink2``, ``lazy_rigid`` and
 ``lazy_articulated``; the OakInk2 parity task must be composite and contain at
@@ -113,6 +120,7 @@ class TaskAsset:
     kind: str
     roles: frozenset[str]
     normalized_model: Path
+    performance_model: Path
     sealed_model: Path
     objects: tuple[RealObject, ...]
 
@@ -130,6 +138,8 @@ class AssetCatalog:
     nconmax: int
     njmax: int
     canonical_task: str
+    canonical_model: Path | None
+    performance_canonical_model: Path | None
     performance_tasks: tuple[str, ...]
     parked_qpos: dict[str, tuple[float, ...]]
     tasks: tuple[TaskAsset, ...]
@@ -223,6 +233,9 @@ def _parse_catalog(raw: dict[str, Any], path: Path) -> AssetCatalog:
                 kind=item["kind"],
                 roles=frozenset(item.get("roles", ())),
                 normalized_model=_resolve(base, item["normalized_model"]),
+                performance_model=_resolve(
+                    base, item.get("performance_normalized_model", item["normalized_model"])
+                ),
                 sealed_model=_resolve(base, item["sealed_model"]),
                 objects=objects,
             )
@@ -235,6 +248,14 @@ def _parse_catalog(raw: dict[str, Any], path: Path) -> AssetCatalog:
         nconmax=384,
         njmax=1536,
         canonical_task=raw["canonical_task"],
+        canonical_model=(
+            _resolve(base, raw["canonical_model"]) if "canonical_model" in raw else None
+        ),
+        performance_canonical_model=(
+            _resolve(base, raw["performance_canonical_model"])
+            if "performance_canonical_model" in raw
+            else None
+        ),
         performance_tasks=performance_tasks,
         parked_qpos={name: tuple(values) for name, values in raw["parked_qpos"].items()},
         tasks=tuple(tasks),
@@ -275,6 +296,7 @@ def _parse_catalog(raw: dict[str, Any], path: Path) -> AssetCatalog:
             if previous != obj.normalized_root:
                 raise ValueError(f"object slot {obj.slot!r} changes its normalized root")
             slot_joints.update(obj.normalized_joints)
+    slot_joints.update(root.removesuffix("_root") + "_hinge" for root in slot_roots.values())
     if slot_joints != set(catalog.parked_qpos):
         missing = sorted(slot_joints - set(catalog.parked_qpos))
         extra = sorted(set(catalog.parked_qpos) - slot_joints)
@@ -286,6 +308,9 @@ def _parse_catalog(raw: dict[str, Any], path: Path) -> AssetCatalog:
 
 def _load_catalog(path: Path) -> AssetCatalog:
     catalog = _parse_catalog(json.loads(path.read_text()), path)
+    for path in (catalog.canonical_model, catalog.performance_canonical_model):
+        if path is not None and not path.is_file():
+            raise ValueError(f"canonical layout XML does not exist: {path}")
     for task in catalog.tasks:
         if not task.normalized_model.is_file() or not task.sealed_model.is_file():
             raise ValueError(f"task {task.task_id!r} is missing normalized or sealed XML")
@@ -299,8 +324,7 @@ def catalog() -> AssetCatalog:
     value = os.environ.get("UNISIM_MJWARP_REAL_ASSET_CATALOG")
     if not value:
         pytest.skip(
-            "real ARCTIC/OakInk2 acceptance requires UNISIM_MJWARP_REAL_ASSET_CATALOG; "
-            "the local bench has only the two rigid TACO/OakInk2 scenes"
+            "real ARCTIC/OakInk2 acceptance requires UNISIM_MJWARP_REAL_ASSET_CATALOG"
         )
     return _load_catalog(Path(value).resolve())
 
@@ -327,7 +351,7 @@ def _validate_catalog_models(catalog: AssetCatalog) -> None:
     for task in catalog.tasks:
         normalized = mujoco.MjModel.from_xml_path(str(task.normalized_model))
         sealed = mujoco.MjModel.from_xml_path(str(task.sealed_model))
-        if int(normalized.ngeom) > int(canonical.ngeom):
+        if catalog.canonical_model is None and int(normalized.ngeom) > int(canonical.ngeom):
             raise ValueError("canonical_task must have the maximum normalized ngeom")
         if task.task_id == catalog.canonical_task:
             continue
@@ -360,15 +384,19 @@ def _make_backend(
     )
 
 
-def _pooled_backend(catalog: AssetCatalog, task: TaskAsset, num_envs: int = 1) -> MjwarpBackend:
+def _pooled_backend(catalog: AssetCatalog, task: TaskAsset, num_envs: int = 2) -> MjwarpBackend:
     tasks = _ordered_tasks(catalog)
     target = next(index for index, item in enumerate(tasks) if item.task_id == task.task_id)
+    paths = [item.normalized_model for item in tasks]
+    if catalog.canonical_model is not None:
+        paths.insert(0, catalog.canonical_model)
+        target += 1
     plan = FixedVariantPlan(
         assignment=np.full(num_envs, target, dtype=np.int32),
-        variants=tuple(ModelSourceDescriptor(str(item.normalized_model)) for item in tasks),
+        variants=tuple(ModelSourceDescriptor(str(path)) for path in paths),
         layout=FixedVariantLayout.UNIFORM_PUBLIC_LAYOUT,
     )
-    return _make_backend(catalog, tasks[0].normalized_model, num_envs, plan)
+    return _make_backend(catalog, paths[0], num_envs, plan)
 
 
 def _joint_id(model: Any, name: str) -> int:
@@ -379,14 +407,14 @@ def _joint_id(model: Any, name: str) -> int:
 
 
 def _joint_qpos_width(model: Any, joint: int) -> int:
-    return {mujoco.mjtJoint.mjJNT_FREE: 7, mujoco.mjtJoint.mjJNT_BALL: 4}.get(
-        model.jnt_type[joint], 1
+    return {int(mujoco.mjtJoint.mjJNT_FREE): 7, int(mujoco.mjtJoint.mjJNT_BALL): 4}.get(
+        int(model.jnt_type[joint]), 1
     )
 
 
 def _joint_qvel_width(model: Any, joint: int) -> int:
-    return {mujoco.mjtJoint.mjJNT_FREE: 6, mujoco.mjtJoint.mjJNT_BALL: 3}.get(
-        model.jnt_type[joint], 1
+    return {int(mujoco.mjtJoint.mjJNT_FREE): 6, int(mujoco.mjtJoint.mjJNT_BALL): 3}.get(
+        int(model.jnt_type[joint]), 1
     )
 
 
@@ -582,6 +610,9 @@ def _rollout(
     dummy_velocity = 0.0
     dummy_contacts = 0
     object_contacts = {name: False for name in (contact_bodies or {})}
+    contact_mismatches = 0
+    max_contact_count_delta = 0
+    first_contact_mismatch = None
     for _step in range(catalog.steps):
         actual.step_tensor(actual.get_state_views(("ctrl",))["ctrl"], nsteps=1)
         expected.step_tensor(expected.get_state_views(("ctrl",))["ctrl"], nsteps=1)
@@ -594,8 +625,19 @@ def _rollout(
             for value in (actual_qpos, actual_qvel, expected_qpos, expected_qvel)
         ):
             raise AssertionError("non-finite state during real-asset rollout")
-        if int(actual._device_data.nacon.numpy()[0]) != int(expected._device_data.nacon.numpy()[0]):
-            raise AssertionError(f"contact-count mismatch at physics step {_step + 1}")
+        actual_count = int(actual._device_data.nacon.numpy()[0])
+        expected_count = int(expected._device_data.nacon.numpy()[0])
+        if actual_count != expected_count:
+            contact_mismatches += 1
+            max_contact_count_delta = max(
+                max_contact_count_delta, abs(actual_count - expected_count)
+            )
+            if first_contact_mismatch is None:
+                first_contact_mismatch = {
+                    "step": _step + 1,
+                    "pooled": actual_count,
+                    "sealed": expected_count,
+                }
         for pair in pairs:
             metric = metrics[pair.name]
             delta = np.abs(actual_qpos[pair.actual_qpos] - expected_qpos[pair.expected_qpos])
@@ -624,24 +666,31 @@ def _rollout(
             for name, bodies in contact_bodies.items():
                 object_contacts[name] |= bool(contact_body_ids & bodies)
     serialized = {
-        pair.name: {
+        name: {
             "max_qpos_delta": metric.qpos,
             "max_qvel_delta": metric.qvel,
             "reference_qpos_range": metric.reference_range,
-            "hinge": pair.hinge,
+            "hinge": next(pair.hinge for pair in pairs if pair.name == name),
         }
-        for pair, metric in metrics.items()
+        for name, metric in metrics.items()
     }
+    errors = []
+    if contact_mismatches:
+        errors.append(
+            f"contact counts differ on {contact_mismatches}/{catalog.steps} steps: "
+            f"first={first_contact_mismatch}, max_delta={max_contact_count_delta}"
+        )
     for pair in pairs:
         metric = metrics[pair.name]
         if metric.qpos > QPOS_ATOL or metric.qvel > QVEL_ATOL:
-            raise AssertionError(f"rollout mismatch for {pair.name}: {serialized[pair.name]}")
-    if dummy is not None:
-        if dummy_contacts or dummy_drift > PARKED_ATOL or dummy_velocity > PARKED_ATOL:
-            raise AssertionError(
-                f"dummy-slot violation: contacts={dummy_contacts}, drift={dummy_drift}, "
-                f"velocity={dummy_velocity}"
-            )
+            errors.append(f"rollout mismatch for {pair.name}: {serialized[pair.name]}")
+    if dummy is not None and (
+        dummy_contacts or dummy_drift > PARKED_ATOL or dummy_velocity > PARKED_ATOL
+    ):
+        errors.append(
+            f"dummy-slot violation: contacts={dummy_contacts}, drift={dummy_drift}, "
+            f"velocity={dummy_velocity}"
+        )
     return {
         "steps": catalog.steps,
         "joints": serialized,
@@ -649,6 +698,10 @@ def _rollout(
         "dummy_qpos_drift": dummy_drift,
         "dummy_qvel_max": dummy_velocity,
         "object_contacts": object_contacts,
+        "contact_mismatches": contact_mismatches,
+        "first_contact_mismatch": first_contact_mismatch,
+        "max_contact_count_delta": max_contact_count_delta,
+        "errors": errors,
     }
 
 
@@ -676,7 +729,7 @@ def test_real_noncanonical_rollout_parity(catalog: AssetCatalog) -> None:
     for role in ("parity_arctic", "parity_oakink2"):
         task = catalog.role(role)
         pooled = _pooled_backend(catalog, task)
-        sealed = _make_backend(catalog, task.sealed_model, 1)
+        sealed = _make_backend(catalog, task.sealed_model, 2)
         try:
             sealed_model = mujoco.MjModel.from_xml_path(str(task.sealed_model))
             pooled_qpos = _initial_qpos(pooled._cpu_model, sealed_model, task, catalog.parked_qpos)
@@ -696,6 +749,7 @@ def test_real_noncanonical_rollout_parity(catalog: AssetCatalog) -> None:
                 contact_bodies=contact_bodies,
             )
             _emit("parity", {"task": task.task_id, "role": role, **result})
+            assert not result["errors"], result["errors"]
             hinge_evidence.append(_assert_hinge_evidence(task, sealed_model, result))
         finally:
             sealed.close()
@@ -709,10 +763,11 @@ def test_real_noncanonical_rollout_parity(catalog: AssetCatalog) -> None:
 def test_real_superset_slots_are_inert(catalog: AssetCatalog) -> None:
     _require_cuda()
     _validate_catalog_models(catalog)
+    failures = []
     for role in ("lazy_rigid", "lazy_articulated"):
         task = catalog.role(role)
         pooled = _pooled_backend(catalog, task)
-        single = _make_backend(catalog, task.normalized_model, 1)
+        single = _make_backend(catalog, task.normalized_model, 2)
         try:
             sealed_model = mujoco.MjModel.from_xml_path(str(task.sealed_model))
             pooled_qpos = _initial_qpos(pooled._cpu_model, sealed_model, task, catalog.parked_qpos)
@@ -730,9 +785,11 @@ def test_real_superset_slots_are_inert(catalog: AssetCatalog) -> None:
                 dummy=dummy,
             )
             _emit("inert", {"task": task.task_id, "role": role, **result})
+            failures.extend(f"{task.task_id}: {error}" for error in result["errors"])
         finally:
             single.close()
             pooled.close()
+    assert not failures, failures
 
 
 def test_real_packed_dr_reset_preserves_dummy_slots(catalog: AssetCatalog) -> None:
@@ -754,7 +811,8 @@ def test_real_packed_dr_reset_preserves_dummy_slots(catalog: AssetCatalog) -> No
                 [body for body in range(int(model.nbody)) if body not in dummy.bodies],
                 dtype=np.int64,
             )
-            transaction = backend.bind_packed_reset(validation="strict")
+            transaction = backend.bind_packed_reset()
+            transaction.validation = "strict"
             device = backend.get_state_views(("qpos",))["qpos"].device
             rows = torch.tensor([0], dtype=torch.int64, device=device)
             default_qpos = torch.as_tensor(qpos, dtype=torch.float32, device=device)
@@ -835,7 +893,7 @@ def _performance_worker(catalog: AssetCatalog, mode: str) -> dict[str, Any]:
     baseline_mib = _process_mib()
     canonical = catalog.task(catalog.canonical_task)
     if mode == "single":
-        backend = _make_backend(catalog, canonical.normalized_model, 2048)
+        backend = _make_backend(catalog, canonical.performance_model, 2048)
         initial_tasks = [canonical]
     elif mode == "superset":
         initial_tasks = [catalog.task(task_id) for task_id in catalog.performance_tasks]
@@ -844,9 +902,11 @@ def _performance_worker(catalog: AssetCatalog, mode: str) -> dict[str, Any]:
             *(task for task in initial_tasks if task.task_id != canonical.task_id),
         )
         performance_assignment = np.arange(2048, dtype=np.int32) % len(initial_tasks)
+        offset = int(catalog.performance_canonical_model is not None)
         assignment = np.asarray(
             [
-                next(
+                offset
+                + next(
                     i
                     for i, task in enumerate(tasks)
                     if task.task_id == initial_tasks[group_index].task_id
@@ -855,12 +915,15 @@ def _performance_worker(catalog: AssetCatalog, mode: str) -> dict[str, Any]:
             ],
             dtype=np.int32,
         )
+        paths = [task.performance_model for task in tasks]
+        if catalog.performance_canonical_model is not None:
+            paths.insert(0, catalog.performance_canonical_model)
         plan = FixedVariantPlan(
             assignment=assignment,
-            variants=tuple(ModelSourceDescriptor(str(task.normalized_model)) for task in tasks),
+            variants=tuple(ModelSourceDescriptor(str(path)) for path in paths),
             layout=FixedVariantLayout.UNIFORM_PUBLIC_LAYOUT,
         )
-        backend = _make_backend(catalog, tasks[0].normalized_model, 2048, plan)
+        backend = _make_backend(catalog, paths[0], 2048, plan)
     else:
         raise ValueError(mode)
     try:

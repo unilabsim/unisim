@@ -119,6 +119,7 @@ def _write_joint_variant(
         joint_range = "-0.4 0.5"
         stiffness, springref = "2.0", "0.1"
         solref, solimp = "0.02 1.5", "0.8 0.9 0.95 0.001 0.5"
+        solimpfriction = "0.9 0.95 0.001 0.5 2"
         damping, armature, frictionloss = "0.2", "0.01", "0.05"
         gravcomp = ("0.1", "0.2")
     else:
@@ -126,6 +127,7 @@ def _write_joint_variant(
         joint_range = "-0.2 0.7"
         stiffness, springref = "3.0", "-0.1"
         solref, solimp = "0.04 1.2", "0.85 0.95 0.9 0.002 2"
+        solimpfriction = "0.95 0.999 0.002 0.5 2"
         damping, armature, frictionloss = "0.3", "0.02", "0.08"
         gravcomp = ("0.3", "0.4")
     path.write_text(
@@ -141,7 +143,8 @@ def _write_joint_variant(
                 <joint name="flap_hinge" type="hinge" axis="{axis}" pos="{anchor}"
                        limited="{str(limited).lower()}" range="{joint_range}"
                        stiffness="{stiffness}" springref="{springref}"
-                       solreflimit="{solref}" solimplimit="{solimp}" damping="{damping}"
+                       solreflimit="{solref}" solimplimit="{solimp}"
+                       solimpfriction="{solimpfriction}" damping="{damping}"
                        armature="{armature}" frictionloss="{frictionloss}"/>
                 <geom name="flap_collision" type="box" size="0.04 0.02 0.01"
                       pos="0.05 0 0" mass="0.2"/>

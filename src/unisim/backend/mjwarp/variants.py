@@ -48,6 +48,7 @@ _DOF_FIELD_NAMES = (
     "dof_armature",
     "dof_damping",
     "dof_frictionloss",
+    "dof_solimp",
     "dof_invweight0",
 )
 _QPOS_FIELD_NAMES = ("qpos_spring",)
