@@ -119,6 +119,7 @@ def test_disabling_backend_graphs_retires_every_graph_handle() -> None:
     backend = MjwarpBackend.__new__(MjwarpBackend)
     handles = {
         "_step_graph": object(),
+        "_step_skip_sensor_graph": object(),
         "_forward_graph": object(),
         "_reset_graph": object(),
         "_reset_scratch_reset_graph": object(),

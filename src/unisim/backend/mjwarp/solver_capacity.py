@@ -93,6 +93,7 @@ class SolverCapacityMonitor:
         self.overflow = wp.zeros(data.nworld, dtype=wp.int32, device=data.qpos.device)
         self.nacon = wp.zeros(data.nworld, dtype=wp.int32, device=data.qpos.device)
         self._overflow_storage, self._overflow_host = self._pinned(data.overflow)
+        self._current_overflow_storage, self._current_overflow_host = self._pinned(data.overflow)
         self._nacon_storage, self._nacon_host = self._pinned(self.nacon)
         self._nefc_storage, self._nefc_host = self._pinned(data.nefc)
         self._total_storage, self._total_host = self._pinned(data.nacon)
@@ -164,30 +165,35 @@ class SolverCapacityMonitor:
             wp.copy(self._overflow_storage, self.overflow)
 
     def snapshot(self) -> dict[str, Any]:
-        """Synchronously return current per-world occupancy and configured limits."""
+        """Synchronously return current occupancy, native overflow bits, and limits."""
         self.launch_occupancy()
         wp.copy(self._nacon_storage, self.nacon)
         wp.copy(self._nefc_storage, self.data.nefc)
         wp.copy(self._total_storage, self.data.nacon)
+        wp.copy(self._current_overflow_storage, self.data.overflow)
         wp.synchronize_device()
         return {
             "nacon": self._nacon_host.copy(),
             "nefc": self._nefc_host.copy(),
             "nacon_total": int(self._total_host[0]),
+            "overflow": self._current_overflow_host.copy(),
             "nconmax": self.nconmax,
             "njmax": self.njmax,
             "naconmax": self.data.naconmax,
         }
 
     def raise_for_overflow(self, overflow_type: Any, *, synchronized: bool = False) -> None:
-        """Publish a pending check and raise detailed diagnostics on the failure path."""
+        """Publish a pending check and raise detailed diagnostics for capacity bits."""
         if not self.pending:
             return
         if not synchronized:
             self.download_overflow()
             wp.synchronize_device()
         self.pending = False
-        failed = np.flatnonzero(self._overflow_host)
+        iteration_mask = int(overflow_type.ITERATIONS) | int(overflow_type.LS_ITERATIONS)
+        capacity_mask = int(overflow_type.ALL) & ~iteration_mask
+        capacity = self._overflow_host & capacity_mask
+        failed = np.flatnonzero(capacity)
         if not failed.size:
             self.overflow.zero_()
             return
@@ -197,10 +203,16 @@ class SolverCapacityMonitor:
         wp.copy(self._total_storage, self.data.nacon)
         wp.synchronize_device()
         env = int(failed[0])
-        bits = int(self._overflow_host[env])
+        bits = int(capacity[env])
         names = _overflow_names(bits, overflow_type)
+        iteration_bits = int(self._overflow_host[env]) & iteration_mask
+        iteration_diagnostic = ""
+        if iteration_bits:
+            iteration_names = _overflow_names(iteration_bits, overflow_type)
+            iteration_diagnostic = f"iteration_limits={iteration_names}({iteration_bits}), "
         raise MjwarpCapacityError(
             f"mjwarp solver overflow: env={env}, overflow={names}({bits}), "
+            f"{iteration_diagnostic}"
             f"nacon={int(self._nacon_host[env])}, nconmax={self.nconmax}, "
             f"nacon_total={int(self._total_host[0])}, naconmax={self.data.naconmax}, "
             f"nefc={int(self._nefc_host[env])}, njmax={self.njmax}; "

@@ -4,7 +4,7 @@
 
 ## 哪些内容随 `nworld` 增长
 
-MJWarp 在构造期间分配持久的 `Model` 与 `Data` 数组。状态、接触存储、约束行、稀疏 Jacobian 非零项以及扩展后的逐 world 模型字段都随 world 数增长。在 MuJoCo-Warp 4.0 中，`nconmax` 是逐 world 的分配倍率：接触记录位于一个全局异构数组，其容量为 `naconmax = nworld * nconmax`，因此只要整批总量未超限，单个 world 可以使用超过 `nconmax` 的记录。`njmax` 则预留逐 world 的约束行硬上限。两者都不是当前占用量。Fixed variants 还会把 variant 字段扩展为每个 world 一行，但不会为每个 task 保留一张完整的设备模型。
+MJWarp 在构造期间分配持久的 `Model` 与 `Data` 数组。状态、接触存储、约束行、稀疏 Jacobian 非零项以及扩展后的逐 world 模型字段都随 world 数增长。在 MuJoCo-Warp 4.1 中，`nconmax` 是逐 world 的分配倍率：接触记录位于一个全局异构数组，其容量为 `naconmax = nworld * nconmax`，因此只要整批总量未超限，单个 world 可以使用超过 `nconmax` 的记录。`njmax` 则预留逐 world 的约束行硬上限。两者都不是当前占用量。Fixed variants 还会把 variant 字段扩展为每个 world 一行，但不会为每个 task 保留一张完整的设备模型。
 
 最大分配项不一定是 mesh 资产。在实测的真实 H2R 场景中，当 world 数为 2048、`njmax=1536`、每个 world 有 33,892 个 Jacobian 非零项时，稀疏 `efc.J` 与 `efc.J_colind` 数组分别占用 264.78 MiB。两者合计 529.56 MiB，占 1033.5 MiB 持久 `Data` 分配的大部分。Variant 模型行比对应单模型多占 32.0 MiB。
 
@@ -26,9 +26,9 @@ CUDA graph 捕获还会形成独立的进程级、与图关联的分配器高水
 
 ## 求解器占用与溢出
 
-`get_solver_occupancy_views()` 在 CUDA 上根据 `contact.worldid` 重新计算每个 world 已存储的接触数，返回 live `nacon`、`nefc` 与原生整批 `nacon_total` 视图，以及 `nconmax`、`njmax`、`naconmax`；该调用不做 host 读取。`get_solver_occupancy()` 在显式同步边界返回相同字段的独立 NumPy 快照。正常步进时，`nacon_total` 等于逐 world `nacon` 之和；接触存储溢出后，原生计数与已存储记录可能被截断，因此应依据溢出诊断，不能把这些计数当作未截断的尝试接触数。
+`get_solver_occupancy_views()` 在 CUDA 上根据 `contact.worldid` 重新计算每个 world 已存储的接触数，返回 live `nacon`、`nefc`、原生整批 `nacon_total` 与原生逐 world `overflow` 视图，以及 `nconmax`、`njmax`、`naconmax`；该调用不做 host 读取。`get_solver_occupancy()` 在显式同步边界返回相同字段的独立 NumPy 快照。正常步进时，`nacon_total` 等于逐 world `nacon` 之和；接触存储溢出后，原生计数与已存储记录可能被截断，因此应依据溢出诊断，不能把这些计数当作未截断的尝试接触数。
 
-设置 `overflow_check_interval=N` 后，每 N 个公共控制步快照一次原生 `Data.overflow` 位与占用。默认 0 不增加 kernel、传输、host transition 或同步。Host step 在已有屏障发布检查；tensor stepping 保持异步，并在阻塞 host 的 `completion.wait_before_read()` 或显式 `flush_tensor_validation()` 中发布。错误包含首个溢出 environment、全部置位 overflow 类型、逐 world 接触/约束计数与配置容量，以及全局接触分配。设备端计数器使同一 N 步调度在 external CUDA graph 内同样有效；仍需按现有捕获契约回放 host transition。
+设置 `overflow_check_interval=N` 后，每 N 个公共控制步快照一次原生 `Data.overflow` 位与占用。默认 0 不增加 kernel、传输、host transition 或同步。只有容量位（`OverflowType.ALL & ~(ITERATIONS | LS_ITERATIONS)`）会抛出 `MjwarpCapacityError` 并使后端 fault。求解器迭代上限位仍可通过 occupancy 的 `overflow` 字段观察，不会中断步进；与原生字段一样，达到上限后这些位可能保持置位。Host step 在已有屏障发布检查；tensor stepping 保持异步，并在阻塞 host 的 `completion.wait_before_read()` 或显式 `flush_tensor_validation()` 中发布。容量错误包含首个溢出 environment、分别解码的容量位与任何迭代上限位、逐 world 接触/约束计数与配置容量，以及全局接触分配。设备端计数器使同一 N 步调度在 external CUDA graph 内同样有效；仍需按现有捕获契约回放 host transition。
 
 ### 2048-world 验收实测
 

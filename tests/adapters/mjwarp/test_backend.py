@@ -49,6 +49,7 @@ def _make_backend(
     add_body_sensors: bool = False,
     num_envs: int = 2,
     validate_tensor_finite: bool = True,
+    skip_intermediate_sensors: bool = True,
 ) -> MjwarpBackend:
     warp.init()
     if not bool(warp.get_device().is_cuda):
@@ -62,6 +63,7 @@ def _make_backend(
         base_name=base_name,
         add_body_sensors=add_body_sensors,
         validate_tensor_finite=validate_tensor_finite,
+        skip_intermediate_sensors=skip_intermediate_sensors,
     )
 
 
@@ -515,6 +517,11 @@ def test_mjwarp_device_tensor_lifecycle_matches_host_path(tmp_path: Path) -> Non
 def test_mjwarp_validate_tensor_finite_option_rejects_non_bool(tmp_path: Path) -> None:
     with pytest.raises(TypeError, match="validate_tensor_finite must be bool"):
         _make_backend(tmp_path, validate_tensor_finite=0)  # type: ignore[arg-type]
+
+
+def test_mjwarp_skip_intermediate_sensors_option_rejects_non_bool(tmp_path: Path) -> None:
+    with pytest.raises(TypeError, match="skip_intermediate_sensors must be bool"):
+        _make_backend(tmp_path, skip_intermediate_sensors=0)  # type: ignore[arg-type]
 
 
 def test_mjwarp_step_tensor_finite_check_can_be_owned_by_caller(tmp_path: Path) -> None:

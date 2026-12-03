@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-pytest.importorskip("mujoco_warp")
+mujoco_warp = pytest.importorskip("mujoco_warp")
 warp = pytest.importorskip("warp")
 torch = pytest.importorskip("torch")
 
@@ -98,6 +98,7 @@ def test_normal_occupancy_exposes_each_world_and_limits(tmp_path: Path) -> None:
             "nacon",
             "nefc",
             "nacon_total",
+            "overflow",
             "nconmax",
             "njmax",
             "naconmax",
@@ -115,8 +116,10 @@ def test_normal_occupancy_exposes_each_world_and_limits(tmp_path: Path) -> None:
         assert views["nacon"].is_cuda
         assert views["nefc"].is_cuda
         assert views["nacon_total"].is_cuda
+        assert views["overflow"].is_cuda
         np.testing.assert_array_equal(views["nacon"].cpu().numpy(), occupancy["nacon"])
         np.testing.assert_array_equal(views["nefc"].cpu().numpy(), occupancy["nefc"])
+        np.testing.assert_array_equal(views["overflow"].cpu().numpy(), occupancy["overflow"])
         assert views["nconmax"] == 16
         assert views["njmax"] == 64
         assert views["naconmax"] == 32
@@ -227,5 +230,73 @@ def test_flush_publishes_scheduled_tensor_overflow(tmp_path: Path) -> None:
         backend.step_tensor(torch.zeros((1, 0), dtype=torch.float32, device="cuda"))
         with pytest.raises(MjwarpCapacityError, match="env=0.*BROADPHASE"):
             backend.flush_tensor_validation()
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("execution", ["eager", "backend_graph", "external_graph"])
+@pytest.mark.parametrize("capacity_overflow", [False, True], ids=["iterations", "capacity"])
+def test_overflow_classification_across_execution_paths(
+    tmp_path: Path, execution: str, capacity_overflow: bool
+) -> None:
+    backend = _backend(tmp_path, num_envs=2)
+    graph = None
+    capture = None
+    ctrl = torch.zeros((2, 0), dtype=torch.float32, device="cuda")
+    try:
+        if execution == "backend_graph" and not backend._cuda_graph_enabled:
+            pytest.skip("backend CUDA graphs are unavailable")
+        if execution == "external_graph":
+            for _ in range(2):
+                backend.step_tensor(ctrl)["completion"].wait_before_read()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                with backend.torch_graph_capture_scope() as capture:
+                    backend.step_tensor(ctrl)
+
+        iteration_bits = int(
+            mujoco_warp.OverflowType.ITERATIONS | mujoco_warp.OverflowType.LS_ITERATIONS
+        )
+        bits = (
+            int(mujoco_warp.OverflowType.BROADPHASE) | iteration_bits
+            if capacity_overflow
+            else iteration_bits
+        )
+        backend._stable_tensor_field_view("overflow").fill_(bits)
+
+        def publish_check() -> None:
+            if execution == "eager":
+                backend._host_step(np.zeros((2, 0), dtype=np.float32))
+            elif execution == "backend_graph":
+                backend.step_tensor(ctrl)["completion"].wait_before_read()
+            else:
+                assert graph is not None and capture is not None
+                graph.replay()
+                capture.replay_host_transitions()
+                backend.flush_tensor_validation()
+
+        if capacity_overflow:
+            with pytest.raises(MjwarpCapacityError) as caught:
+                publish_check()
+            message = str(caught.value)
+            assert "env=0" in message
+            assert "overflow=BROADPHASE" in message
+            assert "iteration_limits=ITERATIONS|LS_ITERATIONS" in message
+            assert "nacon=" in message
+            assert "nconmax=16" in message
+            assert "nacon_total=" in message
+            assert "naconmax=32" in message
+            assert "nefc=" in message
+            assert "njmax=64" in message
+            assert backend._entity_faulted
+        else:
+            publish_check()
+            publish_check()
+            assert not backend._entity_faulted
+            occupancy = backend.get_solver_occupancy()
+            np.testing.assert_array_equal(
+                occupancy["overflow"] & iteration_bits,
+                np.full(2, iteration_bits, dtype=np.int32),
+            )
     finally:
         backend.close()

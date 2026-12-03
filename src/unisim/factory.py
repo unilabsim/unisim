@@ -178,6 +178,11 @@ def _create_backend(
         mjwarp_defer_tensor_validation, bool
     ):
         raise TypeError("mjwarp_defer_tensor_validation must be bool or None")
+    mjwarp_skip_intermediate_sensors = kwargs.pop("mjwarp_skip_intermediate_sensors", None)
+    if mjwarp_skip_intermediate_sensors is not None and not isinstance(
+        mjwarp_skip_intermediate_sensors, bool
+    ):
+        raise TypeError("mjwarp_skip_intermediate_sensors must be bool or None")
     newton_device = kwargs.pop("newton_device", None)
     newton_nconmax = kwargs.pop("newton_nconmax", None)
     newton_njmax = kwargs.pop("newton_njmax", None)
@@ -342,6 +347,8 @@ def _create_backend(
             kwargs["validate_tensor_finite"] = mjwarp_validate_tensor_finite
         if mjwarp_defer_tensor_validation is not None:
             kwargs["defer_tensor_validation"] = mjwarp_defer_tensor_validation
+        if mjwarp_skip_intermediate_sensors is not None:
+            kwargs["skip_intermediate_sensors"] = mjwarp_skip_intermediate_sensors
         return MjwarpBackend(cast(SceneCfg, scene), num_envs, sim_dt, **kwargs)
     if backend_type == "newton":
         from .backend.newton.backend import NewtonBackend
