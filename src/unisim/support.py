@@ -320,7 +320,8 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
         declare(
             "tensor.floating_root_servo",
             exact,
-            "Host per-substep floating-root SE(3) servo with persistent targets and reset gains",
+            "Worker-native per-substep floating-root SE(3) servo with persistent targets "
+            "and reset gains",
         )
         declare("tensor.selected_reset", exact, "MuJoCo selected-row tensor reset")
         declare(

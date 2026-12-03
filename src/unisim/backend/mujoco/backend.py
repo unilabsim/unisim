@@ -690,6 +690,7 @@ class MuJoCoBackend(SimBackend):
 
     _fixed_variant_build: _FixedVariantBuild | None = None
     _floating_root_servos: dict[str, FloatingRootServo] = {}
+    _native_floating_root_servos: dict[str, mjbatch.FloatingRootServo] = {}
     _servo_body_ipos: np.ndarray | None = None
 
     def __init__(
@@ -782,6 +783,7 @@ class MuJoCoBackend(SimBackend):
     ):
         require_scene_composition_support(scene, "mujoco")
         self._floating_root_servos: dict[str, FloatingRootServo] = {}
+        self._native_floating_root_servos: dict[str, mjbatch.FloatingRootServo] = {}
         self._servo_body_ipos: np.ndarray | None = None
         if not isinstance(refresh_pre_step_body_state, bool):
             raise TypeError("refresh_pre_step_body_state must be bool")
@@ -1652,6 +1654,9 @@ class MuJoCoBackend(SimBackend):
         self._host_bridge_plans.clear()
         for plan in plans:
             plan.close()
+        # Native servo handles keep their batch alive; drop them first.
+        self._native_floating_root_servos.clear()
+        self._servo_body_ipos = None
         self._pool = None
         self._entity_closed = True
         self.cleanup_scene_assets()
@@ -1792,7 +1797,11 @@ class MuJoCoBackend(SimBackend):
         # Staging parity: the wrench and warmstart reach the sim unrounded.
         self._xfrc_view = batch.bind("xfrc_applied")
         if self._floating_root_servos:
+            # Keep body_ipos expanded per simulation so the native servos move
+            # their torque from the root origin to each simulation's own COM.
             self._servo_body_ipos = batch.expand("body_ipos")
+            for servo in self._floating_root_servos.values():
+                self._declare_native_floating_root_servo(batch, servo)
         self._warm_view = batch.bind("qacc_warmstart")
         # sensordata carries the same native-binding requirement (the substep
         # copyout and refresh_sensor_ranges write the bound view), so public
@@ -2980,7 +2989,29 @@ class MuJoCoBackend(SimBackend):
         )
         if self._pool is not None:
             self._servo_body_ipos = self._pool.expand("body_ipos")
+            self._declare_native_floating_root_servo(self._pool, servo)
         self._floating_root_servos[config.body_name] = servo
+
+    def _declare_native_floating_root_servo(
+        self, batch: mjbatch.Batch, servo: FloatingRootServo
+    ) -> None:
+        # mjbatch 0.3.4 evaluates the declared servo in its workers before
+        # every substep (#587), so nsteps=k stays one batch dispatch with no
+        # Python callback and no integrator restriction.  The NumPy
+        # FloatingRootServo stays the owner of the host-side state (validation,
+        # selected-row writes, reset randomization, wrench readback) and the
+        # reference control law; its gains and target are mirrored into the
+        # native views on every write.
+        native = batch.floating_root_servo(
+            body=servo.body_id,
+            qpos=servo.qpos_indices,
+            qvel=servo.qvel_indices,
+            max_force=servo.config.max_force,
+            max_torque=servo.config.max_torque,
+        )
+        native.gains[:] = servo.gains
+        native.target[:] = servo.target
+        self._native_floating_root_servos[servo.body_name] = native
 
     def _floating_root_servo(self, body_name: str) -> FloatingRootServo:
         try:
@@ -2994,6 +3025,9 @@ class MuJoCoBackend(SimBackend):
         servo = self._floating_root_servo(body_name)
         rows = selected_servo_rows(env_ids, self._num_envs)
         servo.set_target(rows, pose)
+        native = self._native_floating_root_servos.get(body_name)
+        if native is not None:
+            native.target[rows] = servo.target[rows]
 
     def set_floating_root_servo_gains(
         self,
@@ -3017,6 +3051,9 @@ class MuJoCoBackend(SimBackend):
         if not values:
             raise ValueError("floating-root servo gain write requires at least one gain")
         servo.set_gains(rows, values)
+        native = self._native_floating_root_servos.get(body_name)
+        if native is not None:
+            native.gains[rows] = servo.gains[rows]
 
     def get_floating_root_servo_gains(self, body_name: str) -> FloatingRootServoGainBatch:
         return self._floating_root_servo(body_name).gain_batch()
@@ -3027,21 +3064,18 @@ class MuJoCoBackend(SimBackend):
     def _randomize_floating_root_servos(self, rows: np.ndarray) -> None:
         for servo in self._floating_root_servos.values():
             servo.randomize(rows)
+            native = self._native_floating_root_servos.get(servo.body_name)
+            if native is not None:
+                native.gains[rows] = servo.gains[rows]
 
-    def _apply_floating_root_servos(self, xfrc: np.ndarray) -> None:
-        if not self._floating_root_servos:
-            return
-        if self._servo_body_ipos is None:
-            raise RuntimeError(
-                "floating-root servo stepping requires a materialized MuJoCo backend"
-            )
-        wrenches = xfrc.reshape(self._num_envs, self._model.nbody, 6)
-        for servo in self._floating_root_servos.values():
-            _, _, force, torque_world = servo.evaluate(
-                self._qpos_view, self._qvel_view, self._servo_body_ipos
-            )
-            wrenches[:, servo.body_id, 0:3] += force
-            wrenches[:, servo.body_id, 3:6] += torque_world
+    def _sync_floating_root_servo_wrenches(self) -> None:
+        """Publish the last substep's native servo wrenches for readback."""
+        for body_name, servo in self._floating_root_servos.items():
+            native = self._native_floating_root_servos.get(body_name)
+            if native is None:
+                continue
+            servo.applied_force[:] = native.force
+            servo.applied_torque[:] = native.torque
 
     def _step_native(self, ctrl: np.ndarray, nsteps: int = 1) -> dict | None:
         """Step all envs with a constant control (zero-order hold).
@@ -3049,9 +3083,10 @@ class MuJoCoBackend(SimBackend):
         ``ctrl`` and ``xfrc_applied`` persist across the ``nsteps`` substeps
         inside the batch (mj_step never clears them), which is numerically
         identical to broadcasting the same trajectory the whole way through.
+        Declared floating-root servos run natively inside the same dispatch.
         """
         self._require_entity_healthy()
-        if self._pre_step_control_fn is not None or self._floating_root_servos:
+        if self._pre_step_control_fn is not None:
             return self._step_with_pre_step_control(ctrl, nsteps)
 
         t0 = time.perf_counter()
@@ -3064,6 +3099,7 @@ class MuJoCoBackend(SimBackend):
         t0 = time.perf_counter()
         self._pool.step(nstep=nsteps)  # type: ignore[union-attr]
         self._sync_sensor_mirror()
+        self._sync_floating_root_servo_wrenches()
         physics_ms = (time.perf_counter() - t0) * 1000.0
         self._pending_xfrc_applied.fill(0.0)
         self._tracked_body_state_dirty.fill(bool(self._tracked_sensor_slices))
@@ -3081,22 +3117,20 @@ class MuJoCoBackend(SimBackend):
     ) -> dict[str, dict[str, float]]:
         # The upstream pre-step control hook recomputes the Manager-Based
         # action before every substep through mjbatch's per-substep Python
-        # callback. Declared servos share this fallback because mjbatch 0.3.3
-        # has no native fixed servo program (#587); the NumPy implementation
-        # remains the reference. Joint state comes from the callback's state
-        # rows. Only a host callback may read tracked world-frame sensors;
-        # declared servos read qpos/qvel and do not need split-substep sensor
-        # copyout, so their nsteps retain one batch dispatch. xfrc_applied is
-        # recomposed and written absolutely before every substep as the sum of
-        # the staged interval wrench, the callback's
-        # dynamic wrench, and any declared floating-root servo wrench.
+        # callback (#1259 M1b). Only host callbacks pass through here:
+        # declared floating-root servos run natively in the executor's
+        # workers (#587), after the callback and from the state it left, so
+        # they are not applied in this callback. Joint state comes from the
+        # callback's state rows, and the tracked world-frame sensor views are
+        # refreshed by the executor's split-substep copyout at every substep
+        # boundary (including substep 0) at memcpy cost. xfrc_applied is
+        # recomposed and written absolutely before every substep as the sum
+        # of the staged interval wrench and the callback's dynamic wrench.
         set_ctrl_ms = 0.0
         refresh_cache_ms = 0.0
         layout = self._state_layout
         sensor_copyout = (
-            self._tracked_sensor_copyout_range
-            if self._pre_step_control_fn is not None and self._refresh_pre_step_body_state
-            else None
+            self._tracked_sensor_copyout_range if self._refresh_pre_step_body_state else None
         )
         if sensor_copyout is not None:
             self._require_euler_for_pre_step_sensor_copyout()
@@ -3134,7 +3168,6 @@ class MuJoCoBackend(SimBackend):
                         xfrc_view[:, self._resolve_push_body_torque_slice(int(body_id))] += (
                             output.torque[:, body_offset, :]
                         )
-            self._apply_floating_root_servos(xfrc_view)
             set_ctrl_ms += (time.perf_counter() - t0) * 1000.0
 
         t0 = time.perf_counter()
@@ -3157,6 +3190,7 @@ class MuJoCoBackend(SimBackend):
                         substep_sensor_copyout=sensor_copyout,
                     )
             self._sync_sensor_mirror()
+            self._sync_floating_root_servo_wrenches()
         finally:
             self._pre_step_control_active = False
             self._tracked_body_state_dirty.fill(bool(self._tracked_sensor_slices))

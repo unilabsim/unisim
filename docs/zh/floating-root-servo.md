@@ -65,7 +65,7 @@ e = Log(q^-1 * q_target)                   本体系旋转向量
 
 质心偏移使用当前根姿态和每个环境实际生效的 `body_ipos`，包括 reset 随机化结果。因此质心偏离原点时会产生物理上正确的平移—转动耦合。
 
-伺服输出与执行器 `ctrl`、`joint_f`、持久 `body_f`、pre-step callback wrench 以及区间 wrench 相加，绝不覆盖这些通道。`nsteps=k` 在每个内部子步重新计算伺服，等价于连续 k 次单子步调用。MJWarp 完全在固定地址设备 kernel 中求值，包括内部 CUDA graph 回放，不需要逐子步 host 读回或上传。未声明伺服时保留原执行路径。
+伺服输出与执行器 `ctrl`、`joint_f`、持久 `body_f`、pre-step callback wrench 以及区间 wrench 相加，绝不覆盖这些通道。`nsteps=k` 在每个内部子步重新计算伺服，等价于连续 k 次单子步调用。MuJoCo CPU 在 mjbatch 工作线程中原生求值伺服（`mjbatch-uni` 0.3.4 的 `floating_root_servo()`），每个子步一次、无 Python 回调，因此 `nsteps=k` 仍是一次批调度，且对积分器没有限制；适配器的 NumPy 实现保留为参照控制律，每次写入都会镜像到原生增益/目标视图，并在适配器测试套件中逐子步对比。MJWarp 完全在固定地址设备 kernel 中求值，包括内部 CUDA graph 回放，不需要逐子步 host 读回或上传。未声明伺服时保留原执行路径。
 
 MuJoCo CPU 当前的执行方式不同（#587）。锁定的 `mjbatch-uni==0.3.3` 只为逐子步控制提供 `Batch.step(..., callback=...)`，因此适配器对 `nsteps=k` 仍只做一次批调度，但在每个子步前通过 Python 回调执行 `FloatingRootServo.evaluate`。伺服自身不要求 body 传感器的逐子步拆分拷出，因此不受积分器限制。PyPI 与上游各分支均未提供原生固定形式浮动根伺服程序；要在工作线程中执行并完全去掉 Python 回调，必须先由上游提供对应 API。NumPy 实现仍是规范参照，`tensor.floating_root_servo=exact` 只描述语义支持，不代表原生执行方式或性能。
 

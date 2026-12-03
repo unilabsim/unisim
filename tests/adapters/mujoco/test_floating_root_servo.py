@@ -186,6 +186,77 @@ def test_matches_independent_host_pre_step_baseline_over_short_horizon(tmp_path)
         baseline.close()
 
 
+def test_native_servo_matches_numpy_reference_substep_by_substep(tmp_path) -> None:
+    # The workers evaluate the declared servo natively (#587); the adapter's
+    # NumPy FloatingRootServo stays the reference control law.  Both run from
+    # identical states with per-env gains/targets, an off-COM inertial, active
+    # force/torque limits, and a mid-run retarget, and must agree after every
+    # substep, including the last-substep wrench readback.
+    native = _backend(tmp_path, name="native.xml", num_envs=4)
+    reference = _backend(tmp_path, name="reference.xml", num_envs=4)
+    try:
+        config = FloatingRootServoConfig(
+            "root", kp_t=12.0, kd_t=3.0, kp_r=2.0, kd_r=0.4, max_force=1.5, max_torque=0.6
+        )
+        native.configure_floating_root_servo(config)
+        body_id = native.get_body_id("root")
+        ref_servo = FloatingRootServo(
+            config,
+            num_envs=4,
+            body_id=body_id,
+            qpos_indices=tuple(range(7)),
+            qvel_indices=tuple(range(6)),
+            initial_pose=reference._qpos_view[:, :7],
+            dtype=np.float64,
+        )
+        body_ipos = np.asarray(reference._pool.expand("body_ipos"))
+
+        def write(rows, gains, pose) -> None:
+            native.set_floating_root_servo_gains(
+                "root",
+                kp_t=gains[:, 0],
+                kd_t=gains[:, 1],
+                kp_r=gains[:, 2],
+                kd_r=gains[:, 3],
+                env_ids=rows,
+            )
+            ref_servo.set_gains(
+                np.asarray(rows), {name: gains[:, i] for i, name in enumerate(
+                    ("kp_t", "kd_t", "kp_r", "kd_r")
+                )}
+            )
+            native.set_floating_root_servo_target("root", pose, env_ids=rows)
+            ref_servo.set_target(np.asarray(rows), pose)
+
+        write([0, 1, 2, 3], np.tile([12.0, 3.0, 2.0, 0.4], (4, 1)), np.tile(_target(0.0), (4, 1)))
+        write([1, 3], np.array([[9.0, 2.0, 1.5, 0.3], [15.0, 4.0, 2.5, 0.5]]),
+              np.stack((_target(1.2), _target(2.5))))
+        for step in range(8):
+            if step == 4:
+                write([0, 2], np.array([[6.0, 1.0, 1.0, 0.2], [18.0, 5.0, 3.0, 0.6]]),
+                      np.stack((_target(-2.0), _target(3.0))))
+            force, _, _, torque_world = ref_servo.evaluate(
+                reference._qpos_view, reference._qvel_view, body_ipos
+            )
+            reference.apply_body_force(
+                np.array([body_id]), force[:, None, :], torque_world[:, None, :]
+            )
+            reference._host_step(np.zeros((4, 1)), nsteps=1)
+            native._host_step(np.zeros((4, 1)), nsteps=1)
+            np.testing.assert_allclose(
+                native._qpos_view, reference._qpos_view, atol=2e-12, rtol=0
+            )
+            np.testing.assert_allclose(
+                native._qvel_view, reference._qvel_view, atol=2e-12, rtol=0
+            )
+            wrench = native.get_floating_root_servo_wrench("root")
+            np.testing.assert_allclose(wrench.force, ref_servo.applied_force, atol=2e-12, rtol=0)
+            np.testing.assert_allclose(wrench.torque, ref_servo.applied_torque, atol=2e-12, rtol=0)
+    finally:
+        native.close()
+        reference.close()
+
+
 def test_nsteps_equals_repeated_single_steps_and_last_wrench(tmp_path) -> None:
     batch = _backend(tmp_path, name="batch.xml")
     single = _backend(tmp_path, name="single.xml")
