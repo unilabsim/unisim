@@ -44,6 +44,8 @@ MuJoCo factory 选项 `refresh_pre_step_body_state` 只控制上述 callback 时
 
 在 MJWarp 上，callback 循环仍在 host 执行，但每次上传后的物理子步在可用时回放已捕获的固定地址 step graph；捕获不可用或失败时保留 eager kernel launch。step 后首次张量读取发布的末态运动学/传感器刷新，以及 reset 随机化之后的派生常量刷新，在同一轮捕获中录制，并按同一规则回放。Graph 回放只是执行调度优化，不承诺与 eager 输出逐位一致：短时程 float32 比较必须说明容差，而重接触轨迹可能放大微小的执行顺序差异。
 
+当已安装的公开 `mujoco_warp.step` 接受 `skip_sensor` 关键字时，MJWarp 默认的 `skip_intermediate_sensors=True`（工厂选项为 `mjwarp_skip_intermediate_sensors`）只在非末子步跳过 sensor pass。末子步仍执行完整调用，保持 `sensordata`/`qacc` 时序。Backend graph 捕获会额外录制一张无 sensor 的 step graph，eager 执行和外部 Torch capture 则直接传递该关键字。MuJoCo-Warp 4.0.1 与 4.1.0 只在私有 `_forward` 上提供此参数，公开 `step` 并不支持；UniSim 不调用该私有入口，而是在构造时发出一次警告，并在这些运行时上保留每个子步的完整 sensor pass。将来增加任何消费中间子步 `sensordata` 的路径前，应显式设置该选项为 `False`；关闭后仍使用原有的完整 step graph 与 eager 调用。
+
 MuJoCo 控制步返回后，tracked-body getter 会在首次读取时与该步最终的 `qpos`/`qvel` 同步。getter 仅对请求中仍需同步的环境行执行主机侧 kinematics 与 velocity-sensor 重算，复用 materialize 时分配的一个 scratch `MjData`，并合并拷贝相邻的注入 sensor 块。局部 reset 和速度更新只清除受影响行的待刷新标记；callback getter 使用执行器的拷出结果，不重复执行主机侧运动学。未请求 body tracking 的环境、body 状态从未被读取的步，以及只读取广义状态的路径不支付刷新开销。用户声明的 sensors 保持原生 `mj_step` 之后的时序：contact force 等 acceleration-stage 值保留最后一个物理子步实际求解出的结果，不会被最终状态的完整 `mj_forward` 替换。
 
 MuJoCo 与 MJWarp 的 `get_sensor_names()` 按字典序返回完整的公共具名 sensor 命名空间。`get_sensor_inventory()` 为每个名称提供按逐环境数据展平的宽度以及后端中立的 `SensorDescriptor.category`：`position`、`velocity`、`acceleration`、`contact`、`force` 或 `other`。两个适配器都从编译后的 MuJoCo `sensor_type` 推导类别；acceleration、contact 与 force 类别表示最近完成子步求解的动力学量。默认的 `unknown` 类别兼容既有描述符构造和未提供分类的后端。inventory 元数据不暴露 sensordata offset，也不改变 sensor view 的时序。

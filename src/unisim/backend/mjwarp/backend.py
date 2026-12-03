@@ -10,6 +10,7 @@ transfer.
 from __future__ import annotations
 
 import gc
+import inspect
 import time
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -159,6 +160,18 @@ _RESET_SCRATCH_CAPACITY = 512
 _RESET_SCRATCH_MIN_CAPACITY = 128
 _RESET_SCRATCH_MIN_BATCH_SIZE = 8 * _RESET_SCRATCH_MIN_CAPACITY
 _RESET_SCRATCH_WORLD_FRACTION = 16
+
+
+def _public_step_supports_skip_sensor(mujoco_warp: Any) -> bool:
+    """Return whether public ``step`` accepts ``skip_sensor`` as a keyword."""
+    try:
+        parameter = inspect.signature(mujoco_warp.step).parameters.get("skip_sensor")
+    except (TypeError, ValueError):
+        return False
+    return parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
 
 
 def _expand_reset_mask(mask: Any, ndim: int) -> Any:
@@ -379,7 +392,9 @@ class MjwarpBackend(SimBackend):
     # The eager default also covers constructor-free instances (see above), so
     # their final-state, derived-constant, and contact refreshes never look for a graph.
     _cuda_graph_enabled: bool = False
+    _skip_intermediate_sensors: bool = False
     _step_graph: Any | None
+    _step_skip_sensor_graph: Any | None = None
     _forward_graph: Any | None
     _reset_graph: Any | None
     _reset_scratch_reset_graph: Any | None
@@ -419,6 +434,7 @@ class MjwarpBackend(SimBackend):
         validate_tensor_finite: bool = True,
         defer_tensor_validation: bool = False,
         overflow_check_interval: int = 0,
+        skip_intermediate_sensors: bool = True,
         **unexpected_kwargs: Any,
     ) -> None:
         self._composed_scene = None
@@ -455,6 +471,7 @@ class MjwarpBackend(SimBackend):
                 validate_tensor_finite=validate_tensor_finite,
                 defer_tensor_validation=defer_tensor_validation,
                 overflow_check_interval=overflow_check_interval,
+                skip_intermediate_sensors=skip_intermediate_sensors,
                 **unexpected_kwargs,
             )
             if self._composed_scene is not None:
@@ -480,6 +497,7 @@ class MjwarpBackend(SimBackend):
         validate_tensor_finite: bool = True,
         defer_tensor_validation: bool = False,
         overflow_check_interval: int = 0,
+        skip_intermediate_sensors: bool = True,
         **unexpected_kwargs: Any,
     ) -> None:
         self._floating_root_servos: dict[str, MjwarpFloatingRootServo] = {}
@@ -496,6 +514,11 @@ class MjwarpBackend(SimBackend):
             raise TypeError(
                 "MjwarpBackend defer_tensor_validation must be bool, got "
                 f"{type(defer_tensor_validation).__name__}"
+            )
+        if not isinstance(skip_intermediate_sensors, bool):
+            raise TypeError(
+                "MjwarpBackend skip_intermediate_sensors must be bool, got "
+                f"{type(skip_intermediate_sensors).__name__}"
             )
         if isinstance(num_envs, bool) or int(num_envs) <= 0:
             raise ValueError(f"num_envs must be a positive integer, got {num_envs!r}")
@@ -633,6 +656,17 @@ class MjwarpBackend(SimBackend):
         self._mujoco = deps.mujoco
         self._mujoco_warp = deps.mujoco_warp
         self._warp = deps.warp
+        self._skip_intermediate_sensors = (
+            skip_intermediate_sensors and _public_step_supports_skip_sensor(deps.mujoco_warp)
+        )
+        if skip_intermediate_sensors and not self._skip_intermediate_sensors:
+            warnings.warn(
+                "mjwarp skip_intermediate_sensors=True requires public "
+                "mujoco_warp.step(skip_sensor=...); this runtime does not expose it, "
+                "so every substep retains the full sensor pass",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         self._fixed_variant_plan: FixedVariantPlan | None = scene.fixed_variant_plan
         self._fixed_variant_realization: FixedVariantRealization | None = None
         if self._fixed_variant_plan is not None:
@@ -2360,6 +2394,7 @@ class MjwarpBackend(SimBackend):
     def _release_cuda_graphs(self) -> None:
         """Drop every backend-owned graph handle so none can be replayed."""
         self._step_graph = None
+        self._step_skip_sensor_graph = None
         self._forward_graph = None
         self._reset_graph = None
         self._reset_scratch_reset_graph = None
@@ -2508,6 +2543,16 @@ class MjwarpBackend(SimBackend):
                     if self._floating_root_servos:
                         self._launch_floating_root_servos()
                     self._mujoco_warp.step(self._device_model, self._device_data)
+                step_skip_sensor_capture = None
+                if self._skip_intermediate_sensors:
+                    with self._warp.ScopedCapture() as step_skip_sensor_capture:
+                        if self._floating_root_servos:
+                            self._launch_floating_root_servos()
+                        self._mujoco_warp.step(
+                            self._device_model,
+                            self._device_data,
+                            skip_sensor=True,
+                        )
                 with self._warp.ScopedCapture() as forward_capture:
                     self._mujoco_warp.forward(self._device_model, self._device_data)
                 with self._warp.ScopedCapture() as reset_capture:
@@ -2543,6 +2588,9 @@ class MjwarpBackend(SimBackend):
                             self._reset_scratch_data,
                         )
             step_graph = step_capture.graph
+            step_skip_sensor_graph = (
+                None if step_skip_sensor_capture is None else step_skip_sensor_capture.graph
+            )
             forward_graph = forward_capture.graph
             reset_graph = reset_capture.graph
             refresh_graph = refresh_capture.graph
@@ -2568,6 +2616,7 @@ class MjwarpBackend(SimBackend):
             return
 
         self._step_graph = step_graph
+        self._step_skip_sensor_graph = step_skip_sensor_graph
         self._forward_graph = forward_graph
         self._reset_graph = reset_graph
         self._refresh_graph = refresh_graph
@@ -2612,7 +2661,8 @@ class MjwarpBackend(SimBackend):
             self._servo_base_xfrc_torch.copy_(
                 self._stable_device_xfrc_view(), non_blocking=True
             )
-        for _ in range(nsteps):
+        for substep in range(nsteps):
+            skip_sensor = self._skip_intermediate_sensors and substep + 1 < nsteps
             for view in self._physics_step_tensor_views:
                 view.before_step()
             if self._floating_root_servos and not self._replay_backend_graphs:
@@ -2620,8 +2670,15 @@ class MjwarpBackend(SimBackend):
             # Under an external capture the step kernels go directly onto the
             # bridged capture stream; a nested Warp graph launch is not allowed.
             if self._replay_backend_graphs:
-                assert self._step_graph is not None
-                self._warp.capture_launch(self._step_graph)
+                graph = self._step_skip_sensor_graph if skip_sensor else self._step_graph
+                assert graph is not None
+                self._warp.capture_launch(graph)
+            elif skip_sensor:
+                self._mujoco_warp.step(
+                    self._device_model,
+                    self._device_data,
+                    skip_sensor=True,
+                )
             else:
                 self._mujoco_warp.step(self._device_model, self._device_data)
             for view in self._physics_step_tensor_views:

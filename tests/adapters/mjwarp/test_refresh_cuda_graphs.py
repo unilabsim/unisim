@@ -298,9 +298,48 @@ def test_backend_owns_one_graph_per_refresh_variant(tmp_path: Path) -> None:
             backend._forward_graph,
             backend._reset_graph,
         ]
+        if backend._step_skip_sensor_graph is not None:
+            handles.append(backend._step_skip_sensor_graph)
         assert len({id(handle) for handle in handles}) == len(handles)
     finally:
         backend.close()
+
+
+@pytest.mark.parametrize("graphs", [True, False], ids=["graph", "eager"])
+def test_intermediate_sensor_skip_preserves_final_state_bitwise(
+    tmp_path: Path, graphs: bool
+) -> None:
+    optimized = None
+    reference = None
+    try:
+        optimized, _ = _cuda_backend(tmp_path, f"sensor-skip-optimized-{graphs}")
+        if not optimized._skip_intermediate_sensors:
+            pytest.skip("installed mujoco_warp.step has no public skip_sensor keyword")
+        reference, _ = _cuda_backend(tmp_path, f"sensor-skip-reference-{graphs}")
+        reference._skip_intermediate_sensors = False
+        if graphs:
+            _require_graphs(optimized)
+            _require_graphs(reference)
+            assert optimized._step_skip_sensor_graph is not None
+        else:
+            optimized._cuda_graph_enabled = False
+            reference._cuda_graph_enabled = False
+
+        base_ctrl = torch.linspace(-0.7, 0.9, NUM_ENVS, device="cuda").reshape(-1, 1)
+        for index in range(3):
+            ctrl = base_ctrl * (index + 1)
+            for backend in (optimized, reference):
+                backend.step_tensor(ctrl, nsteps=4)["completion"].wait_before_read()
+
+        for name in ("sensordata", "qpos", "qvel", "qacc"):
+            expected = getattr(reference._device_data, name).numpy()
+            actual = getattr(optimized._device_data, name).numpy()
+            np.testing.assert_array_equal(actual, expected)
+    finally:
+        if optimized is not None:
+            optimized.close()
+        if reference is not None:
+            reference.close()
 
 
 def test_final_state_refresh_graph_matches_eager_kernels_and_cpu_forward(
