@@ -3257,6 +3257,14 @@ class MjwarpBackend(SimBackend):
             }
             for name, view in self._body_pair_contact_views.items()
         }
+        contact_wrench_before = (
+            {}
+            if self._contact_wrench_views is None
+            else {
+                field: getattr(self._contact_wrench_views, field).detach().clone()
+                for field in ("wrench_w", "count", "position_w")
+            }
+        )
         tracked_dirty = self._tracked_body_state_dirty
         authored_dirty = self._authored_sensor_state_dirty
         pending_device_xfrc = (
@@ -3287,6 +3295,11 @@ class MjwarpBackend(SimBackend):
                     view = self._body_pair_contact_views[name]
                     for field, before in fields.items():
                         getattr(view, field).index_copy_(
+                            0, rows_device, before.index_select(0, rows_device)
+                        )
+                if self._contact_wrench_views is not None:
+                    for field, before in contact_wrench_before.items():
+                        getattr(self._contact_wrench_views, field).index_copy_(
                             0, rows_device, before.index_select(0, rows_device)
                         )
                 self._publish_body_pair_contact_batches()
