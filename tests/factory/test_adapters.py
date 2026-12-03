@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 
 import unisim
@@ -189,7 +190,7 @@ def test_factory_routes_mjwarp_overflow_check_interval(tmp_path, monkeypatch):
         scene=SceneCfg(model_file=str(tmp_path / "mjwarp.xml")),
         num_envs=2,
         sim_dt=0.002,
-        mjwarp_overflow_check_interval=4,
+        mjwarp_overflow_check_interval=np.int64(4),
     )
 
     assert len(calls) == 1
@@ -201,10 +202,15 @@ def test_factory_validates_mjwarp_overflow_check_interval(tmp_path):
     from unisim.scene import SceneCfg
 
     scene = SceneCfg(model_file=str(tmp_path / "mjwarp.xml"))
-    with pytest.raises(TypeError, match="mjwarp_overflow_check_interval must be an integer"):
-        unisim.create_backend(
-            "mjwarp", scene=scene, num_envs=2, sim_dt=0.002, mjwarp_overflow_check_interval=True
-        )
+    for invalid in (True, np.bool_(False)):
+        with pytest.raises(TypeError, match="mjwarp_overflow_check_interval must be an integer"):
+            unisim.create_backend(
+                "mjwarp",
+                scene=scene,
+                num_envs=2,
+                sim_dt=0.002,
+                mjwarp_overflow_check_interval=invalid,
+            )
     with pytest.raises(ValueError, match="mjwarp_overflow_check_interval must be non-negative"):
         unisim.create_backend(
             "mjwarp", scene=scene, num_envs=2, sim_dt=0.002, mjwarp_overflow_check_interval=-1
