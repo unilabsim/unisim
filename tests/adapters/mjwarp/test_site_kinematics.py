@@ -11,6 +11,7 @@ pytest.importorskip("mujoco_warp")
 pytest.importorskip("warp")
 
 from unisim import MjwarpBackend  # noqa: E402
+from unisim.scene import SceneCfg  # noqa: E402
 
 MODEL = """<mujoco model="site-kinematics">
   <worldbody>
@@ -59,8 +60,8 @@ def _backend(qpos_rows: tuple[tuple[float, ...], ...]) -> MjwarpBackend:
         "site_xpos": torch.as_tensor(
             np.stack([data.site_xpos.copy() for data in data_rows]), dtype=torch.float32
         ),
-        "site_xmat": torch.as_tensor(
-            np.stack([data.site_xmat.copy().reshape(model.nsite, 3, 3) for data in data_rows]),
+        "site_xquat": torch.as_tensor(
+            np.stack([data.site_xquat.copy() for data in data_rows]),
             dtype=torch.float32,
         ),
         "xanchor": torch.as_tensor(
@@ -96,6 +97,48 @@ def test_site_pose_tensor_returns_selected_device_site_poses() -> None:
         (np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)),
         atol=1e-6,
     )
+
+
+def test_site_pose_tensor_reads_cuda_quaternion_fields(tmp_path) -> None:
+    warp = pytest.importorskip("warp")
+    warp.init()
+    if not torch.cuda.is_available() or not bool(warp.get_device().is_cuda):
+        pytest.skip("MJWarp site pose runtime coverage requires an active CUDA device")
+
+    model_file = tmp_path / "site-kinematics.xml"
+    model_file.write_text(MODEL, encoding="utf-8")
+    backend = MjwarpBackend(SceneCfg(model_file=str(model_file)), num_envs=1, sim_dt=0.01)
+    try:
+        result = backend.get_site_pose_tensor(("tip", "mocap_site"))
+
+        assert result.pos_w.device.type == "cuda"
+        assert result.quat_w.device.type == "cuda"
+        torch.testing.assert_close(
+            result.pos_w[:, 0],
+            torch.tensor(((2.0, 0.0, 0.0),), device=result.pos_w.device),
+            atol=1e-5,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(
+            result.pos_w[:, 1],
+            torch.tensor(((0.25, 0.0, 0.0),), device=result.pos_w.device),
+            atol=1e-5,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(
+            result.quat_w[:, 0],
+            torch.tensor(((1.0, 0.0, 0.0, 0.0),), device=result.quat_w.device),
+            atol=1e-5,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(
+            result.quat_w[:, 1],
+            torch.tensor(((1.0, 0.0, 0.0, 0.0),), device=result.quat_w.device),
+            atol=1e-5,
+            rtol=0.0,
+        )
+    finally:
+        backend.close()
 
 
 def test_site_jacobian_tensor_lazily_binds_metadata_and_preserves_dof_order() -> None:

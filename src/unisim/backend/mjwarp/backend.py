@@ -4086,74 +4086,6 @@ class MjwarpBackend(SimBackend):
         )
         self._tensor_kinematics_bound = True
 
-    @staticmethod
-    def _quaternion_from_site_matrix(matrix: Any) -> Any:
-        import torch
-
-        m00, m11, m22 = matrix[..., 0, 0], matrix[..., 1, 1], matrix[..., 2, 2]
-        q_abs = torch.sqrt(
-            torch.clamp(
-                torch.stack(
-                    (
-                        1 + m00 + m11 + m22,
-                        1 + m00 - m11 - m22,
-                        1 - m00 + m11 - m22,
-                        1 - m00 - m11 + m22,
-                    ),
-                    dim=-1,
-                ),
-                min=0.0,
-            )
-        )
-        candidates = torch.stack(
-            (
-                torch.stack(
-                    (
-                        q_abs[..., 0] ** 2,
-                        matrix[..., 2, 1] - matrix[..., 1, 2],
-                        matrix[..., 0, 2] - matrix[..., 2, 0],
-                        matrix[..., 1, 0] - matrix[..., 0, 1],
-                    ),
-                    dim=-1,
-                ),
-                torch.stack(
-                    (
-                        matrix[..., 2, 1] - matrix[..., 1, 2],
-                        q_abs[..., 1] ** 2,
-                        matrix[..., 0, 1] + matrix[..., 1, 0],
-                        matrix[..., 0, 2] + matrix[..., 2, 0],
-                    ),
-                    dim=-1,
-                ),
-                torch.stack(
-                    (
-                        matrix[..., 0, 2] - matrix[..., 2, 0],
-                        matrix[..., 0, 1] + matrix[..., 1, 0],
-                        q_abs[..., 2] ** 2,
-                        matrix[..., 1, 2] + matrix[..., 2, 1],
-                    ),
-                    dim=-1,
-                ),
-                torch.stack(
-                    (
-                        matrix[..., 1, 0] - matrix[..., 0, 1],
-                        matrix[..., 0, 2] + matrix[..., 2, 0],
-                        matrix[..., 1, 2] + matrix[..., 2, 1],
-                        q_abs[..., 3] ** 2,
-                    ),
-                    dim=-1,
-                ),
-            ),
-            dim=-2,
-        )
-        candidates = candidates / (2.0 * q_abs.clamp_min(1.0e-8)[..., :, None])
-        largest = q_abs.argmax(dim=-1)
-        quaternion = candidates.gather(
-            -2, largest[..., None, None].expand(*largest.shape, 1, 4)
-        ).squeeze(-2)
-        norm = torch.linalg.vector_norm(quaternion, dim=-1, keepdim=True).clamp_min(1.0e-8)
-        return quaternion / norm
-
     def get_site_pose_tensor(
         self, site_names: Sequence[str], device: Any | None = None
     ) -> Any:
@@ -4186,8 +4118,7 @@ class MjwarpBackend(SimBackend):
             )
             self._site_index_cache[names] = indices
         position = self._stable_tensor_field_view("site_xpos").index_select(1, indices)
-        matrix = self._stable_tensor_field_view("site_xmat").index_select(1, indices)
-        quaternion = self._quaternion_from_site_matrix(matrix)
+        quaternion = self._stable_tensor_field_view("site_xquat").index_select(1, indices)
         return SimpleNamespace(site_names=names, pos_w=position, quat_w=quaternion)
 
     def get_site_jacobian_tensor(
