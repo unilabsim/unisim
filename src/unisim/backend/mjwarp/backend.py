@@ -2827,6 +2827,7 @@ class MjwarpBackend(SimBackend):
             site_state_kinematics=True,
             physics_step_data=True,
             mask_selected_reset=True,
+            mask_selected_reset_required=bool(self._nmocap),
             mask_selected_reset_full_refresh=True,
             external_graph_capture=True,
         )

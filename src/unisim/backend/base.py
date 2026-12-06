@@ -333,6 +333,9 @@ class TensorLifecycleCapabilities:
     # Fixed-width mask reset declarations. They require the public
     # ``set_state_tensor_mask`` semantics and authoritative selected-row views.
     mask_selected_reset: bool = False
+    # Some MJWarp models with mocap bodies require state publication through
+    # the mask API, even when the caller selected rows.
+    mask_selected_reset_required: bool = False
     mask_selected_reset_full_refresh: bool = False
     # ``torch_graph_capture_scope`` support: tensor stepping and fixed-width
     # mask reset may be recorded into a Torch-owned CUDA graph. Requires a
@@ -367,6 +370,7 @@ class TensorLifecycleCapabilities:
                     self.site_state_kinematics,
                     self.physics_step_data,
                     self.mask_selected_reset,
+                    self.mask_selected_reset_required,
                     self.mask_selected_reset_full_refresh,
                     self.external_graph_capture,
                 )
@@ -473,6 +477,8 @@ class TensorLifecycleCapabilities:
             )
         if self.mask_selected_reset_full_refresh and not self.mask_selected_reset:
             raise ValueError("mask-selected full refresh requires mask-selected reset")
+        if self.mask_selected_reset_required and not self.mask_selected_reset:
+            raise ValueError("mask-selected reset requirement requires mask-selected reset")
         if self.packed_reset_mocap and not self.packed_reset:
             raise ValueError("packed reset mocap requires packed reset")
         if self.packed_reset and not self.device_reset_randomization:
