@@ -155,10 +155,10 @@ def test_ray_scene_projection_fails_closed_on_runtime_only_geometry(tmp_path: Pa
         backend.close()
 
 
-def test_ray_collision_projection_fails_closed_on_source_hfield(
+def test_ray_collision_projection_materializes_source_hfield(
     backend: MotrixBackend, tmp_path: Path
 ) -> None:
-    """Motrix hfield normalization differs from MuJoCo; do not project a mismatch."""
+    """Project source hfields through the shared MuJoCo collision helper."""
 
     model_path = tmp_path / "source-hfield.xml"
     model_path.write_text(
@@ -167,17 +167,21 @@ def test_ray_collision_projection_fails_closed_on_source_hfield(
             <hfield name='terrain' nrow='2' ncol='2' size='1 1 0.1 0.2'/>
           </asset>
           <worldbody>
-            <geom type='hfield' hfield='terrain'/>
+            <geom name='terrain_geom' type='hfield' hfield='terrain'/>
           </worldbody>
         </mujoco>""",
         encoding="utf-8",
     )
     backend._scene_model_file = str(model_path)
-    with pytest.raises(NotImplementedError, match="primitives only"):
-        backend.get_ray_collision_description()
+    description = backend.get_ray_collision_description()
+
+    assert description.geom_names == ("terrain_geom",)
+    assert description.meshes[0].asset_id == "mujoco:hfield:terrain"
+    np.testing.assert_array_equal(description.geom_mesh_ids, (0,))
+    assert description.meshes[0].indices.size > 0
 
 
-def test_ray_collision_projection_fails_closed_on_source_mesh(tmp_path: Path) -> None:
+def test_ray_collision_projection_materializes_source_mesh(tmp_path: Path) -> None:
     model_path = tmp_path / "source-mesh.xml"
     model_path.write_text(
         """<mujoco model='source-mesh'>
@@ -198,10 +202,36 @@ def test_ray_collision_projection_fails_closed_on_source_mesh(tmp_path: Path) ->
     )
     backend = MotrixBackend(SceneCfg(str(model_path)), num_envs=1, sim_dt=0.002)
     try:
-        with pytest.raises(NotImplementedError, match="primitives only"):
-            backend.get_ray_collision_description()
+        description = backend.get_ray_collision_description()
+        assert description.meshes[0].asset_id == "mujoco:mesh:tetra"
+        np.testing.assert_array_equal(description.geom_mesh_ids, (0, -1))
+        np.testing.assert_array_equal(
+            description.meshes[0].indices, (0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3)
+        )
     finally:
         backend.close()
+
+
+def test_ray_site_frames_project_body_local_pose(backend: MotrixBackend, tmp_path: Path) -> None:
+    model_path = tmp_path / "site-frame.xml"
+    model_path.write_text(
+        """<mujoco model='site-frame'>
+          <worldbody>
+            <body name='site_body' pos='1 2 3'>
+              <site name='tip' pos='0.1 0.2 0.3' quat='0.70710678 0 0 0.70710678'/>
+            </body>
+          </worldbody>
+        </mujoco>""",
+        encoding="utf-8",
+    )
+    backend._scene_model_file = str(model_path)
+
+    (frame,) = backend.get_ray_site_frames(("tip",))
+
+    assert frame.site_name == "tip"
+    assert frame.body_name == "site_body"
+    np.testing.assert_allclose(frame.pos, (0.1, 0.2, 0.3), atol=1e-7)
+    np.testing.assert_allclose(frame.quat, (np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)), atol=1e-7)
 
 
 def test_public_state_widths_match_tensor_reset_layout(backend: MotrixBackend) -> None:
