@@ -986,13 +986,13 @@ FREE_MODEL = """<mujoco model='callback-wrench-test'>
 </mujoco>"""
 
 
-def _make_free_backend(tmp_path: Path, **kwargs) -> MuJoCoBackend:
+def _make_free_backend(tmp_path: Path, np_dtype=np.float64, **kwargs) -> MuJoCoBackend:
     b = MuJoCoBackend(
         SceneCfg(model_file=_write(tmp_path, FREE_MODEL)),
         num_envs=3,
         sim_dt=0.002,
         base_name="base",
-        np_dtype=np.float64,
+        np_dtype=np_dtype,
         **kwargs,
     )
     b.materialize()
@@ -1122,6 +1122,39 @@ def test_callback_body_state_is_fresh_per_substep(tmp_path: Path) -> None:
             mujoco.mj_step(model, data)
 
 
+@pytest.mark.parametrize("nsteps", (1, 2, 4))
+def test_callback_generalized_state_is_fresh_with_sensor_copyout(
+    tmp_path: Path, nsteps: int
+) -> None:
+    backend = _make_free_backend(tmp_path, np_dtype=np.float32, add_body_sensors=True)
+    bodies = backend.get_body_ids(["base"])
+    calls = {"n": 0}
+
+    def pd(owner: MuJoCoBackend, ctrl: np.ndarray):
+        calls["n"] += 1
+        force = np.zeros((owner.num_envs, bodies.size, 3), dtype=np.float32)
+        force[:, 0, 0] = 100.0 * (0.1 - owner._qpos_view[:, 0]) - 20.0 * (
+            owner._qvel_view[:, 0]
+        )
+        return PreStepControlOutput(ctrl=ctrl, body_ids=bodies, force=force)
+
+    backend.set_pre_step_control(pd)
+    backend._host_step(
+        np.zeros((backend.num_envs, backend.num_actuators), dtype=np.float32), nsteps=nsteps
+    )
+    assert calls["n"] == nsteps
+    expected_x = expected_v = 0.0
+    for _ in range(nsteps):
+        expected_v += 0.002 * (100.0 * (0.1 - expected_x) - 20.0 * expected_v)
+        expected_x += 0.002 * expected_v
+    np.testing.assert_allclose(backend._qpos_view[:, 0], expected_x, rtol=2e-6, atol=1e-9)
+    np.testing.assert_allclose(backend._qvel_view[:, 0], expected_v, rtol=2e-6, atol=1e-9)
+    np.testing.assert_array_equal(
+        backend._time_view,
+        np.full(backend.num_envs, 0.002 * nsteps, dtype=np.float32),
+    )
+
+
 def test_pre_step_body_state_refresh_can_be_disabled(tmp_path: Path) -> None:
     b = _make_free_backend(tmp_path, add_body_sensors=True, refresh_pre_step_body_state=False)
     bodies = b.get_body_ids(["base"])
@@ -1201,6 +1234,26 @@ def test_implicitfast_callback_uses_generalized_state_without_sensor_copyout(
         np.testing.assert_allclose(state["qvel"][0], final_qvel, rtol=0.0, atol=1e-15)
         assert np.isfinite(backend._host_get_body_pos_w(bodies)).all()
         assert np.isfinite(backend._host_get_body_quat_w(bodies)).all()
+
+
+def test_non_euler_callback_sensor_copyout_diagnostic_is_actionable(tmp_path: Path) -> None:
+    backend = create_backend(
+        "mujoco",
+        SceneCfg(model_file=_write(tmp_path, IMPLICITFAST_FREE_MODEL)),
+        num_envs=1,
+        sim_dt=0.002,
+        base_name="root",
+        body_state_required=True,
+    )
+    backend.materialize()
+    with pytest.raises(ValueError) as raised:
+        backend.set_pre_step_control(lambda owner, ctrl: ctrl)
+    message = str(raised.value)
+    assert "host pre-step control" in message
+    assert "Euler" in message
+    assert "refresh_pre_step_body_state=False" in message
+    assert backend._pre_step_control_fn is None
+    np.testing.assert_array_equal(backend._time_view, [0.0])
 
 
 # --------------------------------------------------------------------- #

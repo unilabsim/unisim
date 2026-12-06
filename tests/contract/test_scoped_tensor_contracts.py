@@ -248,7 +248,10 @@ def test_reset_term_specs_are_the_single_field_table_source() -> None:
 
     assert len(RESET_TERM_SPECS) == 16
     names = {spec.name for spec in RESET_TERM_SPECS}
-    assert names == set(TensorResetRandomizationPayload.__dataclass_fields__)
+    assert set(TensorResetRandomizationPayload.__dataclass_fields__) == names | {
+        "kp_mask",
+        "kd_mask",
+    }
     assert names == _RESET_TERM_NAMES == PACKED_RESET_MODEL_FIELDS
     assert _PACKED_RESET_CANONICAL_NDIMS == {spec.name: spec.tail_ndim for spec in RESET_TERM_SPECS}
     assert {spec.name for spec in RESET_TERM_SPECS if spec.is_delta} == frozenset(
@@ -274,6 +277,39 @@ def test_validate_tensor_reset_payload_lazy_torch() -> None:
         validate_tensor_reset_payload(object())  # pyright: ignore[reportArgumentType]
     # An empty payload validates without importing Torch.
     validate_tensor_reset_payload(TensorResetRandomizationPayload())
+
+
+def test_actuator_gain_masks_are_independent_opt_in_payload_fields() -> None:
+    torch = pytest.importorskip("torch")
+    from unisim.dr.types import TensorResetRandomizationPayload, validate_tensor_reset_payload
+
+    payload = TensorResetRandomizationPayload(
+        kp=torch.ones(2, 3),
+        kp_mask=torch.tensor([True, False, True]),
+    )
+    assert payload.requested_terms() == frozenset({"kp"})
+    assert payload.requested_fields() == frozenset({"kp", "kp_mask"})
+    assert not payload.is_empty()
+    validate_tensor_reset_payload(payload, allow_actuator_gain_masks=True)
+    with pytest.raises(ValueError, match="not supported"):
+        validate_tensor_reset_payload(payload)
+    with pytest.raises(ValueError, match="requires.*kp"):
+        validate_tensor_reset_payload(
+            TensorResetRandomizationPayload(kp_mask=torch.ones(3, dtype=torch.bool)),
+            allow_actuator_gain_masks=True,
+        )
+    with pytest.raises(TypeError, match="torch.bool"):
+        validate_tensor_reset_payload(
+            TensorResetRandomizationPayload(kp=torch.ones(2, 3), kp_mask=torch.ones(3)),
+            allow_actuator_gain_masks=True,
+        )
+    with pytest.raises(ValueError, match="one-dimensional"):
+        validate_tensor_reset_payload(
+            TensorResetRandomizationPayload(
+                kp=torch.ones(2, 3), kp_mask=torch.ones(2, 3, dtype=torch.bool)
+            ),
+            allow_actuator_gain_masks=True,
+        )
 
 
 def test_dr_package_has_no_star_import_leakage() -> None:

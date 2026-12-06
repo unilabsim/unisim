@@ -426,6 +426,14 @@ class _MotrixPortableBinding:
     default_geom_friction: np.ndarray
 
 
+@dataclass(frozen=True)
+class _MotrixFreeRootForceBinding:
+    """One free root's public qvel columns and native body identity."""
+
+    qvel_indices: tuple[int, ...]
+    body_id: int
+
+
 @dataclass
 class _MotrixPortableRuntime:
     """One immutable variant context and its assigned public rows."""
@@ -1451,6 +1459,55 @@ class MotrixBackend(SimBackend):
                 for runtime in runtimes
                 for link in runtime.binding.links_by_id.values()
             )
+        free_root_bindings: list[_MotrixFreeRootForceBinding] = []
+        if whole_model_variant_mode:
+            if self._body_floatingbase is not None:
+                free_root_bindings.append(
+                    _MotrixFreeRootForceBinding(tuple(range(6)), -1)
+                )
+            vel_indices = (
+                self._actuator_joint_vel_indices
+                if self._actuator_joint_vel_indices is not None
+                else self._joint_dof_vel_indices
+            )
+            public_nv = 6 + len(vel_indices)
+        elif portable_mode:
+            layout = self._composed_scene.layout
+            public_nv = int(layout.nv)
+            for entity in layout.entities:
+                if entity.root_mode != "floating":
+                    continue
+                root_offset = entity.body_names.index(entity.root_body)
+                free_root_bindings.append(
+                    _MotrixFreeRootForceBinding(
+                        tuple(int(index) for index in entity.root_qvel_indices),
+                        int(entity.body_ids[root_offset]),
+                    )
+                )
+        else:
+            public_nv = int(self._model.num_dof_vel)
+            for body in self._model.bodies:
+                floating_base = body.floatingbase
+                if floating_base is None:
+                    continue
+                free_root_bindings.append(
+                    _MotrixFreeRootForceBinding(
+                        tuple(int(index) for index in floating_base.dof_vel_indices),
+                        int(self._model.get_link(body.name).index),
+                    )
+                )
+        self._free_root_force_bindings = tuple(free_root_bindings)
+        self._persistent_joint_f = np.zeros((self._num_envs, public_nv), dtype=self._np_dtype)
+        self._free_root_joint_f_mask = np.zeros(public_nv, dtype=bool)
+        for force_binding in free_root_bindings:
+            self._free_root_joint_f_mask[
+                np.asarray(force_binding.qvel_indices, dtype=np.intp)
+            ] = True
+        self._supports_generalized_force_injection = (
+            bool(free_root_bindings)
+            and self._supports_external_force
+            and self._supports_external_torque
+        )
         self._applied_body_forces: dict[int, np.ndarray] = {}
         self._applied_body_torques: dict[int, np.ndarray] = {}
         if not portable_mode:
@@ -4034,18 +4091,63 @@ class MotrixBackend(SimBackend):
                     ctrl[runtime.rows], dtype=self._np_dtype
                 )
 
+    def _stage_free_root_joint_f(
+        self, link: Any, data: Any, values: np.ndarray
+    ) -> None:
+        quaternion = self._xyzw_to_wxyz(np.asarray(link.get_rotation(data), dtype=np.float32))
+        force = np_quat_apply_inverse(quaternion, values[:, :3]).astype(np.float32)
+        torque = np.ascontiguousarray(values[:, 3:6], dtype=np.float32)
+        if np.any(force):
+            point = np.zeros_like(force)
+            link.add_external_force(data, force, point=point, local=True)
+        if np.any(torque):
+            link.add_external_torque(data, torque, local=True)
+
+    def _stage_persistent_joint_f(self) -> None:
+        if not self._persistent_joint_f.any():
+            return
+        if self._whole_model_variant_mode:
+            for runtime in self._whole_model_runtimes:
+                values = self._persistent_joint_f[runtime.rows, :6]
+                self._stage_free_root_joint_f(runtime.body_link, runtime.data, values)
+            return
+        if self._portable_mode:
+            for force_binding in self._free_root_force_bindings:
+                columns = np.asarray(force_binding.qvel_indices, dtype=np.intp)
+                for runtime in self._portable_runtimes:
+                    native_id = int(
+                        runtime.binding.public_to_native_body[force_binding.body_id]
+                    )
+                    link = runtime.binding.links_by_id[native_id]
+                    values = self._persistent_joint_f[runtime.rows][:, columns]
+                    self._stage_free_root_joint_f(link, runtime.data, values)
+            return
+        for force_binding in self._free_root_force_bindings:
+            columns = np.asarray(force_binding.qvel_indices, dtype=np.intp)
+            self._stage_free_root_joint_f(
+                self._links_by_id[force_binding.body_id],
+                self._data,
+                self._persistent_joint_f[:, columns],
+            )
+
     def _portable_step_runtimes(self, nsteps: int) -> None:
         try:
-            for runtime in (*self._portable_runtimes, *self._whole_model_runtimes):
-                if nsteps == 1:
-                    runtime.model.step(runtime.data)
-                else:
-                    runtime.model.step_n(runtime.data, nsteps)
+            if self._persistent_joint_f.any():
+                for _ in range(nsteps):
+                    self._stage_persistent_joint_f()
+                    for runtime in (*self._portable_runtimes, *self._whole_model_runtimes):
+                        runtime.model.step(runtime.data)
+            else:
+                for runtime in (*self._portable_runtimes, *self._whole_model_runtimes):
+                    if nsteps == 1:
+                        runtime.model.step(runtime.data)
+                    else:
+                        runtime.model.step_n(runtime.data, nsteps)
             self._advance_playback_time(nsteps)
             # Motrix external-force submissions are additive in SceneData and
-            # consumed by the first native step.  A public step therefore ends
-            # the staged-wrench interval without resubmitting it for later
-            # substeps.
+            # consumed by the first native step. A public step therefore ends
+            # the staged-wrench interval; persistent joint_f is restaged from
+            # its independent host buffer before every substep.
             for pending in self._portable_pending_body_forces.values():
                 pending.fill(0.0)
             for pending in self._portable_pending_body_torques.values():
@@ -4095,7 +4197,11 @@ class MotrixBackend(SimBackend):
         set_ctrl_ms = (time.perf_counter() - t0) * 1000.0
 
         t0 = time.perf_counter()
-        if nsteps == 1:
+        if self._persistent_joint_f.any():
+            for _ in range(nsteps):
+                self._stage_persistent_joint_f()
+                self._model.step(self._data)
+        elif nsteps == 1:
             self._model.step(self._data)
         else:
             self._model.step_n(self._data, nsteps)
@@ -4136,6 +4242,7 @@ class MotrixBackend(SimBackend):
             if self._portable_mode or self._whole_model_variant_mode:
                 self._portable_step_runtimes(1)
             else:
+                self._stage_persistent_joint_f()
                 self._model.step(self._data)
                 self._advance_playback_time(1)
             physics_ms += (time.perf_counter() - t0) * 1000.0
@@ -6565,6 +6672,47 @@ class MotrixBackend(SimBackend):
         from .tensor import step_tensor
 
         return step_tensor(self, ctrl, nsteps)
+
+    def set_generalized_force_tensor(
+        self,
+        *,
+        joint_f: Any | None = None,
+        body_f: Any | None = None,
+    ) -> None:
+        """Persist free-root generalized forces through Motrix Link wrenches."""
+        import torch
+
+        from .tensor import require_motrix_tensor_runtime
+
+        require_motrix_tensor_runtime(self)
+        if body_f is not None:
+            raise NotImplementedError("Motrix generalized-force injection supports joint_f only")
+        if joint_f is None:
+            raise ValueError("Motrix generalized-force injection requires joint_f")
+        if not self._supports_generalized_force_injection:
+            raise NotImplementedError(
+                "Motrix joint_f injection requires free roots and Link external force/torque APIs"
+            )
+        if not isinstance(joint_f, torch.Tensor):
+            raise TypeError("Motrix tensor joint_f must be a torch.Tensor")
+        expected = tuple(self._persistent_joint_f.shape)
+        if tuple(joint_f.shape) != expected:
+            raise ValueError(f"Motrix tensor joint_f must have shape {expected}")
+        if joint_f.dtype != torch.float32 or not bool(joint_f.is_contiguous()):
+            raise TypeError("Motrix tensor joint_f must be contiguous float32")
+        if joint_f.device.type not in {"cpu", "cuda"}:
+            raise ValueError(
+                f"Motrix tensor joint_f device must be CPU or CUDA, got {joint_f.device}"
+            )
+        values = joint_f.detach().cpu().numpy()
+        if not np.isfinite(values).all():
+            raise ValueError("Motrix tensor joint_f must be finite")
+        if np.any(values[:, ~self._free_root_joint_f_mask]):
+            raise NotImplementedError(
+                "Motrix joint_f currently supports only free-root columns; "
+                "scalar-joint columns must remain zero"
+            )
+        self._persistent_joint_f[:] = values
 
     def set_state_tensor(
         self,

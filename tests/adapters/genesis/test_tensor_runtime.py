@@ -264,6 +264,49 @@ class _FakeScene:
         self.entity.qpos.add_(float(self.steps))
 
 
+@pytest.mark.parametrize("payload_kind", ["kp", "kd", "mask-only"])
+def test_tensor_reset_validation_rejects_actuator_masks(
+    monkeypatch: pytest.MonkeyPatch,
+    payload_kind: str,
+) -> None:
+    backend = cast(Any, GenesisBackend.__new__(GenesisBackend))
+    backend._device = torch.device("cpu")
+    backend._torch = torch
+    backend._metadata = SimpleNamespace(nbody=1, actuator_names=("a",))
+    monkeypatch.setattr(
+        backend,
+        "get_dr_capabilities",
+        lambda: DomainRandomizationCapabilities(supported_reset_terms=frozenset({"kp", "kd"})),
+    )
+    term = "kd" if payload_kind == "kd" else "kp"
+    fields = {f"{term}_mask": torch.ones(1, dtype=torch.bool)}
+    if payload_kind != "mask-only":
+        fields[term] = torch.ones((1, 1), dtype=torch.float32)
+    with pytest.raises(ValueError, match=f"{term}_mask.*not supported"):
+        backend._validate_tensor_reset_payload(
+            TensorResetRandomizationPayload(**fields), row_count=1
+        )
+
+
+@pytest.mark.parametrize("payload_kind", ["kp", "kd", "mask-only"])
+def test_host_reset_rejects_actuator_mask_fields_before_native_reset(
+    payload_kind: str,
+) -> None:
+    backend = cast(Any, GenesisBackend.__new__(GenesisBackend))
+    backend._require_state = lambda _name: pytest.fail("native reset must not be reached")
+    term = "kd" if payload_kind == "kd" else "kp"
+    fields = {f"{term}_mask": torch.ones(1, dtype=torch.bool)}
+    if payload_kind != "mask-only":
+        fields[term] = torch.ones((1, 1), dtype=torch.float32)
+    with pytest.raises(NotImplementedError, match=f"host-plane terms:.*{term}_mask"):
+        backend._host_set_state(
+            np.array([0]),
+            np.zeros((1, 1), dtype=np.float32),
+            np.zeros((1, 1), dtype=np.float32),
+            TensorResetRandomizationPayload(**fields),
+        )
+
+
 def _backend(device: torch.device) -> tuple[GenesisBackend, _FakeEntity, _FakeScene]:
     backend = object.__new__(GenesisBackend)
     entity = _FakeEntity(

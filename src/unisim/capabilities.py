@@ -362,6 +362,7 @@ def backend_capabilities(backend: SimBackend, *, profile: str = "default") -> Ca
         ("tensor.state_views", tensor.state_views),
         ("tensor.sensor_views", tensor.sensor_views),
         ("tensor.stepping", tensor.stepping),
+        ("tensor.generalized_force_injection", tensor.generalized_force_injection),
         ("tensor.selected_reset", tensor.selected_reset),
         (
             "tensor.selected_reset_publication",
@@ -373,6 +374,7 @@ def backend_capabilities(backend: SimBackend, *, profile: str = "default") -> Ca
         ("tensor.packed_reset_mocap", tensor.packed_reset_mocap),
         ("tensor.fixed_variants", tensor.fixed_variants),
         ("tensor.host_pre_step_control", tensor.host_pre_step_control),
+        ("tensor.floating_root_servo", tensor.floating_root_servo),
         ("tensor.packed_host_bridge", tensor.packed_host_bridge),
     ):
         declare_tensor(feature, supported)

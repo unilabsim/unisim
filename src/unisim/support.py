@@ -25,8 +25,8 @@ from unisim.capabilities import (
     SupportLevel,
 )
 
-# Pin source evidence to the implementation reviewed for the M1 inventory.
-SOURCE_REVISION = "6d62d9ba40a1f637fb04da190fd38f64d02b05d1"
+# Pin source evidence to the implementation reviewed for the current inventory.
+SOURCE_REVISION = "729f6af3ee7991b3970f7019f15de5ca30c95e64"
 FEATURES = (
     "asset.mjcf",
     "asset.urdf",
@@ -60,6 +60,7 @@ FEATURES = (
     "tensor.sensor_views",
     "tensor.stepping",
     "tensor.generalized_force_injection",
+    "tensor.floating_root_servo",
     "tensor.actuator_gain_scaling",
     "tensor.selected_reset",
     "tensor.selected_reset_publication",
@@ -242,6 +243,11 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
             "Persistent per-substep joint_f/body_f injection through set_generalized_force_tensor",
         )
         declare(
+            "tensor.floating_root_servo",
+            exact,
+            "Fixed-address per-substep floating-root SE(3) servo with tensor targets and readback",
+        )
+        declare(
             "tensor.actuator_gain_scaling",
             exact,
             "Persistent authored-default position/velocity gain scaling for selected "
@@ -305,6 +311,18 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
         declare("tensor.state_fields", exact, "qpos, qvel, and ctrl")
         declare("tensor.sensor_views", exact, "MuJoCo public tensor sensor views")
         declare("tensor.stepping", exact, "MuJoCo tensor stepping")
+        declare(
+            "tensor.generalized_force_injection",
+            exact,
+            "Persistent per-substep joint_f injection through set_generalized_force_tensor; "
+            "body_f remains unsupported",
+        )
+        declare(
+            "tensor.floating_root_servo",
+            exact,
+            "Worker-native per-substep floating-root SE(3) servo with persistent targets "
+            "and reset gains",
+        )
         declare("tensor.selected_reset", exact, "MuJoCo selected-row tensor reset")
         declare(
             "tensor.selected_reset_publication",
@@ -347,6 +365,13 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
         declare("tensor.state_fields", exact, "qpos, qvel, and ctrl")
         declare("tensor.sensor_views", exact, "SuperDex public named/tracked tensor sensor views")
         declare("tensor.stepping", exact, "SuperDex tensor stepping")
+        declare(
+            "tensor.generalized_force_injection",
+            exact,
+            "Persistent public-qvel joint_f with per-substep free-root frame conversion; "
+            "portable scenes support multiple free roots and whole-MJCF retains the "
+            "engine's single-free-root limit",
+        )
         declare("tensor.selected_reset", exact, "SuperDex selected-row tensor reset")
         declare(
             "tensor.reset_randomization",
@@ -385,6 +410,12 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
             "multi-actuator sums classify as force sensors in the public inventory",
         )
         declare("tensor.stepping", exact, "MotrixSim tensor stepping")
+        declare(
+            "tensor.generalized_force_injection",
+            SupportLevel.UNKNOWN,
+            "Runtime-negotiated from model free roots and Link external force/torque APIs; "
+            "query the backend instance for persistent free-root joint_f support",
+        )
         declare("tensor.selected_reset", exact, "MotrixSim selected-row tensor reset")
         declare(
             "tensor.selected_reset_publication",
@@ -492,6 +523,14 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
         declare("tensor.state_fields", exact, "qpos, qvel, and ctrl")
         declare("tensor.sensor_views", exact, "Drake public named/tracked tensor sensor views")
         declare("tensor.stepping", exact, "Drake tensor stepping")
+        declare(
+            "tensor.generalized_force_injection",
+            exact,
+            "Persistent public-qvel joint_f with per-substep conversion to Drake's "
+            "angular-world/linear-world floating-joint order; drake-uni 0.2.0 fails "
+            "closed because its step has no generalized-force argument",
+            (CapabilityCondition("runtime.drake_uni.step", "fourth_generalized_force"),),
+        )
         declare("tensor.selected_reset", exact, "Drake selected-row tensor reset")
         declare(
             "tensor.reset_randomization",

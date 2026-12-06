@@ -11,21 +11,75 @@ import numpy as np
 
 from unisim.inspection import mujoco_model_configuration
 
-VARIANT_FIELDS: tuple[str, ...] = (
+_GEOM_FIELD_NAMES = (
     "geom_size",
     "geom_rbound",
     "geom_aabb",
     "geom_pos",
     "geom_quat",
+    "geom_solref",
+    "geom_solimp",
+    "geom_friction",
+    "geom_margin",
+    "geom_gap",
+)
+_BODY_FIELD_NAMES = (
     "body_mass",
     "body_subtreemass",
     "body_inertia",
     "body_invweight0",
     "body_ipos",
     "body_iquat",
+    "body_gravcomp",
 )
-_GEOM_FIELDS = frozenset(VARIANT_FIELDS[:5])
-_BODY_FIELDS = frozenset(VARIANT_FIELDS[5:])
+_SITE_FIELD_NAMES = (
+    "site_pos",
+    "site_quat",
+)
+_JOINT_FIELD_NAMES = (
+    "jnt_range",
+    "jnt_stiffness",
+    "jnt_axis",
+    "jnt_pos",
+    "jnt_solref",
+    "jnt_solimp",
+)
+_DOF_FIELD_NAMES = (
+    "dof_armature",
+    "dof_damping",
+    "dof_frictionloss",
+    "dof_solimp",
+    "dof_invweight0",
+)
+_QPOS_FIELD_NAMES = ("qpos_spring",)
+# Preserve MuJoCo's actuator rows alongside their variant joint limits; Warp's
+# set_length_range has different semantics for ordinary motors.
+_ACTUATOR_FIELD_NAMES = ("actuator_lengthrange",)
+VARIANT_FIELDS: tuple[str, ...] = (
+    _GEOM_FIELD_NAMES
+    + _BODY_FIELD_NAMES
+    + _SITE_FIELD_NAMES
+    + _JOINT_FIELD_NAMES
+    + _QPOS_FIELD_NAMES
+    + _DOF_FIELD_NAMES
+    + _ACTUATOR_FIELD_NAMES
+)
+_GEOM_FIELDS = frozenset(_GEOM_FIELD_NAMES)
+_BODY_FIELDS = frozenset(_BODY_FIELD_NAMES)
+_SITE_FIELDS = frozenset(_SITE_FIELD_NAMES)
+_JOINT_FIELDS = frozenset(_JOINT_FIELD_NAMES)
+_DOF_FIELDS = frozenset(_DOF_FIELD_NAMES)
+_QPOS_FIELDS = frozenset(_QPOS_FIELD_NAMES)
+_ACTUATOR_FIELDS = frozenset(_ACTUATOR_FIELD_NAMES)
+_ALIGNED_VARIANT_FIELDS = (
+    _BODY_FIELDS
+    | _SITE_FIELDS
+    | _JOINT_FIELDS
+    | _DOF_FIELDS
+    | _QPOS_FIELDS
+    | _ACTUATOR_FIELDS
+)
+_INERT_SLOT_EPSILON = float(np.finfo(np.float32).eps)
 _PUBLIC_LAYOUT_SCALARS = (
     "nq",
     "nv",
@@ -53,12 +107,20 @@ _NAMED_ENTITY_COUNTS = {
     "sensor": "nsensor",
     "tendon": "ntendon",
 }
-_ALLOWED_BODY_FIELDS = frozenset(VARIANT_FIELDS[5:])
-_ALLOWED_GEOM_FIELDS = frozenset(VARIANT_FIELDS[:5]) | {"geom_dataid", "geom_matid"}
-# Compiler diagnostic flags can change with mesh geometry but are not runtime
-# per-world Model fields in the pinned mujoco-warp contract.
+_ALLOWED_GEOM_FIELDS = _GEOM_FIELDS | {"geom_dataid", "geom_matid"}
+# Compiler diagnostic flags and geom-derived body collision masks can change
+# with optional mesh geometry. They are shared metadata in the pinned
+# mujoco-warp contract, whose kernels use the canonical geom masks instead.
 _IGNORED_COMPILER_FLAGS = frozenset(
-    {"body_sameframe", "body_simple", "dof_simplenum", "geom_sameframe"}
+    {
+        "body_sameframe",
+        "body_simple",
+        "body_contype",
+        "body_conaffinity",
+        "dof_simplenum",
+        "geom_sameframe",
+        "site_sameframe",
+    }
 )
 _IGNORED_COMPILER_METADATA_PREFIXES = ("body_geom", "body_bvh", "geom_bvh")
 _SHARED_PARAMETER_PREFIXES = (
@@ -75,16 +137,18 @@ _SHARED_PARAMETER_PREFIXES = (
     "light_",
     "cam_",
     "tendon_",
+    "exclude_",
     "qpos0",
     "qpos_spring",
 )
-# Compiler outputs which follow variant mass/geometry but are not part of the
-# eleven runtime Model fields installed by the MJWarp realization contract.
+# Compiler outputs which may follow variant inputs without becoming shared
+# inputs themselves. Warp recomputes supported per-world outputs after
+# installation; unbatched diagnostic metadata remains canonical.
 _ALLOWED_DERIVED_FIELDS = frozenset(
     {
         "dof_M0",
-        "dof_invweight0",
         "dof_length",
+        "body_margin",
         "actuator_acc0",
         "tendon_length0",
         "tendon_invweight0",
@@ -179,7 +243,7 @@ class _VariantSnapshot:
     variant makes peak construction memory scale with the variant count.  The
     snapshot keeps only what the pooling and field-installation steps read:
     detached copies of the authoring asset fields, the compiled asset IDs, the
-    eleven runtime field rows, and the configuration report.
+    runtime field rows, and the configuration report.
     """
 
     modelfiledir: str
@@ -321,7 +385,6 @@ def prepare_fixed_variants(
         canonical_index,
     )
     canonical = canonical_spec.compile()
-    canonical.opt.timestep = float(sim_dt)
 
     # Pass two validates the complete catalog transiently.  Only selected
     # geom mappings are retained for executor field installation.
@@ -344,12 +407,12 @@ def prepare_fixed_variants(
     }
     dataids = np.full((len(selected_indices), int(canonical.ngeom)), -1, dtype=np.int32)
     matids = np.full((len(selected_indices), int(canonical.ngeom)), -1, dtype=np.int32)
+    geom_present = np.zeros((len(selected_indices), int(canonical.ngeom)), dtype=bool)
     for row, source_index in enumerate(selected_indices):
         geom_map = selected_geom_maps[source_index]
-        present = np.zeros(int(canonical.ngeom), dtype=bool)
-        present[geom_map] = True
+        geom_present[row, geom_map] = True
         for name in _GEOM_FIELDS:
-            field_values[name][row, ~present] = 0.0
+            field_values[name][row, ~geom_present[row]] = 0.0
 
     for row, source_index in enumerate(selected_indices):
         snapshot = snapshots[source_index]
@@ -358,10 +421,10 @@ def prepare_fixed_variants(
             values = snapshot.fields[name]
             if name in _GEOM_FIELDS:
                 field_values[name][row, geom_map] = values
-            elif name in _BODY_FIELDS:
+            elif name in _ALIGNED_VARIANT_FIELDS:
                 if values.shape != field_values[name].shape[1:]:
                     raise ValueError(
-                        f"fixed variant {source_index} changes body layout field {name}: "
+                        f"fixed variant {source_index} changes aligned layout field {name}: "
                         f"{values.shape} != {field_values[name].shape[1:]}"
                     )
                 field_values[name][row] = values
@@ -382,6 +445,15 @@ def prepare_fixed_variants(
             source_matid = int(source_matids[source_geom])
             if source_matid >= 0:
                 matids[row, canonical_geom] = material_maps[source_index][source_matid]
+
+    if plan.layout.value == "uniform_public_layout":
+        for row, source_index in enumerate(selected_indices):
+            absent_bodies = _absent_body_slots(canonical, selected_geom_maps[source_index])
+            _make_absent_slots_inert(field_values, canonical, row, absent_bodies)
+    required_hulls = _required_collision_mesh_ids(canonical, geom_present, dataids)
+    canonical = _ensure_mesh_hulls(canonical_spec, canonical, required_hulls)
+    canonical.opt.timestep = float(sim_dt)
+    _validate_collision_mesh_hulls(canonical, selected_indices, geom_present, dataids)
 
     for values in field_values.values():
         values.setflags(write=False)
@@ -410,22 +482,7 @@ def install_fixed_variant_fields(
 
     rows = realization.executor_rows(np.asarray(assignment, dtype=np.int64))
     for name in VARIANT_FIELDS:
-        array = getattr(device_model, name)
-        leading_dim = int(array.shape[0])
-        if leading_dim == 1:
-            expanded = warp.array(
-                shape=(rows.size, *array.shape[1:]),
-                dtype=array.dtype,
-                device=array.device,
-            )
-            setattr(device_model, name, expanded)
-            array = expanded
-        elif leading_dim != rows.size:
-            raise RuntimeError(
-                f"mjwarp fixed-variant field {name} has shape {tuple(array.shape)}; "
-                f"expected leading dimension {rows.size}"
-            )
-        array.assign(realization.fields[name][rows])
+        _install_variant_field(warp, device_model, realization, name, rows)
 
     for name, table in (
         ("geom_dataid", realization.geom_dataid),
@@ -445,6 +502,114 @@ def install_fixed_variant_fields(
         )
         replacement.assign(table[rows])
         setattr(device_model, name, replacement)
+
+
+def _install_variant_field(
+    warp: Any,
+    device_model: Any,
+    realization: FixedVariantRealization,
+    name: str,
+    rows: np.ndarray,
+) -> None:
+    array = getattr(device_model, name)
+    leading_dim = int(array.shape[0])
+    if leading_dim == 1:
+        expanded = warp.array(
+            shape=(rows.size, *array.shape[1:]),
+            dtype=array.dtype,
+            device=array.device,
+        )
+        setattr(device_model, name, expanded)
+        array = expanded
+    elif leading_dim != rows.size:
+        raise RuntimeError(
+            f"mjwarp fixed-variant field {name} has shape {tuple(array.shape)}; "
+            f"expected leading dimension {rows.size}"
+        )
+    array.assign(realization.fields[name][rows])
+
+
+def _absent_body_slots(canonical: Any, geom_map: np.ndarray) -> np.ndarray:
+    """Identify bodies whose complete canonical geometry subtree is absent."""
+
+    nbody = int(canonical.nbody)
+    geom_bodyid = np.asarray(canonical.geom_bodyid, dtype=np.intp)
+    has_subtree_geom = np.zeros(nbody, dtype=bool)
+    has_subtree_geom[geom_bodyid] = True
+    has_present_geom = np.zeros(nbody, dtype=bool)
+    has_present_geom[geom_bodyid[geom_map]] = True
+    parentid = np.asarray(canonical.body_parentid, dtype=np.intp)
+    for body in range(nbody - 1, 0, -1):
+        parent = int(parentid[body])
+        has_subtree_geom[parent] |= has_subtree_geom[body]
+        has_present_geom[parent] |= has_present_geom[body]
+    absent = has_subtree_geom & ~has_present_geom
+    absent[0] = False
+    return absent
+
+
+def _make_absent_slots_inert(
+    fields: dict[str, np.ndarray],
+    canonical: Any,
+    row: int,
+    absent_bodies: np.ndarray,
+) -> None:
+    """Apply the uniform-public dummy-body convention to one realized row."""
+
+    body_ids = np.flatnonzero(absent_bodies)
+    if body_ids.size == 0:
+        return
+    fields["body_mass"][row, body_ids] = _INERT_SLOT_EPSILON
+    fields["body_inertia"][row, body_ids] = _INERT_SLOT_EPSILON
+    fields["body_invweight0"][row, body_ids] = 1.0 / _INERT_SLOT_EPSILON
+    fields["body_gravcomp"][row, body_ids] = 1.0
+
+    parentid = np.asarray(canonical.body_parentid, dtype=np.intp)
+    affected = np.zeros(int(canonical.nbody), dtype=bool)
+    for body in body_ids:
+        ancestor = int(body)
+        while True:
+            affected[ancestor] = True
+            if ancestor == 0:
+                break
+            ancestor = int(parentid[ancestor])
+    subtree_mass = np.asarray(fields["body_mass"][row], dtype=np.float64).copy()
+    for body in range(int(canonical.nbody) - 1, 0, -1):
+        subtree_mass[parentid[body]] += subtree_mass[body]
+    fields["body_subtreemass"][row, affected] = subtree_mass[affected]
+
+    import mujoco
+
+    joint_bodyid = np.asarray(canonical.jnt_bodyid, dtype=np.intp)
+    joint_type = np.asarray(canonical.jnt_type)
+    absent_joints = absent_bodies[joint_bodyid]
+    bounded_hinges = (
+        absent_joints
+        & (joint_type == int(mujoco.mjtJoint.mjJNT_HINGE))
+        & np.asarray(canonical.jnt_limited, dtype=bool)
+    )
+    fields["jnt_range"][row, bounded_hinges, 0] = -_INERT_SLOT_EPSILON
+    fields["jnt_range"][row, bounded_hinges, 1] = _INERT_SLOT_EPSILON
+    fields["jnt_stiffness"][row, absent_joints] = 0.0
+
+    spring_joints = np.flatnonzero(absent_joints & (joint_type != int(mujoco.mjtJoint.mjJNT_FREE)))
+    for joint in spring_joints:
+        address = int(canonical.jnt_qposadr[joint])
+        width = 4 if joint_type[joint] == int(mujoco.mjtJoint.mjJNT_BALL) else 1
+        fields["qpos_spring"][row, address : address + width] = canonical.qpos0[
+            address : address + width
+        ]
+
+    absent_dofs = absent_bodies[np.asarray(canonical.dof_bodyid, dtype=np.intp)]
+    fields["dof_armature"][row, absent_dofs] = 0.0
+    # RK4 evaluates damping explicitly, so inverse-epsilon damping on epsilon inertia diverges.
+    fields["dof_damping"][row, absent_dofs] = (
+        0.0
+        if int(canonical.opt.integrator) == int(mujoco.mjtIntegrator.mjINT_RK4)
+        else 1.0 / _INERT_SLOT_EPSILON
+    )
+    fields["dof_frictionloss"][row, absent_dofs] = 0.0
+    fields["dof_invweight0"][row, absent_dofs] = 1.0 / _INERT_SLOT_EPSILON
 
 
 def _load_spec(path: Path) -> Any:
@@ -498,6 +663,127 @@ def _canonical_field(model: Any, name: str) -> np.ndarray:
     if name == "geom_aabb":
         return values.reshape(int(model.ngeom), 2, 3)
     return values
+
+
+def _collision_mesh_geoms(canonical: Any) -> np.ndarray:
+    colliding = (np.asarray(canonical.geom_contype) != 0) | (
+        np.asarray(canonical.geom_conaffinity) != 0
+    )
+    if int(canonical.npair):
+        colliding[np.asarray(canonical.pair_geom1, dtype=np.intp)] = True
+        colliding[np.asarray(canonical.pair_geom2, dtype=np.intp)] = True
+    return np.flatnonzero(
+        (np.asarray(canonical.geom_type) == _mesh_geom_type(canonical)) & colliding
+    )
+
+
+def _required_collision_mesh_ids(
+    canonical: Any,
+    geom_present: np.ndarray,
+    dataids: np.ndarray,
+) -> np.ndarray:
+    candidates = _collision_mesh_geoms(canonical)
+    present = geom_present[:, candidates]
+    mesh_ids = dataids[:, candidates][present]
+    return np.unique(mesh_ids[mesh_ids >= 0])
+
+
+def _ensure_mesh_hulls(canonical_spec: Any, canonical: Any, mesh_ids: np.ndarray) -> Any:
+    """Build only collision-bound pooled-mesh hulls, preserving all other model arrays."""
+
+    import mujoco
+
+    required = np.asarray(mesh_ids, dtype=np.intp)
+    missing = required[
+        (np.asarray(canonical.mesh_graphadr)[required] < 0)
+        | (np.asarray(canonical.mesh_polynum)[required] <= 0)
+    ]
+    if not missing.size:
+        return canonical
+
+    # CONVEX makes the compiler generate the same collision hull as a
+    # collision-enabled holder geom, including for an otherwise unreferenced
+    # mesh. Restore every unrelated array because this temporary asset mode can
+    # also change mesh-derived body inertia.
+    hull_spec = canonical_spec.copy()
+    for mesh_id in missing:
+        hull_spec.meshes[int(mesh_id)].inertia = mujoco.mjtMeshInertia.mjMESH_INERTIA_CONVEX
+    hull_model = hull_spec.compile()
+    if (
+        int(hull_model.nmesh) != int(canonical.nmesh)
+        or int(hull_model.ngeom) != int(canonical.ngeom)
+        or not np.array_equal(hull_model.mesh_vertadr, canonical.mesh_vertadr)
+    ):
+        raise RuntimeError("temporary mesh-hull compilation changed the canonical asset layout")
+
+    for name in dir(canonical):
+        if name.startswith(("_", "mesh_graph", "mesh_poly")):
+            continue
+        values = getattr(canonical, name)
+        if not isinstance(values, np.ndarray):
+            continue
+        target = getattr(hull_model, name)
+        if not isinstance(target, np.ndarray) or target.shape != values.shape:
+            raise RuntimeError(f"temporary mesh-hull compilation changed model field {name}")
+        if not target.flags.writeable:
+            if not np.array_equal(target, values):
+                raise RuntimeError(f"temporary mesh-hull compilation changed model field {name}")
+            continue
+        target[...] = values
+    invalid = required[
+        (np.asarray(hull_model.mesh_graphadr)[required] < 0)
+        | (np.asarray(hull_model.mesh_polynum)[required] <= 0)
+    ]
+    if invalid.size:
+        raise ValueError(
+            "MuJoCo did not build convex-hull data for pooled meshes "
+            f"{invalid.tolist()} in CONVEX inertia mode"
+        )
+    return hull_model
+
+
+def _validate_collision_mesh_hulls(
+    canonical: Any,
+    source_indices: tuple[int, ...],
+    geom_present: np.ndarray,
+    dataids: np.ndarray,
+) -> None:
+    """Reject any live collision-mesh row whose pooled asset has no usable hull."""
+
+    candidates = _collision_mesh_geoms(canonical)
+    graph = np.asarray(canonical.mesh_graph)
+    graph_addresses = np.asarray(canonical.mesh_graphadr)
+    polygon_counts = np.asarray(canonical.mesh_polynum)
+    polygon_addresses = np.asarray(canonical.mesh_polyadr)
+    polygon_face_addresses = np.asarray(canonical.mesh_polyvertadr)
+    polygon_face_counts = np.asarray(canonical.mesh_polyvertnum)
+    polygon_normals = np.asarray(canonical.mesh_polynormal)
+    for row, source_index in enumerate(source_indices):
+        present = candidates[geom_present[row, candidates]]
+        for geom_id in present:
+            mesh_id = int(dataids[row, geom_id])
+            valid = 0 <= mesh_id < int(canonical.nmesh)
+            if valid:
+                graph_address = int(graph_addresses[mesh_id])
+                polygon_count = int(polygon_counts[mesh_id])
+                polygon_address = int(polygon_addresses[mesh_id])
+                polygon_end = polygon_address + polygon_count
+                valid = (
+                    0 <= graph_address < len(graph)
+                    and polygon_count > 0
+                    and polygon_address >= 0
+                    and polygon_end <= len(polygon_face_addresses)
+                    and polygon_end <= len(polygon_face_counts)
+                    and polygon_end <= len(polygon_normals)
+                )
+            if not valid:
+                geom_name = str(canonical.geom(int(geom_id)).name)
+                raise ValueError(
+                    f"fixed variant {source_index} collision geom {geom_name!r} references "
+                    f"pooled mesh {mesh_id} without valid convex-hull data "
+                    "(requires mesh_graphadr >= 0, mesh_polynum > 0, and valid mesh_polyadr "
+                    "face tables)"
+                )
 
 
 def _pool_assets(
@@ -853,7 +1139,7 @@ def _validate_shared_model_parameters(
         if (
             name in _IGNORED_COMPILER_FLAGS
             or name.startswith(_IGNORED_COMPILER_METADATA_PREFIXES)
-            or name in _ALLOWED_BODY_FIELDS
+            or name in _ALIGNED_VARIANT_FIELDS
             or name in _ALLOWED_GEOM_FIELDS
             or name in _ALLOWED_DERIVED_FIELDS
         ):

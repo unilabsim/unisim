@@ -217,9 +217,14 @@ def test_selected_reset_and_gain_randomization_use_correct_baselines(tmp_path: P
         )
 
         randomized = _gain_tables(backend)
-        np.testing.assert_allclose(randomized[0][[2, 0], :, 0], 50.0)
-        np.testing.assert_allclose(randomized[1][[2, 0], :, 1], -50.0)
-        np.testing.assert_allclose(randomized[1][[2, 0], :, 2], -6.0)
+        expected_gain = baseline[0][[2, 0]].copy()
+        expected_bias = baseline[1][[2, 0]].copy()
+        expected_gain[:, 1, 0] = 50.0
+        expected_gain[:, 2, 0] = 6.0
+        expected_bias[:, 1, 1] = -50.0
+        expected_bias[:, [1, 2], 2] = -6.0
+        np.testing.assert_array_equal(randomized[0][[2, 0]], expected_gain)
+        np.testing.assert_array_equal(randomized[1][[2, 0]], expected_bias)
         np.testing.assert_array_equal(randomized[0][1], baseline[0][1])
 
         # Absolute scale must use defaults, not the just-written randomized row.

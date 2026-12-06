@@ -108,7 +108,7 @@ def test_prepared_dr_rows_do_not_alias_callers_or_live_mirrors():
     mass[:] = 7
     backend._dr_body_mass[:] = 8
     np.testing.assert_array_equal(plan.fields["body_mass"], expected)
-    np.testing.assert_array_equal(plan.actuator_fields["actuator_biasprm"][[2, 0], :, 2], -2)
+    assert plan.actuator_fields == {}
     assert plan.refresh == 2
 
 
@@ -181,6 +181,9 @@ def test_whole_model_commit_preserves_unselected_channels_and_mocap_defaults(
         backend._upload(getattr(backend._device_data, name), values)
     backend._persistent_joint_f.fill_(0.3)
     backend._persistent_body_f.fill_(0.3)
+    backend.set_generalized_force_tensor(
+        joint_f=backend._persistent_joint_f, body_f=backend._persistent_body_f
+    )
     backend._xfrc_staging[:] = 0.2
     backend._xfrc_pending = True
     backend._mocap_pos[:] = 8

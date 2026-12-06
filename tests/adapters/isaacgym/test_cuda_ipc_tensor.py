@@ -33,6 +33,7 @@ from unisim.backend.isaacgym.tensor import (
     torch_from_cuda_pointer,
 )
 from unisim.backend.subprocess_ipc import cuda_ipc, protocol
+from unisim.dr.types import TensorResetRandomizationPayload
 from unisim.support import _assert_tensor_platform_capabilities
 
 
@@ -128,6 +129,23 @@ def test_partial_lifecycle_fails_closed() -> None:
     backend._cuda_ipc_plan = plan
     with pytest.raises(KeyError, match="time"):
         backend.get_state_views(("qpos", "time"))
+
+
+@pytest.mark.parametrize("payload_kind", ["kp", "kd", "mask-only"])
+def test_cuda_reset_wire_payload_rejects_actuator_masks(payload_kind: str) -> None:
+    torch = pytest.importorskip("torch")
+    backend = IsaacGymBackend.__new__(IsaacGymBackend)
+    backend._entity_scene = SimpleNamespace(layout=SimpleNamespace(nu=1))
+    term = "kd" if payload_kind == "kd" else "kp"
+    fields = {f"{term}_mask": torch.ones(1, dtype=torch.bool)}
+    if payload_kind != "mask-only":
+        fields[term] = torch.ones((1, 1), dtype=torch.float32)
+    with pytest.raises(ValueError, match=f"{term}_mask.*not supported"):
+        backend._cuda_tensor_reset_wire_payload(
+            TensorResetRandomizationPayload(**fields),
+            row_count=1,
+            device="cpu",
+        )
 
 
 class _FakeTensor:

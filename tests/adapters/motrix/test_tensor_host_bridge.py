@@ -638,6 +638,47 @@ def test_cuda_packed_hot_path_avoids_hidden_cpu_detours(
     assert stats["synchronization_count"] == 3
 
 
+@pytest.mark.parametrize("entry", ["selected", "mask"])
+@pytest.mark.parametrize("payload_kind", ["kp", "kd", "mask-only"])
+def test_tensor_reset_rejects_actuator_masks_before_host_writes(
+    backend: MotrixBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    payload_kind: str,
+) -> None:
+    state = backend._host_get_state(("qpos", "qvel"))
+    row_count = 2 if entry == "selected" else backend.num_envs
+    term = "kd" if payload_kind == "kd" else "kp"
+    fields = {f"{term}_mask": torch.ones(backend.num_actuators, dtype=torch.bool)}
+    if payload_kind != "mask-only":
+        fields[term] = torch.ones((row_count, backend.num_actuators), dtype=torch.float32)
+    payload = TensorResetRandomizationPayload(**fields)
+    writes = []
+
+    def record_write(*args):
+        writes.append(args)
+        return {}
+
+    monkeypatch.setattr(backend, "_host_set_state", record_write)
+    with pytest.raises(ValueError, match=f"{term}_mask.*not supported"):
+        if entry == "selected":
+            rows = torch.tensor([2, 0], dtype=torch.int64)
+            backend.set_state_tensor(
+                rows,
+                torch.as_tensor(state["qpos"][[2, 0]], dtype=torch.float32),
+                torch.as_tensor(state["qvel"][[2, 0]], dtype=torch.float32),
+                payload,
+            )
+        else:
+            backend.set_state_tensor_mask(
+                torch.tensor([False, True, False]),
+                torch.as_tensor(state["qpos"], dtype=torch.float32),
+                torch.as_tensor(state["qvel"], dtype=torch.float32),
+                payload,
+            )
+    assert writes == []
+
+
 def test_direct_tensor_apis_use_public_contract(backend: MotrixBackend) -> None:
     state_views = backend.get_state_views(("qpos", "qvel", "ctrl"))
     expected_state = backend._host_get_state()

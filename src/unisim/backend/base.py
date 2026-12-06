@@ -18,6 +18,11 @@ from unisim.dr.types import (
     _validate_reset_term,
 )
 from unisim.entities import SceneResetRequest
+from unisim.floating_root_servo import (
+    FloatingRootServoConfig,
+    FloatingRootServoGainBatch,
+    FloatingRootServoWrench,
+)
 from unisim.inspection import ImportReport
 from unisim.ray_query import (
     RayCollisionDescription,
@@ -164,9 +169,13 @@ __all__ = [
     "CapabilityReport",
     "CompiledSceneLayout",
     "CompletionToken",
+    "ContactWrenchViews",
     "DebugOverlayGetter",
     "DebugPrimitiveKind",
     "DomainRandomizationCapabilities",
+    "FloatingRootServoConfig",
+    "FloatingRootServoGainBatch",
+    "FloatingRootServoWrench",
     "HeightScanner",
     "HostBodyPoseViews",
     "HostBridgeTransferPlan",
@@ -308,6 +317,7 @@ class TensorLifecycleCapabilities:
     sensor_views: bool = False
     stepping: bool = False
     generalized_force_injection: bool = False
+    floating_root_servo: bool = False
     actuator_gain_scaling: bool = False
     selected_reset: bool = False
     reset_randomization: bool = False
@@ -354,6 +364,7 @@ class TensorLifecycleCapabilities:
                     self.sensor_views,
                     self.stepping,
                     self.generalized_force_injection,
+                    self.floating_root_servo,
                     self.actuator_gain_scaling,
                     self.selected_reset,
                     self.reset_randomization,
@@ -427,6 +438,8 @@ class TensorLifecycleCapabilities:
             raise ValueError("tensor state views require at least one declared state field")
         if self.generalized_force_injection and not self.stepping:
             raise ValueError("tensor generalized-force injection requires tensor stepping")
+        if self.floating_root_servo and not self.stepping:
+            raise ValueError("floating-root servo requires tensor stepping")
         if self.actuator_gain_scaling and not self.stepping:
             raise ValueError("tensor actuator-gain scaling requires tensor stepping")
         if self.selected_reset_publication is not None and not self.selected_reset:
@@ -1214,6 +1227,24 @@ class BodyPairContactData:
 
 
 @dataclass(frozen=True)
+class ContactWrenchViews:
+    """Per-body aggregate of the latest completed contact solve.
+
+    Fields are backend-owned live tensors with leading axes
+    ``(num_envs, num_bodies)``. ``wrench_w`` is float32 with a final axis of six:
+    world-frame force followed by world-frame torque about each assigned body's
+    link origin. ``count`` is int32 and counts each native contact once per
+    assigned body. ``position_w`` is the float32 arithmetic mean of the native
+    world-frame contact midpoints and is zero when ``count`` is zero. A caller's
+    geom-to-body assignment can attribute fixed child geometry to a parent link.
+    """
+
+    wrench_w: Any
+    count: Any
+    position_w: Any
+
+
+@dataclass(frozen=True)
 class BodyPairContactBatch:
     """Stable caller-ordered aggregation of body-pair contact sensors.
 
@@ -1779,6 +1810,21 @@ class SimBackend(abc.ABC):
             f"{self.get_tensor_execution()}"
         )
 
+    def get_contact_wrench_views(
+        self, geom_body: Any | None = None, device: Any | None = None
+    ) -> ContactWrenchViews:
+        """Return stable per-body contact wrench, count, and position views.
+
+        The first call binds one immutable geom-to-body assignment on the cold
+        path; later calls may omit it. Entry ``-1`` excludes a geom, and every
+        other entry is the assigned body ID. Values describe the latest
+        completed physics substep. Reset rows remain zero until the next solve.
+        """
+        raise NotImplementedError(
+            f"{self.backend_type} does not support contact wrench views: "
+            f"{self.get_tensor_execution()}"
+        )
+
     def bind_body_pair_contact_views(
         self, names: Sequence[str], device: Any | None = None
     ) -> BodyPairContactBatch:
@@ -1847,18 +1893,22 @@ class SimBackend(abc.ABC):
         """Inject persistent generalized forces consumed at every physics substep.
 
         Declaring adapters (``TensorLifecycleCapabilities.generalized_force_injection``)
-        accept contiguous float32 Torch tensors on the adapter-required device:
+        accept contiguous float32 Torch tensors on the adapter-required device.
+        ``joint_f`` is required on every declaring adapter; ``body_f`` is an
+        adapter-documented optional channel and unsupported channels fail closed.
 
-        ``joint_f`` has shape ``(num_envs, nv)`` and carries generalized forces in
-        public qvel column order, matching the engine's ``Control.joint_f``
-        semantics: the solver consumes the value at every substep until it is
-        overwritten. For free or distance roots, the six root columns are the
-        world-frame wrench ``(f_x, f_y, f_z, t_x, t_y, t_z)`` applied at the
-        child body's center of mass. For ball joints, the three torque columns
-        are the body-frame torque, dual to the public body-frame angular
-        velocity qvel layout.
+        ``joint_f`` has shape ``(num_envs, nv)`` and carries generalized forces
+        dual to public qvel in the same column order: their dot product is
+        injected power. The solver consumes the value at every substep until it
+        is overwritten. For free or distance roots, the first three of the six
+        root columns are world-frame force applied at the child body's origin
+        (not its center of mass), and the last three are body-frame torque. For
+        ball joints, the three columns are likewise body-frame torque. Adapters
+        whose native coordinates differ translate the wrench at the boundary.
+        Newton converts at injection time, so pose-tracking controllers on that
+        adapter rewrite the channel as the pose evolves.
 
-        ``body_f`` has shape ``(num_envs, num_bodies, 6)`` and carries one
+        Where supported, ``body_f`` has shape ``(num_envs, num_bodies, 6)`` and carries one
         world-frame spatial wrench per body in public body order, matching the
         engine's ``State.body_f`` semantics: the first three components are the
         linear force applied at the body's center of mass and the last three
@@ -2298,6 +2348,83 @@ class SimBackend(abc.ABC):
     # Simulation control                                                   #
     # ------------------------------------------------------------------ #
 
+    def configure_floating_root_servo(self, config: FloatingRootServoConfig) -> None:
+        """Declare one persistent per-substep SE(3) floating-root servo.
+
+        Servo force is a world-frame force at the root body origin; torque is
+        expressed in the root body frame. Targets contain world xyz + wxyz.
+        The declaration, gains, target and optional reset distributions are
+        backend-independent. Unsupported backends fail closed here.
+        """
+        del config
+        raise NotImplementedError(
+            f"{self.backend_type} does not support declarative floating-root servos"
+        )
+
+    def set_floating_root_servo_target(
+        self, body_name: str, pose: Any, env_ids: Any = None
+    ) -> None:
+        """Persist a world xyz + wxyz target on all or selected environments."""
+        del body_name, pose, env_ids
+        raise NotImplementedError(
+            f"{self.backend_type} does not support declarative floating-root servos"
+        )
+
+    def set_floating_root_servo_gains(
+        self,
+        body_name: str,
+        *,
+        kp_t: Any = None,
+        kd_t: Any = None,
+        kp_r: Any = None,
+        kd_r: Any = None,
+        env_ids: Any = None,
+    ) -> None:
+        """Write scalar or selected-row isotropic gains; ``None`` is unchanged."""
+        del body_name, kp_t, kd_t, kp_r, kd_r, env_ids
+        raise NotImplementedError(
+            f"{self.backend_type} does not support declarative floating-root servos"
+        )
+
+    def get_floating_root_servo_gains(self, body_name: str) -> FloatingRootServoGainBatch:
+        """Read detached per-environment gains for one declared servo."""
+        del body_name
+        raise NotImplementedError(
+            f"{self.backend_type} does not support declarative floating-root servos"
+        )
+
+    def get_floating_root_servo_wrench(self, body_name: str) -> FloatingRootServoWrench:
+        """Read the previous substep's origin-world force and body-frame torque."""
+        del body_name
+        raise NotImplementedError(
+            f"{self.backend_type} does not support declarative floating-root servos"
+        )
+
+    def set_floating_root_servo_target_tensor(
+        self, body_name: str, pose: Any, env_indices: Any = None
+    ) -> None:
+        """Write a full-width or selected-row target through the tensor lifecycle."""
+        del body_name, pose, env_indices
+        raise NotImplementedError(
+            f"{self.backend_type} does not support tensor floating-root servo targets"
+        )
+
+    def set_floating_root_servo_gains_tensor(
+        self, body_name: str, gains: Any, env_indices: Any = None
+    ) -> None:
+        """Write full-width or selected-row ``(kp_t, kd_t, kp_r, kd_r)`` values."""
+        del body_name, gains, env_indices
+        raise NotImplementedError(
+            f"{self.backend_type} does not support tensor floating-root servo gains"
+        )
+
+    def get_floating_root_servo_wrench_tensor(self, body_name: str) -> FloatingRootServoWrench:
+        """Return stable device views of the last-substep servo wrench."""
+        del body_name
+        raise NotImplementedError(
+            f"{self.backend_type} does not support tensor floating-root servo readback"
+        )
+
     def set_pre_step_control(self, fn: PreStepControlFn | None) -> None:
         """Register an env-owned policy-control to physics-control converter.
 
@@ -2412,6 +2539,17 @@ class SimBackend(abc.ABC):
         raise NotImplementedError(
             f"{self.__class__.__name__} does not expose reset term defaults for '{term}'"
         )
+
+    def get_reset_term_target_mask(self, term: str) -> np.ndarray | None:
+        """Return model columns actually written by a full-width reset term.
+
+        ``None`` means every column is written. A boolean one-dimensional mask
+        identifies selective terms such as actuator gains on mixed-servo models.
+        This is cold-path public metadata: packed transactions cache it and use
+        the same mask for native writes and committed-baseline promotion.
+        """
+        _validate_reset_term(term)
+        return None
 
     def materialize(self) -> None:
         """Finalize cold-path backend resources before reset/step."""
