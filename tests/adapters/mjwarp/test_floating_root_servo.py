@@ -58,7 +58,9 @@ _COMPOSITE_XML = _FREE_XML.replace(
 )
 
 
-def _backend(tmp_path: Path, kind="mjwarp", xml=_FREE_XML, name="model.xml", num_envs=2):
+def _backend(
+    tmp_path: Path, kind="mjwarp", xml=_FREE_XML, name="model.xml", num_envs=2, **options
+):
     path = tmp_path / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(xml)
@@ -67,6 +69,7 @@ def _backend(tmp_path: Path, kind="mjwarp", xml=_FREE_XML, name="model.xml", num
         if not bool(warp.get_device().is_cuda):
             pytest.skip("floating-root servo acceptance requires real CUDA")
     kwargs = {"np_dtype": np.float64} if kind == "mujoco" else {"nconmax": 32, "njmax": 32}
+    kwargs.update(options)
     backend = create_backend(
         kind, SceneCfg(model_file=str(path)), num_envs=num_envs, sim_dt=_DT, **kwargs
     )
@@ -296,6 +299,201 @@ def test_external_capture_servo_randomization_fails_closed_before_writes(
         np.testing.assert_array_equal(backend._dr_body_mass, mass_mirror_before)
     finally:
         backend.close()
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    (
+        ("target", [0, 0, 0, 0, 0, 0, 0], "target quaternion must be non-zero"),
+        ("target", [float("nan"), 0, 0, 1, 0, 0, 0], "servo target must contain finite values"),
+        ("gains", [1.0, -1.0, 1.0, 1.0], "servo gains must be non-negative"),
+    ),
+    ids=["zero-quaternion", "nan-position", "negative-gain"],
+)
+def test_tensor_setters_reject_invalid_values_before_writing(
+    tmp_path, field, value, message
+) -> None:
+    backend = _backend(tmp_path)
+    try:
+        _configure(backend)
+        table = getattr(backend._floating_root_servos["root"], field)
+        before = table.clone()
+        tensor = torch.tensor(value, dtype=torch.float32, device=table.device)
+        with pytest.raises(ValueError, match=message):
+            getattr(backend, f"set_floating_root_servo_{field}_tensor")(
+                "root", tensor.repeat(backend.num_envs, 1)
+            )
+        torch.testing.assert_close(table, before, rtol=0, atol=0)
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("rows", ([0, 0], [0, 2], [0, -1]), ids=["duplicate", "above", "negative"])
+def test_tensor_setters_reject_invalid_env_indices_before_writing(tmp_path, rows) -> None:
+    backend = _backend(tmp_path)
+    try:
+        _configure(backend)
+        servo = backend._floating_root_servos["root"]
+        before = servo.target.clone()
+        target = torch.tensor([[0.0, 0, 0, 1, 0, 0, 0]] * len(rows), device=servo.target.device)
+        index = torch.tensor(rows, dtype=torch.int64, device=servo.target.device)
+        with pytest.raises(ValueError, match="floating-root servo env_indices"):
+            backend.set_floating_root_servo_target_tensor("root", target, index)
+        torch.testing.assert_close(servo.target, before, rtol=0, atol=0)
+    finally:
+        backend.close()
+
+
+_SERVO_WRITE_VERDICTS = {
+    "floating-root servo target:servo_target",
+    "floating-root servo gains:non_negative",
+    "floating-root servo env_indices:rows",
+}
+
+
+def test_deferred_tensor_setters_latch_verdicts_without_host_reads(tmp_path) -> None:
+    backend = _backend(tmp_path, defer_tensor_validation=True)
+    try:
+        _configure(backend)
+        servo = backend._floating_root_servos["root"]
+        device = servo.target.device
+        rows = torch.tensor([0], dtype=torch.int64, device=device)
+        target = torch.tensor([[0.1, 0, 0, 2, 0, 0, 0]] * backend.num_envs, device=device)
+        gains = torch.tensor([[3.0, 5.0, 6.0, 7.0]] * backend.num_envs, device=device)
+
+        def writes() -> None:
+            backend.set_floating_root_servo_target_tensor("root", target)
+            backend.set_floating_root_servo_gains_tensor("root", gains)
+            backend.set_floating_root_servo_target_tensor("root", target[:1], rows)
+            backend.set_floating_root_servo_gains_tensor("root", gains[:1], rows)
+            backend.step_tensor(_ctrl(backend), nsteps=2)
+
+        writes()  # eager warm-up creates every verdict flag
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            writes()
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        torch.cuda.synchronize()
+        expected = target.clone()
+        expected[:, 3] = 1.0  # the (2, 0, 0, 0) quaternion is normalized on write
+        torch.testing.assert_close(servo.target, expected, rtol=0, atol=0)
+        torch.testing.assert_close(servo.gains, gains, rtol=0, atol=0)
+        verdicts = backend.tensor_validation_verdicts()
+        assert verdicts is not None and _SERVO_WRITE_VERDICTS <= set(verdicts.names)
+        backend.flush_tensor_validation()
+
+        target[1, 3:] = 0.0
+        gains[0, 1] = -1.0
+        backend.set_floating_root_servo_target_tensor("root", target)
+        backend.set_floating_root_servo_gains_tensor("root", gains)
+        with pytest.raises(ValueError) as caught:
+            backend.flush_tensor_validation()
+        assert "floating-root servo target quaternion must be non-zero" in str(caught.value)
+        assert "floating-root servo gains must be non-negative" in str(caught.value)
+        backend.flush_tensor_validation()  # the failing flush cleared every flag
+    finally:
+        backend.close()
+
+
+def test_deferred_out_of_range_servo_rows_fail_closed_at_flush(tmp_path) -> None:
+    backend = _backend(tmp_path, defer_tensor_validation=True)
+    try:
+        _configure(backend)
+        servo = backend._floating_root_servos["root"]
+        target = torch.tensor([[0.1, 0, 0, 1, 0, 0, 0]], device=servo.target.device)
+        first = torch.tensor([0], dtype=torch.int64, device=servo.target.device)
+        backend.set_floating_root_servo_target_tensor("root", target, first)
+        torch.cuda.synchronize()
+        index = torch.tensor([backend.num_envs], dtype=torch.int64, device=servo.target.device)
+        backend.set_floating_root_servo_target_tensor("root", target, index)
+        torch.cuda.synchronize()  # the clamped row is scattered; no device-side assert
+        with pytest.raises(ValueError, match="floating-root servo env_indices must contain"):
+            backend.flush_tensor_validation()
+    finally:
+        backend.close()
+
+
+def test_external_capture_records_servo_writes_and_defers_verdicts(tmp_path) -> None:
+    eager = _backend(tmp_path / "eager", name="eager.xml")
+    graphed = _backend(tmp_path / "graphed", name="graphed.xml")
+    try:
+        for backend in (eager, graphed):
+            _configure(backend)
+        device = graphed._floating_root_servos["root"].target.device
+        # Static graph inputs: refilled before every replay, never reallocated.
+        target = torch.tensor([[0.1, 0, 0, 2, 0, 0, 0]] * graphed.num_envs, device=device)
+        gains = torch.tensor([[3.0, 5.0, 6.0, 7.0]] * graphed.num_envs, device=device)
+        rows = torch.tensor([1], dtype=torch.int64, device=device)
+        selected = target[:1].clone()
+        ctrl = _ctrl(graphed)
+
+        def refill(k: int) -> None:
+            target[:, 0] = 0.1 + 0.01 * k
+            selected[:, 1] = -0.02 * k
+
+        def writes(backend) -> None:
+            backend.set_floating_root_servo_target_tensor("root", target)
+            backend.set_floating_root_servo_gains_tensor("root", gains)
+            backend.set_floating_root_servo_target_tensor("root", selected, rows)
+            backend.step_tensor(ctrl, nsteps=2)
+
+        def cycle(backend, k: int) -> None:
+            refill(k)
+            writes(backend)
+
+        def snapshot(backend) -> dict[str, torch.Tensor]:
+            servo = backend._floating_root_servos["root"]
+            state = backend.get_state_views(("qpos", "qvel"))
+            return {
+                **{name: value.clone() for name, value in state.items()},
+                "target": servo.target.clone(),
+                "gains": servo.gains.clone(),
+            }
+
+        def assert_matches_eager() -> None:
+            expected = snapshot(eager)
+            for name, value in snapshot(graphed).items():
+                torch.testing.assert_close(value, expected[name], rtol=0, atol=0)
+
+        for backend in (eager, graphed):  # warm every captured operation eagerly
+            cycle(backend, 0)
+        refill(1)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            with graphed.torch_graph_capture_scope() as capture:
+                writes(graphed)
+        verdicts = graphed.tensor_validation_verdicts()
+        assert verdicts is not None and _SERVO_WRITE_VERDICTS <= set(verdicts.names)
+        assert capture.host_transition_names == ("mjwarp.step_tensor",)
+        graph.replay()  # capture records without executing
+        capture.replay_host_transitions()
+        cycle(eager, 1)
+        torch.cuda.synchronize()
+        assert_matches_eager()
+        graphed.flush_tensor_validation()
+
+        for k in range(2, 8):
+            refill(k)
+            capture.check_replay_guards()
+            graph.replay()
+            capture.replay_host_transitions()
+            cycle(eager, k)
+            torch.cuda.synchronize()
+            assert_matches_eager()
+
+        refill(8)
+        target[0, 3:] = 0.0  # a zero quaternion reaches the captured write
+        capture.check_replay_guards()
+        graph.replay()
+        capture.replay_host_transitions()
+        with pytest.raises(ValueError, match="target quaternion must be non-zero"):
+            graphed.flush_tensor_validation()
+        graphed.flush_tensor_validation()  # flags were cleared by the failing flush
+    finally:
+        eager.close()
+        graphed.close()
 
 
 def test_generalized_body_actuator_and_interval_channels_stay_additive(tmp_path) -> None:
