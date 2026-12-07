@@ -87,6 +87,8 @@ torque = wrench.torque  # (num_envs, 3)，本体系力矩
 - `set_floating_root_servo_gains_tensor(body_name, gains, env_indices=None)`：全量或选中行 `(..., 4)` 张量，列序为 `(kp_t, kd_t, kp_r, kd_r)`；
 - `get_floating_root_servo_wrench_tensor(body_name)`：返回最近子步力和力矩的稳定 Torch 活跃视图。
 
+两个 setter 与 MJWarp 的其他 tensor 写入走同一套取值检查。后端默认的 strict 模式下，零目标四元数、非有限目标、负增益、重复或越界的 `env_indices` 都在调用点抛出 `ValueError`，写入之前即拒绝。`defer_tensor_validation=True` 时以及在 `torch_graph_capture_scope()` 内，同样的检查记入 `tensor_validation_verdicts()` 而不读设备，因此两个 setter 各先 eager 运行一次后都可以被捕获，回放时不产生 host 读取。
+
 其他适配器不支持的 tensor 方法会明确拒绝，不会静默退回 host 传输。
 
 ## Conformance

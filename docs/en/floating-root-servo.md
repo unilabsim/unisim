@@ -87,6 +87,8 @@ Both backends provide the same NumPy declaration, target, gain, and readback met
 - `set_floating_root_servo_gains_tensor(body_name, gains, env_indices=None)` with full or selected `(..., 4)` tensors ordered `(kp_t, kd_t, kp_r, kd_r)`;
 - `get_floating_root_servo_wrench_tensor(body_name)`, returning stable live Torch views of the last-substep force and torque.
 
+The two setters validate like every other MJWarp tensor write. In the backend's default strict mode a zero target quaternion, a non-finite target, a negative gain, or duplicate or out-of-range `env_indices` raises `ValueError` at the call site before anything is written. With `defer_tensor_validation=True`, and inside `torch_graph_capture_scope()`, the same checks latch into `tensor_validation_verdicts()` instead of reading the device, so both setters are capturable once each has run eagerly and a captured graph replays without a host read.
+
 Unsupported tensor methods on other adapters fail closed rather than silently falling back to host transfers.
 
 ## Conformance

@@ -50,10 +50,13 @@ from unisim.backend.base import (
     normalize_play_render_mode,
 )
 from unisim.backend.graph_capture import (
+    CaptureSafeRelease,
     DeviceVerdicts,
     ExternalGraphCapture,
     GraphCaptureError,
+    capture_scope_active,
     closing_capture,
+    release_parked,
 )
 from unisim.backend.model_index import CompiledModelIndex
 from unisim.dr._host import interval_payload_to_host, reset_payload_to_host_dict
@@ -848,6 +851,7 @@ class MjwarpBackend(SimBackend):
         # after a device step or a reset/forward lifecycle barrier. Keeping the
         # Warp storage alive lets D2H copies target the public NumPy cache
         # directly instead of allocating a temporary array on every refresh.
+        self._pinned_storage_owners: list[CaptureSafeRelease] = []
         self._qpos_cache_storage, self._qpos_cache = self._allocate_pinned_host_cache(
             self._device_data.qpos
         )
@@ -1011,6 +1015,7 @@ class MjwarpBackend(SimBackend):
         )
 
     def _require_entity_healthy(self) -> None:
+        release_parked()  # a host-side entry outside any capture
         if getattr(self, "_entity_faulted", False):
             raise RuntimeError("MJWarp backend is faulted after native submission; reconstruct it")
         if getattr(self, "_entity_closed", False):
@@ -2007,6 +2012,9 @@ class MjwarpBackend(SimBackend):
             device="cpu",
             pinned=True,
         )
+        # Warp frees pinned memory with cudaFreeHost in the array finalizer,
+        # which a capture forbids: park a storage collected during one.
+        self._pinned_storage_owners.append(CaptureSafeRelease(storage))
         return storage, storage.numpy()
 
     def _refresh_host_cache(self) -> None:
@@ -2327,6 +2335,9 @@ class MjwarpBackend(SimBackend):
             )
         if rule == "unit_quat":
             return torch.isfinite(value).all() & ((value.norm(dim=-1) - 1.0).abs() <= 1e-5).all()
+        if rule == "servo_target":
+            quat = value[..., 3:7]
+            return (quat.norm(dim=-1) > torch.finfo(value.dtype).tiny).all()
         raise ValueError(f"unknown mjwarp tensor value rule {rule!r}")
 
     def _torch_true_flag_value(self, device: Any) -> Any:
@@ -2339,11 +2350,13 @@ class MjwarpBackend(SimBackend):
 
     def _torch_rule_error(self, name: str, rule: str) -> str:
         if rule == "rows":
-            return f"mjwarp tensor env_indices must contain unique values in [0, {self._num_envs})"
+            return f"mjwarp tensor {name} must contain unique values in [0, {self._num_envs})"
         if rule == "finite":
             return f"mjwarp tensor {name} must contain finite values"
         if rule == "non_negative":
             return f"mjwarp tensor {name} must be non-negative"
+        if rule == "servo_target":
+            return "floating-root servo target quaternion must be non-zero"
         if rule == "solref":
             return f"mjwarp tensor {name} requires two positive or two non-positive values"
         if rule == "solimp":
@@ -3076,8 +3089,14 @@ class MjwarpBackend(SimBackend):
         the mode the Torch capture was opened with (``torch.cuda.graph``
         defaults to ``"global"``). Backend-owned graphs are bypassed so their
         MJWarp kernels are recorded directly, and tensor value checks latch
-        into :meth:`tensor_validation_verdicts`. ``step_tensor`` and
-        ``set_state_tensor_mask`` are capturable once each has run eagerly.
+        into :meth:`tensor_validation_verdicts`. ``step_tensor``,
+        ``set_state_tensor_mask`` and the floating-root servo target and gain
+        tensor setters are capturable once each has run eagerly. The cyclic
+        garbage collector is suspended while the scope is active so no graph
+        finalizer runs inside the capture; a pinned host storage that a
+        collection reaches during a capture is parked by
+        :class:`~unisim.backend.graph_capture.CaptureSafeRelease` and released
+        at the next host-side entry.
         """
         import torch
 
@@ -3112,19 +3131,20 @@ class MjwarpBackend(SimBackend):
             capture_mode=modes[capture_error_mode],
         )
         self._external_capture = capture
-        try:
-            with (
-                closing_capture(capture),
-                self._warp.ScopedDevice(self._warp.get_device(f"cuda:{device.index}")),
-                self._warp.ScopedStream(warp_stream, sync_enter=False),
-                warp_capture,
-            ):
-                yield capture
-            # Warp's handle owns the deferred frees of capture-time temporaries;
-            # it must live as long as the owner's graph.
-            capture.backend_graph = warp_capture.graph
-        finally:
-            self._external_capture = None
+        with _suspend_gc(), capture_scope_active():
+            try:
+                with (
+                    closing_capture(capture),
+                    self._warp.ScopedDevice(self._warp.get_device(f"cuda:{device.index}")),
+                    self._warp.ScopedStream(warp_stream, sync_enter=False),
+                    warp_capture,
+                ):
+                    yield capture
+                # Warp's handle owns the deferred frees of capture-time temporaries;
+                # it must live as long as the owner's graph.
+                capture.backend_graph = warp_capture.graph
+            finally:
+                self._external_capture = None
 
     def tensor_validation_verdicts(self) -> DeviceVerdicts | None:
         if not self._defer_tensor_validation and not len(self._tensor_verdicts):
@@ -4622,7 +4642,8 @@ class MjwarpBackend(SimBackend):
     def get_floating_root_servo_wrench_tensor(self, body_name: str) -> FloatingRootServoWrench:
         return self._floating_root_servo(body_name).wrench_tensor()
 
-    def _floating_root_servo_rows(self, env_indices: Any, device: Any) -> Any:
+    def _floating_root_servo_rows(self, env_indices: Any, device: Any) -> tuple[Any, Any]:
+        """Return selected rows and the device flag for unique in-range values."""
         import torch
 
         if not isinstance(env_indices, torch.Tensor):
@@ -4636,16 +4657,32 @@ class MjwarpBackend(SimBackend):
         )
         if rows.device != device:
             raise ValueError("floating-root servo target and env_indices must share one device")
-        if rows.shape[0]:
-            ordered = rows.sort().values
-            valid = bool((ordered[0] >= 0) and (ordered[-1] < self._num_envs))
-            if rows.shape[0] > 1:
-                valid = valid and bool((ordered[1:] != ordered[:-1]).all())
-            if not valid:
-                raise ValueError(
-                    f"floating-root servo env_indices must be unique in [0, {self._num_envs})"
-                )
-        return rows
+        valid = (
+            self._torch_rows_flag(rows) if rows.shape[0] else self._torch_true_flag_value(device)
+        )
+        return rows, valid
+
+    def _validate_floating_root_servo_write(
+        self, name: str, rule: str, value: Any, rows: Any, rows_valid: Any
+    ) -> None:
+        """Latch the value rules of one servo write; one read when eager, none when deferred."""
+        checks: list[tuple[str, str, Any, Any]] = []
+        if rows is not None:
+            checks.append(("floating-root servo env_indices", "rows", rows, rows_valid))
+        checks.append((name, rule, value, self._torch_value_flag(rule, value)))
+        self._validate_torch_fused(checks)
+
+    def _write_floating_root_servo(self, table: Any, values: Any, rows: Any) -> None:
+        """Copy full-width or selected rows on the execution stream.
+
+        Deferred validation latches the row verdict instead of reading it, so the
+        rows are clamped before the scatter: an invalid selection is reported at
+        the owner's flush instead of tripping a device-side assert here.
+        """
+        if rows is None:
+            table.copy_(values, non_blocking=True)
+            return
+        table.index_copy_(0, rows.clamp(0, self._num_envs - 1), values)
 
     def set_floating_root_servo_target_tensor(
         self, body_name: str, pose: Any, env_indices: Any = None
@@ -4654,8 +4691,8 @@ class MjwarpBackend(SimBackend):
 
         servo = self._floating_root_servo(body_name)
         device = servo.target.device
-        rows = (
-            None
+        rows, rows_valid = (
+            (None, None)
             if env_indices is None
             else self._floating_root_servo_rows(env_indices, device)
         )
@@ -4665,17 +4702,16 @@ class MjwarpBackend(SimBackend):
         )
         if target.device != device:
             raise ValueError(f"floating-root servo target must live on {device}")
+        self._validate_floating_root_servo_write(
+            "floating-root servo target", "servo_target", target, rows, rows_valid
+        )
         normalized = target.clone()
         norm = torch.linalg.vector_norm(normalized[:, 3:7], dim=-1, keepdim=True)
-        if not bool((norm > torch.finfo(target.dtype).tiny).all()):
-            raise ValueError("floating-root servo target quaternion must be non-zero")
-        normalized[:, 3:7] /= norm
+        # A flagged row keeps an arbitrary direction; its verdict fails closed.
+        normalized[:, 3:7] /= norm.clamp_min(torch.finfo(target.dtype).tiny)
         stream = self._floating_root_servo_write_stream(servo)
         with torch.cuda.stream(stream):
-            if rows is None:
-                servo.target.copy_(normalized, non_blocking=True)
-            else:
-                servo.target.index_copy_(0, rows, normalized)
+            self._write_floating_root_servo(servo.target, normalized, rows)
 
     def set_floating_root_servo_gains_tensor(
         self, body_name: str, gains: Any, env_indices: Any = None
@@ -4684,8 +4720,8 @@ class MjwarpBackend(SimBackend):
 
         servo = self._floating_root_servo(body_name)
         device = servo.gains.device
-        rows = (
-            None
+        rows, rows_valid = (
+            (None, None)
             if env_indices is None
             else self._floating_root_servo_rows(env_indices, device)
         )
@@ -4695,14 +4731,12 @@ class MjwarpBackend(SimBackend):
         )
         if values.device != device:
             raise ValueError(f"floating-root servo gains must live on {device}")
-        if not bool((values >= 0.0).all()):
-            raise ValueError("floating-root servo gains must be non-negative")
+        self._validate_floating_root_servo_write(
+            "floating-root servo gains", "non_negative", values, rows, rows_valid
+        )
         stream = self._floating_root_servo_write_stream(servo)
         with torch.cuda.stream(stream):
-            if rows is None:
-                servo.gains.copy_(values, non_blocking=True)
-            else:
-                servo.gains.index_copy_(0, rows, values)
+            self._write_floating_root_servo(servo.gains, values, rows)
 
     def _randomize_floating_root_servos(self, rows: np.ndarray) -> None:
         import torch
