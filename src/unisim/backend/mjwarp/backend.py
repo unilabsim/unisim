@@ -50,10 +50,13 @@ from unisim.backend.base import (
     normalize_play_render_mode,
 )
 from unisim.backend.graph_capture import (
+    CaptureSafeRelease,
     DeviceVerdicts,
     ExternalGraphCapture,
     GraphCaptureError,
+    capture_scope_active,
     closing_capture,
+    release_parked,
 )
 from unisim.backend.model_index import CompiledModelIndex
 from unisim.dr._host import interval_payload_to_host, reset_payload_to_host_dict
@@ -848,6 +851,7 @@ class MjwarpBackend(SimBackend):
         # after a device step or a reset/forward lifecycle barrier. Keeping the
         # Warp storage alive lets D2H copies target the public NumPy cache
         # directly instead of allocating a temporary array on every refresh.
+        self._pinned_storage_owners: list[CaptureSafeRelease] = []
         self._qpos_cache_storage, self._qpos_cache = self._allocate_pinned_host_cache(
             self._device_data.qpos
         )
@@ -1011,6 +1015,7 @@ class MjwarpBackend(SimBackend):
         )
 
     def _require_entity_healthy(self) -> None:
+        release_parked()  # a host-side entry outside any capture
         if getattr(self, "_entity_faulted", False):
             raise RuntimeError("MJWarp backend is faulted after native submission; reconstruct it")
         if getattr(self, "_entity_closed", False):
@@ -2007,6 +2012,9 @@ class MjwarpBackend(SimBackend):
             device="cpu",
             pinned=True,
         )
+        # Warp frees pinned memory with cudaFreeHost in the array finalizer,
+        # which a capture forbids: park a storage collected during one.
+        self._pinned_storage_owners.append(CaptureSafeRelease(storage))
         return storage, storage.numpy()
 
     def _refresh_host_cache(self) -> None:
@@ -3077,7 +3085,12 @@ class MjwarpBackend(SimBackend):
         defaults to ``"global"``). Backend-owned graphs are bypassed so their
         MJWarp kernels are recorded directly, and tensor value checks latch
         into :meth:`tensor_validation_verdicts`. ``step_tensor`` and
-        ``set_state_tensor_mask`` are capturable once each has run eagerly.
+        ``set_state_tensor_mask`` are capturable once each has run eagerly. The
+        cyclic garbage collector is suspended while the scope is active so no
+        graph finalizer runs inside the capture; a pinned host storage that a
+        collection reaches during a capture is parked by
+        :class:`~unisim.backend.graph_capture.CaptureSafeRelease` and released
+        at the next host-side entry.
         """
         import torch
 
@@ -3112,19 +3125,20 @@ class MjwarpBackend(SimBackend):
             capture_mode=modes[capture_error_mode],
         )
         self._external_capture = capture
-        try:
-            with (
-                closing_capture(capture),
-                self._warp.ScopedDevice(self._warp.get_device(f"cuda:{device.index}")),
-                self._warp.ScopedStream(warp_stream, sync_enter=False),
-                warp_capture,
-            ):
-                yield capture
-            # Warp's handle owns the deferred frees of capture-time temporaries;
-            # it must live as long as the owner's graph.
-            capture.backend_graph = warp_capture.graph
-        finally:
-            self._external_capture = None
+        with _suspend_gc(), capture_scope_active():
+            try:
+                with (
+                    closing_capture(capture),
+                    self._warp.ScopedDevice(self._warp.get_device(f"cuda:{device.index}")),
+                    self._warp.ScopedStream(warp_stream, sync_enter=False),
+                    warp_capture,
+                ):
+                    yield capture
+                # Warp's handle owns the deferred frees of capture-time temporaries;
+                # it must live as long as the owner's graph.
+                capture.backend_graph = warp_capture.graph
+            finally:
+                self._external_capture = None
 
     def tensor_validation_verdicts(self) -> DeviceVerdicts | None:
         if not self._defer_tensor_validation and not len(self._tensor_verdicts):
