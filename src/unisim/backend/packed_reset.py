@@ -450,24 +450,6 @@ class PackedResetTransaction:
         baselines are promoted only for the committed rows.
         """
         rows = self._validate_rows(rows)
-        capabilities = self.backend.get_tensor_capabilities()
-        if capabilities.mask_selected_reset_required and capabilities.mask_selected_reset:
-            if rows.shape[0] == 0:
-                return {
-                    "timing": {
-                        "packed_reset_compose_ms": 0.0,
-                        "packed_reset_commit_ms": 0.0,
-                        "packed_reset_total_ms": 0.0,
-                    }
-                }
-            qpos_full, qvel_full = self.state_views()
-            qpos_full.index_copy_(0, rows, qpos)
-            qvel_full.index_copy_(0, rows, qvel)
-            reset_mask = self._torch.zeros(
-                (int(self.backend.num_envs),), dtype=self._torch.bool, device=self.device
-            )
-            reset_mask.index_fill_(0, rows, True)
-            return self.commit_state_mask(reset_mask, qpos_full, qvel_full)
         started = time.perf_counter()
         finals = {field: self._staged_final(field) for field in self._staged}
         payload = self._reset_payload(
@@ -546,39 +528,10 @@ class PackedResetTransaction:
             return
 
         previous_rows, previous_poses = previous
-        if previous_rows.dtype == self._torch.bool:
-            raise ValueError("cannot mix row and mask mocap writes in one packed reset")
         keep = ~self._torch.isin(previous_rows, rows)
         self._mocap_staged[body_name] = (
             self._torch.cat((previous_rows[keep], rows)),
             self._torch.cat((previous_poses[keep], poses)),
-        )
-
-    def write_mocap_pose_mask(
-        self, body_name: str, reset_mask: Any, poses: Any
-    ) -> None:
-        """Stage full-width world-space poses selected by a fixed-width bool mask."""
-        capabilities = self.backend.get_tensor_capabilities()
-        if not capabilities.packed_reset_mocap:
-            raise NotImplementedError(
-                f"{self.backend.backend_type} does not support packed reset mocap writes"
-            )
-        if not isinstance(body_name, str) or not body_name:
-            raise TypeError("packed reset mocap body_name must be a non-empty string")
-        mask = self._validate_state_mask(reset_mask)
-        poses = self._validate_mocap_poses_count(poses, int(self.backend.num_envs))
-        previous = self._mocap_staged.get(body_name)
-        if previous is None:
-            self._mocap_staged[body_name] = (mask, poses)
-            return
-
-        previous_mask, previous_poses = previous
-        if previous_mask.dtype != self._torch.bool:
-            raise ValueError("cannot mix row and mask mocap writes in one packed reset")
-        selected = _expand_mask(mask, poses.ndim)
-        self._mocap_staged[body_name] = (
-            previous_mask | mask,
-            self._torch.where(selected, poses, previous_poses),
         )
 
     def commit_mocap_poses(self) -> dict:
@@ -696,12 +649,9 @@ class PackedResetTransaction:
         return values
 
     def _validate_mocap_poses(self, poses: Any, rows: Any) -> Any:
-        return self._validate_mocap_poses_count(poses, int(rows.shape[0]))
-
-    def _validate_mocap_poses_count(self, poses: Any, count: int) -> Any:
         if not isinstance(poses, self._torch.Tensor):
             raise TypeError("packed reset mocap poses must be a torch.Tensor")
-        expected = (count, 7)
+        expected = (int(rows.shape[0]), 7)
         if poses.dtype != self._torch.float32 or not poses.is_contiguous():
             raise TypeError("packed reset mocap poses must be contiguous float32")
         if poses.device != self.device:

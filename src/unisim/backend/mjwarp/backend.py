@@ -18,7 +18,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from os import PathLike
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import numpy as np
@@ -624,8 +623,6 @@ class MjwarpBackend(SimBackend):
         self._body_pair_sensor_plans: dict[str, MjwarpBodyPairContactPlan] = {}
         self._mocap_pose_bindings: dict[str, MocapPoseBinding] = {}
         self._mocap_tensor_pending = False
-        self._site_index_cache: dict[tuple[str, ...], Any] = {}
-        self._tensor_kinematics_bound = False
         self._body_pair_contact_views: dict[str, BodyPairContactData] = {}
         self._body_pair_contact_batches: dict[tuple[str, ...], BodyPairContactBatch] = {}
         self._body_pair_contacts_stale = False
@@ -2101,18 +2098,6 @@ class MjwarpBackend(SimBackend):
                 self._tracked_body_host_dirty = True
             self._tracked_body_state_dirty = False
 
-    def _publish_site_pose_state(self) -> None:
-        """Refresh native site transforms only when a site view is requested."""
-        self.flush_mocap_tensor_scatter()
-        if not self._authored_sensor_state_dirty and not self._tracked_body_state_dirty:
-            return
-        self._launch_final_state_refresh()
-        self._authored_sensor_state_dirty = False
-        if self._tracked_body_state_dirty:
-            if not self._host_cache_stale:
-                self._tracked_body_host_dirty = True
-            self._tracked_body_state_dirty = False
-
     def _clear_dynamic_sensor_rows(self, reset_mask: Any) -> None:
         """Clear acceleration/contact-phase sensor columns only on reset rows."""
         dynamic_sensor_columns = self._dynamic_sensor_column_mask
@@ -3067,12 +3052,8 @@ class MjwarpBackend(SimBackend):
             selected_reset_publication=SelectedResetPublication.AUTHORITATIVE_VIEWS,
             tracked_body_views=True,
             batched_body_pair_contacts=True,
-            site_pose_views=True,
-            site_jacobian_views=True,
-            site_state_kinematics=True,
             physics_step_data=True,
             mask_selected_reset=True,
-            mask_selected_reset_required=bool(getattr(self, "_nmocap", 0)),
             mask_selected_reset_full_refresh=True,
             external_graph_capture=True,
         )
@@ -4036,312 +4017,6 @@ class MjwarpBackend(SimBackend):
             ang_vel_w=blocks["track_angvel_w"],
         )
 
-    def _bind_tensor_kinematics(self) -> None:
-        if self._tensor_kinematics_bound:
-            return
-        import torch
-
-        model = self._cpu_model
-        device = self._stable_tensor_field_view("qpos").device
-        self._kinematic_body_names = tuple(
-            self._mujoco.mj_id2name(model, self._mujoco.mjtObj.mjOBJ_BODY, body_id)
-            or f"body_{body_id}"
-            for body_id in range(model.nbody)
-        )
-        self._kinematic_body_parent_ids = tuple(int(value) for value in model.body_parentid)
-        self._kinematic_body_mocap_ids = tuple(int(value) for value in model.body_mocapid)
-        self._kinematic_body_joint_ids = tuple(
-            tuple(
-                range(
-                    int(model.body_jntadr[i]),
-                    int(model.body_jntadr[i] + model.body_jntnum[i]),
-                )
-            )
-            for i in range(model.nbody)
-        )
-        self._kinematic_joint_types = tuple(int(value) for value in model.jnt_type)
-        self._kinematic_joint_qpos_addresses = tuple(int(value) for value in model.jnt_qposadr)
-        self._kinematic_joint_dof_addresses = tuple(int(value) for value in model.jnt_dofadr)
-        self._kinematic_dof_joint_ids = tuple(int(value) for value in model.dof_jntid)
-        self._kinematic_free_joint_type = int(self._mujoco.mjtJoint.mjJNT_FREE)
-        self._kinematic_slide_joint_type = int(self._mujoco.mjtJoint.mjJNT_SLIDE)
-        self._kinematic_hinge_joint_type = int(self._mujoco.mjtJoint.mjJNT_HINGE)
-        self._kinematic_body_positions = torch.as_tensor(
-            np.asarray(model.body_pos).copy(), dtype=torch.float32, device=device
-        )
-        self._kinematic_body_quaternions = torch.as_tensor(
-            np.asarray(model.body_quat).copy(), dtype=torch.float32, device=device
-        )
-        self._kinematic_joint_positions = torch.as_tensor(
-            np.asarray(model.jnt_pos).copy(), dtype=torch.float32, device=device
-        )
-        self._kinematic_joint_axes = torch.as_tensor(
-            np.asarray(model.jnt_axis).copy(), dtype=torch.float32, device=device
-        )
-        self._kinematic_site_positions = torch.as_tensor(
-            np.asarray(model.site_pos).copy(), dtype=torch.float32, device=device
-        )
-        self._kinematic_site_quaternions = torch.as_tensor(
-            np.asarray(model.site_quat).copy(), dtype=torch.float32, device=device
-        )
-        self._tensor_kinematics_bound = True
-
-    def get_site_pose_tensor(
-        self, site_names: Sequence[str], device: Any | None = None
-    ) -> Any:
-        import torch
-
-        self._require_entity_healthy()
-        if isinstance(site_names, (str, bytes)):
-            raise TypeError("mjwarp site pose names must be a sequence of strings")
-        names = tuple(site_names)
-        for name in names:
-            if name not in self._site_ids:
-                raise KeyError(f"mjwarp site {name!r} does not exist")
-        reference = self._stable_tensor_field_view("qpos")
-        if device is not None:
-            target = torch.device(device)
-            if target.type != reference.device.type or target.index not in (
-                None,
-                reference.device.index,
-            ):
-                raise ValueError(
-                    f"mjwarp site poses must live on {reference.device}, requested {device}"
-                )
-        self._publish_site_pose_state()
-        indices = self._site_index_cache.get(names)
-        if indices is None:
-            indices = torch.tensor(
-                [self._site_ids[name] for name in names],
-                dtype=torch.int64,
-                device=reference.device,
-            )
-            self._site_index_cache[names] = indices
-        position = self._stable_tensor_field_view("site_xpos").index_select(1, indices)
-        quaternion = self._stable_tensor_field_view("site_xquat").index_select(1, indices)
-        return SimpleNamespace(site_names=names, pos_w=position, quat_w=quaternion)
-
-    def get_site_jacobian_tensor(
-        self,
-        site_name: str,
-        dof_indices: Sequence[int],
-        device: Any | None = None,
-    ) -> Any:
-        import torch
-
-        self._require_entity_healthy()
-        if site_name not in self._site_ids:
-            raise KeyError(f"mjwarp site {site_name!r} does not exist")
-        qpos = self._stable_tensor_field_view("qpos")
-        if device is not None:
-            target = torch.device(device)
-            if target.type != qpos.device.type or target.index not in (None, qpos.device.index):
-                raise ValueError(f"mjwarp site Jacobians must live on {qpos.device}")
-        self._bind_tensor_kinematics()
-        requested = tuple(int(index) for index in dof_indices)
-        xanchor = self._stable_tensor_field_view("xanchor")
-        xaxis = self._stable_tensor_field_view("xaxis")
-        site_position = self.get_site_pose_tensor((site_name,), device=qpos.device).pos_w[:, 0]
-        jacp = qpos.new_zeros((self._num_envs, 3, len(requested)))
-        jacr = torch.zeros_like(jacp)
-        body_id = int(self._cpu_model.site_bodyid[self._site_ids[site_name]])
-        ancestor_joints: set[int] = set()
-        while body_id:
-            ancestor_joints.update(self._kinematic_body_joint_ids[body_id])
-            body_id = self._kinematic_body_parent_ids[body_id]
-        for column, dof in enumerate(requested):
-            if dof < 0 or dof >= self._nv:
-                raise IndexError(f"mjwarp site Jacobian DOF index {dof} exceeds width {self._nv}")
-            joint_id = self._kinematic_dof_joint_ids[dof]
-            if joint_id not in ancestor_joints:
-                continue
-            joint_type = self._kinematic_joint_types[joint_id]
-            if joint_type not in (
-                self._kinematic_hinge_joint_type,
-                self._kinematic_slide_joint_type,
-            ):
-                raise NotImplementedError(
-                    "mjwarp site Jacobians currently support hinge and slide joints"
-                )
-            axis = xaxis[:, joint_id]
-            if joint_type == self._kinematic_hinge_joint_type:
-                jacp[:, :, column] = torch.cross(
-                    axis, site_position - xanchor[:, joint_id], dim=-1
-                )
-                jacr[:, :, column] = axis
-            else:
-                jacp[:, :, column] = axis
-        return SimpleNamespace(
-            site_name=site_name, dof_indices=requested, jacp=jacp, jacr=jacr
-        )
-
-    def _site_kinematics_for_tensor_state(
-        self,
-        site_name: str,
-        qpos: Any,
-        env_indices: Any,
-        dof_indices: Sequence[int],
-        mocap_poses: Mapping[str, Any] | None,
-    ) -> Any:
-        import torch
-
-        from unisim.utils.math import quat_apply, quat_from_angle_axis, quat_mul
-
-        row_count = int(qpos.shape[0])
-        site_id = self._site_ids[site_name]
-        body_path = []
-        body_id = int(self._cpu_model.site_bodyid[site_id])
-        while body_id:
-            body_path.append(body_id)
-            body_id = self._kinematic_body_parent_ids[body_id]
-        body_path.reverse()
-
-        requested = tuple(int(index) for index in dof_indices)
-        if any(index < 0 or index >= self._nv for index in requested):
-            raise IndexError(f"mjwarp site Jacobian DOF indices exceed width {self._nv}")
-        columns = {dof: column for column, dof in enumerate(requested)}
-        joint_origins: dict[int, Any] = {}
-        joint_axes: dict[int, Any] = {}
-        joint_types: dict[int, int] = {}
-
-        mocap_position = self._stable_tensor_field_view("mocap_pos").index_select(
-            0, env_indices
-        )
-        mocap_quaternion = self._stable_tensor_field_view("mocap_quat").index_select(
-            0, env_indices
-        )
-        position = qpos.new_zeros((row_count, 3))
-        quaternion = qpos.new_zeros((row_count, 4))
-        quaternion[:, 0] = 1.0
-        for body_id in body_path:
-            mocap_id = self._kinematic_body_mocap_ids[body_id]
-            if mocap_id >= 0:
-                body_name = self._kinematic_body_names[body_id]
-                if mocap_poses is not None and body_name in mocap_poses:
-                    pose = mocap_poses[body_name]
-                    position, quaternion = pose[:, :3], pose[:, 3:7]
-                else:
-                    position = mocap_position[:, mocap_id]
-                    quaternion = mocap_quaternion[:, mocap_id]
-                continue
-
-            free_joint = next(
-                (
-                    joint_id
-                    for joint_id in self._kinematic_body_joint_ids[body_id]
-                    if self._kinematic_joint_types[joint_id]
-                    == self._kinematic_free_joint_type
-                ),
-                None,
-            )
-            if free_joint is not None:
-                address = self._kinematic_joint_qpos_addresses[free_joint]
-                position = qpos[:, address : address + 3]
-                quaternion = qpos[:, address + 3 : address + 7]
-                continue
-
-            position = position + quat_apply(
-                quaternion, self._kinematic_body_positions[body_id].expand(row_count, 3)
-            )
-            quaternion = quat_mul(
-                quaternion,
-                self._kinematic_body_quaternions[body_id].expand(row_count, 4),
-            )
-            for joint_id in self._kinematic_body_joint_ids[body_id]:
-                joint_type = self._kinematic_joint_types[joint_id]
-                address = self._kinematic_joint_qpos_addresses[joint_id]
-                dof = self._kinematic_joint_dof_addresses[joint_id]
-                local_axis = self._kinematic_joint_axes[joint_id].expand(row_count, 3)
-                axis = quat_apply(quaternion, local_axis)
-                if joint_type == self._kinematic_hinge_joint_type:
-                    joint_position = self._kinematic_joint_positions[joint_id].expand(
-                        row_count, 3
-                    )
-                    origin = position + quat_apply(quaternion, joint_position)
-                    if dof in columns:
-                        joint_origins[dof] = origin
-                        joint_axes[dof] = axis
-                        joint_types[dof] = joint_type
-                    rotation = quat_from_angle_axis(
-                        qpos[:, address], local_axis
-                    )
-                    quaternion = quat_mul(quaternion, rotation)
-                    position = origin - quat_apply(quaternion, joint_position)
-                elif joint_type == self._kinematic_slide_joint_type:
-                    if dof in columns:
-                        joint_axes[dof] = axis
-                        joint_types[dof] = joint_type
-                    position = position + axis * qpos[:, address : address + 1]
-                else:
-                    raise NotImplementedError(
-                        "state-conditioned site kinematics supports hinge and slide joints"
-                    )
-
-        site_position = position + quat_apply(
-            quaternion, self._kinematic_site_positions[site_id].expand(row_count, 3)
-        )
-        site_quaternion = quat_mul(
-            quaternion, self._kinematic_site_quaternions[site_id].expand(row_count, 4)
-        )
-        jacp = qpos.new_zeros((row_count, 3, len(requested)))
-        jacr = torch.zeros_like(jacp)
-        for dof, column in columns.items():
-            joint_kind = joint_types.get(dof)
-            if joint_kind == self._kinematic_hinge_joint_type:
-                axis = joint_axes[dof]
-                jacp[:, :, column] = torch.cross(
-                    axis, site_position - joint_origins[dof], dim=-1
-                )
-                jacr[:, :, column] = axis
-            elif joint_kind == self._kinematic_slide_joint_type:
-                jacp[:, :, column] = joint_axes[dof]
-        return SimpleNamespace(
-            site_name=site_name,
-            pos_w=site_position,
-            quat_w=site_quaternion,
-            jacp=jacp,
-            jacr=jacr,
-        )
-
-    def get_site_kinematics_for_state_tensor(
-        self,
-        site_name: str,
-        env_indices: Any,
-        qpos: Any,
-        dof_indices: Sequence[int],
-        device: Any | None = None,
-        *,
-        mocap_poses: Mapping[str, Any] | None = None,
-    ) -> Any:
-        import torch
-
-        self._require_entity_healthy()
-        if site_name not in self._site_ids:
-            raise KeyError(f"mjwarp site {site_name!r} does not exist")
-        reference = self._stable_tensor_field_view("qpos")
-        if device is not None:
-            target = torch.device(device)
-            if target.type != reference.device.type or target.index not in (
-                None,
-                reference.device.index,
-            ):
-                raise ValueError(f"mjwarp site kinematics must live on {reference.device}")
-        if not isinstance(env_indices, torch.Tensor) or env_indices.device != reference.device:
-            raise ValueError(f"mjwarp site kinematics indices must live on {reference.device}")
-        if env_indices.dtype != torch.int64 or env_indices.ndim != 1:
-            raise TypeError("mjwarp site kinematics indices must be a 1-D int64 tensor")
-        if (
-            not isinstance(qpos, torch.Tensor)
-            or qpos.device != reference.device
-            or qpos.ndim != 2
-            or qpos.shape[0] != env_indices.shape[0]
-        ):
-            raise ValueError("mjwarp site kinematics qpos rows must match its environment indices")
-        self._bind_tensor_kinematics()
-        return self._site_kinematics_for_tensor_state(
-            site_name, qpos, env_indices, dof_indices, mocap_poses
-        )
-
     def _validate_tracked_body_names(self, body_names: Sequence[str] | None) -> tuple[str, ...]:
         declared = self._tracked_body_names
         assert declared is not None
@@ -4461,100 +4136,27 @@ class MjwarpBackend(SimBackend):
         )
 
     def set_mocap_pose_tensor(self, body_name: str, env_indices: Any, poses: Any) -> None:
-        """Stage one validated mocap write for the next device publication."""
-        self.set_mocap_poses_tensor(env_indices, {body_name: poses})
+        """Scatter one selected mocap write on device without a forward.
 
-    def set_mocap_poses_tensor(
-        self, env_indices: Any, poses_by_body: Mapping[str, Any]
-    ) -> None:
-        """Validate and stage selected mocap poses for one publication."""
+        The packed reset composer hands over device Torch tensors; mirror the
+        MuJoCo backend's contract by scattering straight into the device
+        mocap arrays. The forward replay that publishes the new poses to
+        kinematics/contacts is deferred to :meth:`flush_mocap_tensor_scatter`
+        so a transaction staging several mocap bodies pays one forward
+        instead of one per body. Host readers see the staged writes through
+        the same flush.
+        """
         import torch
 
-        self._require_entity_healthy()
-        if not isinstance(poses_by_body, Mapping):
-            raise TypeError("mjwarp mocap poses must be a mapping of body names to tensors")
-        if not poses_by_body:
-            return
-        mocap_ids: dict[str, int] = {}
-        for body_name in poses_by_body:
-            if not isinstance(body_name, str) or not body_name:
-                raise TypeError("mjwarp mocap body_name must be a non-empty string")
-            if body_name not in self._body_ids:
-                raise KeyError(f"mjwarp mocap body {body_name!r} does not exist")
-            mocap_id = int(self._cpu_model.body_mocapid[self._body_ids[body_name]])
-            if mocap_id < 0:
-                raise NotImplementedError(f"mjwarp body {body_name!r} is not a mocap body")
-            mocap_ids[body_name] = mocap_id
-        if not isinstance(env_indices, torch.Tensor) or env_indices.ndim != 1:
-            raise TypeError("mjwarp mocap env_indices must be a 1-D tensor")
-        mask = env_indices if env_indices.dtype == torch.bool else None
-        rows = None
-        if mask is not None:
-            if tuple(mask.shape) != (self._num_envs,):
-                raise ValueError(
-                    f"mjwarp mocap reset mask must have shape ({self._num_envs},)"
-                )
-            if mask.device != self._stable_tensor_field_view("qpos").device:
-                raise ValueError("mjwarp mocap reset mask must use the backend CUDA device")
-            row_count = self._num_envs
-        else:
-            rows = self._validate_torch_operand(
-                "mocap env_indices",
-                env_indices,
-                shape=(int(env_indices.shape[0]),),
-                dtype_name="torch.int64",
-                check_finite=False,
-            )
-            row_count = int(rows.shape[0])
-        validation = []
-        if rows is not None and row_count:
-            validation.append(("env_indices", "rows", rows, self._torch_rows_flag(rows)))
-        validated: dict[str, Any] = {}
-        for body_name, poses in poses_by_body.items():
-            pose_values = self._validate_torch_operand(
-                f"mocap poses for {body_name}",
-                poses,
-                shape=(row_count, 7),
-                check_finite=False,
-            )
-            validated[body_name] = pose_values
-            validation.extend((
-                (
-                    f"mocap poses for {body_name}",
-                    "finite",
-                    pose_values,
-                    self._torch_value_flag("finite", pose_values),
-                ),
-                (
-                    f"mocap poses for {body_name}",
-                    "unit_quat",
-                    pose_values[:, 3:],
-                    self._torch_value_flag("unit_quat", pose_values[:, 3:]),
-                ),
-            ))
-        self._validate_torch_fused(validation)
-        if row_count == 0:
-            return
-
-        device = env_indices.device
-        execution_stream = self._torch_execution_stream(device)
-        execution_stream.wait_stream(torch.cuda.current_stream(device))
-        with torch.cuda.stream(execution_stream):
-            mocap_pos = self._stable_tensor_field_view("mocap_pos")
-            mocap_quat = self._stable_tensor_field_view("mocap_quat")
-            for body_name, pose_values in validated.items():
-                mocap_id = mocap_ids[body_name]
-                if mask is None:
-                    assert rows is not None
-                    mocap_pos[rows, mocap_id] = pose_values[:, :3]
-                    mocap_quat[rows, mocap_id] = pose_values[:, 3:]
-                else:
-                    selected = mask[:, None]
-                    position = mocap_pos[:, mocap_id]
-                    quaternion = mocap_quat[:, mocap_id]
-                    position.copy_(torch.where(selected, pose_values[:, :3], position))
-                    quaternion.copy_(torch.where(selected, pose_values[:, 3:], quaternion))
-        torch.cuda.current_stream(device).wait_stream(execution_stream)
+        self._require_mocap_body(body_name)
+        if not isinstance(env_indices, torch.Tensor) or not isinstance(poses, torch.Tensor):
+            raise TypeError("MJWarp tensor mocap rows and poses must be torch.Tensor values")
+        rows = env_indices.detach().to(dtype=torch.int64)
+        mocap_id = self._mocap_id_of(body_name)
+        mocap_pos = self._torch_view(self._device_data.mocap_pos)
+        mocap_quat = self._torch_view(self._device_data.mocap_quat)
+        mocap_pos[rows, mocap_id] = poses[:, :3]
+        mocap_quat[rows, mocap_id] = poses[:, 3:]
         self._mocap_tensor_pending = True
         self._host_cache_stale = True
 

@@ -7,7 +7,6 @@ torch = pytest.importorskip("torch")
 
 from unisim import FakeBackend  # noqa: E402
 from unisim.backend.base import (  # noqa: E402
-    SelectedResetPublication,
     TensorDataPlane,
     TensorExecution,
     TensorLifecycleCapabilities,
@@ -31,18 +30,12 @@ class _ComposerBackend:
     backend_type = "composer-stub"
     num_envs = 4
 
-    def __init__(
-        self,
-        *,
-        packed_reset_mocap: bool = False,
-        mask_selected_reset_required: bool = False,
-    ) -> None:
+    def __init__(self, *, packed_reset_mocap: bool = False) -> None:
         self.device = torch.device("cpu")
         self.commits: list[tuple[object, object, object, TensorResetRandomizationPayload]] = []
         self.mask_commits: list[tuple[object, object, object, TensorResetRandomizationPayload]] = []
         self.mocap_writes: list[tuple[str, object, object]] = []
         self.packed_reset_mocap = packed_reset_mocap
-        self.mask_selected_reset_required = mask_selected_reset_required
         self.actuator_target_mask: np.ndarray | None = None
 
     def get_tensor_capabilities(self) -> TensorLifecycleCapabilities:
@@ -56,13 +49,6 @@ class _ComposerBackend:
             packed_reset=True,
             packed_reset_fields=PACKED_RESET_MODEL_FIELDS,
             packed_reset_mocap=self.packed_reset_mocap,
-            mask_selected_reset=self.mask_selected_reset_required,
-            mask_selected_reset_required=self.mask_selected_reset_required,
-            selected_reset_publication=(
-                SelectedResetPublication.AUTHORITATIVE_VIEWS
-                if self.mask_selected_reset_required
-                else None
-            ),
             process_topology=TensorProcessTopology.IN_PROCESS,
             data_plane=TensorDataPlane.DIRECT,
             stream_event_ownership="stub-completes-reset",
@@ -99,29 +85,6 @@ class _ComposerBackend:
         self.mocap_writes.append((body_name, rows, poses))
 
 
-class _MaskResetComposerBackend(_ComposerBackend):
-    def __init__(self) -> None:
-        super().__init__(packed_reset_mocap=True, mask_selected_reset_required=True)
-        self.qpos = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]])
-        self.qvel = torch.tensor([[1.0], [2.0], [3.0], [4.0]])
-        self.mocap = torch.zeros((4, 7), dtype=torch.float32)
-        self.applied_mask = None
-
-    def set_state_tensor_mask(self, reset_mask, qpos, qvel, randomization=None, **kwargs):
-        self.mask_commits.append((reset_mask.clone(), qpos.clone(), qvel.clone(), randomization))
-        self.applied_mask = reset_mask.clone()
-        self.qpos.copy_(torch.where(reset_mask[:, None], qpos, self.qpos))
-        self.qvel.copy_(torch.where(reset_mask[:, None], qvel, self.qvel))
-        return {"timing": {"set_state_tensor_mask_ms": 1.0}}
-
-    def set_mocap_pose_tensor(self, body_name, selector, poses):
-        self.mocap_writes.append((body_name, selector.clone(), poses.clone()))
-        if selector.dtype == torch.bool:
-            self.mocap.copy_(torch.where(selector[:, None], poses, self.mocap))
-        else:
-            self.mocap.index_copy_(0, selector, poses)
-
-
 def test_packed_reset_defaults_fail_closed() -> None:
     backend = FakeBackend()
     with pytest.raises(NotImplementedError, match="does not support packed reset"):
@@ -146,27 +109,6 @@ def test_unsupported_tensor_lifecycle_rejects_packed_reset_declaration() -> None
         TensorLifecycleCapabilities(
             execution=TensorExecution.UNSUPPORTED,
             packed_reset_mocap=True,
-        )
-    with pytest.raises(ValueError, match="unsupported tensor lifecycle"):
-        TensorLifecycleCapabilities(
-            execution=TensorExecution.UNSUPPORTED,
-            mask_selected_reset_required=True,
-        )
-
-
-def test_mask_selected_reset_requirement_requires_mask_capability() -> None:
-    with pytest.raises(ValueError, match="requirement requires mask-selected reset"):
-        TensorLifecycleCapabilities(
-            execution=TensorExecution.DEVICE_RESIDENT,
-            state_views=True,
-            state_fields=frozenset({"qpos", "qvel"}),
-            selected_reset=True,
-            selected_reset_publication=SelectedResetPublication.AUTHORITATIVE_VIEWS,
-            process_topology=TensorProcessTopology.IN_PROCESS,
-            data_plane=TensorDataPlane.DIRECT,
-            stream_event_ownership="test-completes-reset",
-            torch_devices=("cpu",),
-            mask_selected_reset_required=True,
         )
 
 
@@ -379,87 +321,6 @@ def test_composer_stages_merges_and_commits_mocap_poses() -> None:
     assert result["timing"]["packed_reset_total_ms"] >= 0.0
     assert len(backend.commits) == 1
     assert backend.mocap_writes[-1][1].tolist() == [3]
-
-
-def test_mask_reset_required_row_commit_preserves_unselected_state_and_mocap() -> None:
-    backend = _MaskResetComposerBackend()
-    transaction = PackedResetTransaction(backend)
-    transaction.set_state_default(
-        torch.tensor([0.0, 0.0]),
-        torch.tensor([0.0]),
-    )
-    rows = torch.tensor([1, 3], dtype=torch.int64)
-    transaction.begin_state(rows)
-    transaction.write_state(
-        rows,
-        qpos_values=torch.tensor([[30.0, 40.0], [70.0, 80.0]]),
-        qvel_values=torch.tensor([[20.0], [40.0]]),
-    )
-    poses = torch.tensor(
-        [[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
-         [1.0, 2.0, 3.0, 1.0, 0.0, 0.0, 0.0]],
-        dtype=torch.float32,
-    )
-    transaction.write_mocap_pose("target", rows, poses)
-    qpos, qvel = transaction.state_views()
-
-    transaction.commit_state(rows, qpos.index_select(0, rows), qvel.index_select(0, rows))
-
-    torch.testing.assert_close(backend.applied_mask, torch.tensor([False, True, False, True]))
-    torch.testing.assert_close(
-        backend.qpos,
-        torch.tensor([[1.0, 2.0], [30.0, 40.0], [5.0, 6.0], [70.0, 80.0]]),
-    )
-    torch.testing.assert_close(backend.qvel, torch.tensor([[1.0], [20.0], [3.0], [40.0]]))
-    torch.testing.assert_close(backend.mocap[0], torch.zeros(7))
-    torch.testing.assert_close(backend.mocap[1], poses[0])
-    torch.testing.assert_close(backend.mocap[2], torch.zeros(7))
-    torch.testing.assert_close(backend.mocap[3], poses[1])
-    assert not backend.commits
-    assert len(backend.mask_commits) == 1
-
-
-def test_mask_mocap_writes_merge_by_selected_environment() -> None:
-    backend = _MaskResetComposerBackend()
-    transaction = PackedResetTransaction(backend)
-    first = torch.tensor(
-        [[10.0 + row, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0] for row in range(4)],
-        dtype=torch.float32,
-    )
-    second = torch.tensor(
-        [[20.0 + row, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0] for row in range(4)],
-        dtype=torch.float32,
-    )
-    first_mask = torch.tensor([True, False, False, True])
-    second_mask = torch.tensor([False, True, False, True])
-
-    transaction.write_mocap_pose_mask("target", first_mask, first)
-    transaction.write_mocap_pose_mask("target", second_mask, second)
-    transaction.commit_mocap_poses()
-
-    assert len(backend.mocap_writes) == 1
-    name, merged_mask, merged_poses = backend.mocap_writes[0]
-    assert name == "target"
-    torch.testing.assert_close(merged_mask, torch.tensor([True, True, False, True]))
-    torch.testing.assert_close(merged_poses, torch.tensor(
-        [[10.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
-         [21.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
-         [12.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
-         [23.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]],
-    ))
-    torch.testing.assert_close(backend.mocap[:, 0], torch.tensor([10.0, 21.0, 0.0, 23.0]))
-
-
-def test_mask_mocap_write_rejects_mixing_row_and_mask_selectors() -> None:
-    transaction = PackedResetTransaction(_MaskResetComposerBackend())
-    pose = torch.tensor([[1.0, 2.0, 3.0, 1.0, 0.0, 0.0, 0.0]])
-    transaction.write_mocap_pose("target", torch.tensor([0]), pose)
-    with pytest.raises(ValueError, match="cannot mix row and mask"):
-        transaction.write_mocap_pose_mask(
-            "target",
-            torch.tensor([False, True, False, False]),
-            torch.tensor([[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]] * 4),
-        )
 
 
 def test_composer_promotes_only_committed_rows() -> None:
