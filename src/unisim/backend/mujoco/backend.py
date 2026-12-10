@@ -86,6 +86,7 @@ from unisim.scene_layout import CompiledSceneLayout
 from unisim.utils.math import np_quat_apply, np_quat_apply_inverse
 
 from ..base import (
+    BodyPairContactBatch,
     CameraCfg,
     DebugOverlayGetter,
     HeightScanner,
@@ -106,6 +107,7 @@ from ..base import (
     TensorLifecycleCapabilities,
     TensorProcessTopology,
     TerrainSpawnData,
+    _aggregate_body_pair_contact_records,
     normalize_play_render_mode,
     validate_torch_device,
 )
@@ -610,6 +612,12 @@ class _MuJoCoSceneContext:
     cleanup_handle: Any | None = None
 
 
+@dataclass(frozen=True)
+class _MuJoCoBodyPairContactPlan:
+    sensor_adr: int
+    capacity: int
+
+
 def _build_mujoco_scene_context(scene: SceneCfg) -> _MuJoCoSceneContext:
     from unisim.backend.mujoco.xml import (
         materialize_hfield_attached_scene,
@@ -826,6 +834,8 @@ class MuJoCoBackend(SimBackend):
         self._refresh_pre_step_body_state = refresh_pre_step_body_state
         self._base_name = base_name
         self._push_body_name = push_body_name
+        self._body_pair_contact_plans: dict[str, _MuJoCoBodyPairContactPlan] = {}
+        self._body_pair_contact_batches: dict[tuple[str, ...], BodyPairContactBatch] = {}
         self._model_file = scene_context.model_source
         self._sim_dt = float(sim_dt)
         self._iterations = None if iterations is None else int(iterations)
@@ -2480,6 +2490,7 @@ class MuJoCoBackend(SimBackend):
             selected_reset_publication=SelectedResetPublication.AUTHORITATIVE_VIEWS,
             mask_selected_reset=True,
             mask_selected_reset_full_refresh=True,
+            batched_body_pair_contacts=True,
         )
 
     def get_public_state_widths(self) -> PublicStateWidths:
@@ -2596,6 +2607,132 @@ class MuJoCoBackend(SimBackend):
             torch.cuda.current_stream(target).synchronize()
         return result
 
+    def bind_body_pair_contact_views(
+        self, names: Sequence[str], device: Any | None = None
+    ) -> BodyPairContactBatch:
+        """Bind caller-ordered views over named native MuJoCo body-pair sensors."""
+        import torch
+
+        self._require_entity_healthy()
+        if isinstance(names, (str, bytes)) or not isinstance(names, Sequence):
+            raise TypeError("MuJoCo body-pair contact names must be a sequence of strings")
+        requested = tuple(names)
+        if not requested or any(not isinstance(name, str) or not name for name in requested):
+            raise TypeError("MuJoCo body-pair contact names must be non-empty strings")
+        if len(set(requested)) != len(requested):
+            raise ValueError(f"MuJoCo body-pair contact names must be unique: {requested}")
+        target = torch.device("cpu" if device is None else device)
+        if target.type != "cpu":
+            raise ValueError("MuJoCo body-pair contact views are CPU-resident")
+
+        for name in requested:
+            if name in self._body_pair_contact_plans:
+                continue
+            sensor_id = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_SENSOR, name)
+            if sensor_id < 0:
+                raise ValueError(f"MuJoCo body-pair contact sensor {name!r} was not found")
+            intprm = np.asarray(self._model.sensor_intprm[sensor_id], dtype=np.int64)
+            capacity = int(intprm[2])
+            if (
+                int(self._model.sensor_type[sensor_id]) != int(mujoco.mjtSensor.mjSENS_CONTACT)
+                or int(self._model.sensor_objtype[sensor_id]) != int(mujoco.mjtObj.mjOBJ_BODY)
+                or int(self._model.sensor_reftype[sensor_id]) != int(mujoco.mjtObj.mjOBJ_BODY)
+                or int(intprm[0]) != 123
+                or int(intprm[1]) != 0
+                or capacity <= 0
+                or int(self._model.sensor_dim[sensor_id]) != capacity * 14
+            ):
+                raise ValueError(
+                    f"MuJoCo contact sensor {name!r} must be an ordered body pair with "
+                    "data='found force dist pos normal tangent', reduce='none', and num > 0"
+                )
+            if int(self._model.sensor_objid[sensor_id]) == int(
+                self._model.sensor_refid[sensor_id]
+            ):
+                raise ValueError(f"MuJoCo body-pair contact sensor {name!r} uses one body twice")
+            self._body_pair_contact_plans[name] = _MuJoCoBodyPairContactPlan(
+                sensor_adr=int(self._model.sensor_adr[sensor_id]),
+                capacity=capacity,
+            )
+
+        cached = self._body_pair_contact_batches.get(requested)
+        if cached is None:
+            cached = BodyPairContactBatch(
+                sensor_names=requested,
+                active=torch.zeros((self._num_envs, len(requested)), dtype=torch.bool),
+                count=torch.zeros((self._num_envs, len(requested)), dtype=torch.int32),
+                position_w=torch.zeros((self._num_envs, len(requested), 3), dtype=torch.float32),
+                force_w=torch.zeros((self._num_envs, len(requested), 3), dtype=torch.float32),
+            )
+            self._body_pair_contact_batches[requested] = cached
+        self.refresh_body_pair_contact_views(requested)
+        return cached
+
+    def refresh_body_pair_contact_views(self, names: Sequence[str] | None = None) -> None:
+        """Publish completed MuJoCo contact-sensor records into bound batches."""
+        import torch
+
+        self._require_entity_healthy()
+        if names is not None:
+            requested = tuple(names)
+            unknown = tuple(name for name in requested if name not in self._body_pair_contact_plans)
+            if unknown:
+                raise ValueError(f"MuJoCo body-pair contact views are not bound: {unknown}")
+        if not self._body_pair_contact_batches:
+            return
+
+        aggregates: dict[
+            str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        ] = {}
+        for batch in self._body_pair_contact_batches.values():
+            for name in batch.sensor_names:
+                if name in aggregates:
+                    continue
+                plan = self._body_pair_contact_plans[name]
+                width = plan.capacity * 14
+                sensor_values = self._sensor_data[
+                    :, plan.sensor_adr : plan.sensor_adr + width
+                ]
+                slots = np.asarray(sensor_values, dtype=np.float64).reshape(
+                    self._num_envs, plan.capacity, 14
+                )
+                aggregate = _aggregate_body_pair_contact_records(
+                    slots[:, 0, 0],
+                    slots[:, :, 1:],
+                    plan.capacity,
+                    sensor_name=name,
+                )
+                expected_found = np.where(
+                    np.arange(plan.capacity, dtype=np.int32)[None, :] < aggregate[1][:, None],
+                    aggregate[1][:, None],
+                    0,
+                )
+                if not np.allclose(slots[:, :, 0], expected_found, rtol=0.0, atol=1e-5):
+                    raise RuntimeError(
+                        f"native contact sensor {name!r} returned inconsistent slot counts"
+                    )
+                aggregates[name] = aggregate
+
+        for batch in self._body_pair_contact_batches.values():
+            for slot, name in enumerate(batch.sensor_names):
+                active, count, position, force = aggregates[name]
+                batch.active[:, slot].copy_(torch.as_tensor(active))
+                batch.count[:, slot].copy_(torch.as_tensor(count))
+                batch.position_w[:, slot].copy_(torch.as_tensor(position))
+                batch.force_w[:, slot].copy_(torch.as_tensor(force))
+
+    def _clear_body_pair_contact_views(self, rows: np.ndarray) -> None:
+        if not self._body_pair_contact_batches or not rows.size:
+            return
+        import torch
+
+        for batch in self._body_pair_contact_batches.values():
+            indices = torch.as_tensor(rows, dtype=torch.long, device=batch.active.device)
+            batch.active.index_fill_(0, indices, False)
+            batch.count.index_fill_(0, indices, 0)
+            batch.position_w.index_fill_(0, indices, 0.0)
+            batch.force_w.index_fill_(0, indices, 0.0)
+
     def _host_reset(self, env_ids: np.ndarray | None = None) -> None:
         """Reset each world to its own fixed variant's compiler default."""
         self._require_entity_healthy()
@@ -2626,9 +2763,17 @@ class MuJoCoBackend(SimBackend):
                     ),
                 )
             )
+            self._clear_body_pair_contact_views(ids)
             return
         if self._fixed_variant_build is None:
-            self._host_reset_default(env_ids)
+            ids = selected_rows(
+                np.arange(self._num_envs, dtype=np.int32)
+                if env_ids is None
+                else np.asarray(env_ids),
+                self._num_envs,
+            )
+            self._host_reset_default(ids)
+            self._clear_body_pair_contact_views(ids)
             return
         ids = selected_rows(
             (np.arange(self.num_envs, dtype=np.int32) if env_ids is None else np.asarray(env_ids)),
@@ -2640,6 +2785,7 @@ class MuJoCoBackend(SimBackend):
         ).copy()
         qvel = np.zeros((ids.size, self.nv), dtype=self._np_dtype)
         self._host_set_state(ids, qpos, qvel)
+        self._clear_body_pair_contact_views(ids)
 
     def get_root_state_layout(self, root_body_name: str) -> RootStateLayout:
         if self._entity_layout is not None:
@@ -3804,6 +3950,8 @@ class MuJoCoBackend(SimBackend):
         """
         if self._native_sensor_view is not None:
             self._sensor_data[:] = self._native_sensor_view
+            if self._body_pair_contact_batches:
+                self.refresh_body_pair_contact_views()
 
     def _sync_tracked_body_state(self, env_ids: np.ndarray | None = None) -> None:
         """Refresh tracked-body kinematics on the first read after a step.

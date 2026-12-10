@@ -45,6 +45,12 @@ The implementation declares accepted NumPy/Torch/CuPy input profiles, output pro
 
 `sensor.read()` returns a mapping from field name to its array or tensor. `sensor.output_specs` describes every field with its full shape (including environment rows), dtype, units, coordinate frame, dimension names, buffer owner, and reuse lifetime. A dimension may be `None` when its size varies. Plugins choose their own output structures; the contract does not require a regular marker grid or any fixed channel set.
 
+## Ordered body-pair contact batches
+
+`SimBackend.bind_body_pair_contact_views(names)` binds stable `BodyPairContactBatch` views in the requested sensor order. `refresh_body_pair_contact_views(names)` publishes the latest completed contact solve. Each slot exposes `active`, `count`, `position_w`, and `force_w` with shapes `(environment, slot)`, `(environment, slot)`, `(environment, slot, 3)`, and `(environment, slot, 3)`. Positions are arithmetic means of first-body surface witness points; forces are complete second-on-first pair resultants, including tangential components. Inactive rows contain zeros.
+
+MuJoCo and Motrix bindings require native `found`, `force`, `dist`, `pos`, `normal`, and `tangent` records with no backend reduction. Their configurable native record capacity is checked against the reported match count; overflow or inconsistent counts raise instead of publishing a partial aggregate. MJWarp retains its existing implementation and capacity behavior.
+
 ## UniTac boundary
 
 `create_tactile_sensor(tactile_type=..., num_envs=..., config=..., **kwargs)` lazily imports `unitac` and forwards `tactile_type` and the opaque config. Unitac exposes `create_tactile_sensor(tactile_type=..., num_envs=..., config=..., **kwargs) -> TactileSensor`.

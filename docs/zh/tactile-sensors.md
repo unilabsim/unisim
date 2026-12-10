@@ -44,6 +44,12 @@ UniSim 固定加载 `unitac` 包，`tactile_type="hydroshear"` 选择触觉实�
 
 `sensor.read()` 返回字段名到数组或张量的映射。`sensor.output_specs` 为每个字段声明完整形状（包含环境维度）、dtype、单位、坐标系、维度名称、缓冲区所有者和复用生命周期。尺寸可变的维度可标记为 `None`。插件自行选择输出结构；契约不要求规则 marker 网格或固定通道集合。
 
+## 有序刚体对接触批次
+
+`SimBackend.bind_body_pair_contact_views(names)` 按请求顺序绑定稳定的 `BodyPairContactBatch` 视图。`refresh_body_pair_contact_views(names)` 发布最近一次已完成接触求解。每个 slot 提供 `active`、`count`、`position_w` 和 `force_w`，形状依次为 `(environment, slot)`、`(environment, slot)`、`(environment, slot, 3)` 和 `(environment, slot, 3)`。位置是第一刚体表面接触见证点的算术平均值；力是第二刚体作用于第一刚体的完整刚体对合力，包括切向分量。无接触行均为零。
+
+MuJoCo 和 Motrix 绑定要求原生传感器提供 `found`、`force`、`dist`、`pos`、`normal`、`tangent`，且不做后端归约。可配置的原生接触记录容量会与报告的匹配数量核对；溢出或计数不一致时会报错，不发布不完整聚合。MJWarp 保留既有实现和容量行为。
+
 ## UniTac 边界
 
 `create_tactile_sensor(tactile_type=..., num_envs=..., config=..., **kwargs)` 延迟导入 `unitac`，并将 `tactile_type` 和不透明的 `config` 原样传入。Unitac 提供 `create_tactile_sensor(tactile_type=..., num_envs=..., config=..., **kwargs) -> TactileSensor`。

@@ -56,6 +56,7 @@ def tensor_capabilities(backend: MotrixBackend) -> TensorLifecycleCapabilities:
         state_views=True,
         state_fields=_SUPPORTED_STATE_FIELDS,
         sensor_views=True,
+        batched_body_pair_contacts=True,
         stepping=True,
         generalized_force_injection=backend._supports_generalized_force_injection,
         selected_reset=True,

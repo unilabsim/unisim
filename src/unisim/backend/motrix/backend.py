@@ -80,6 +80,7 @@ except ImportError:
     _MotrixRenderClosedError = ()
 
 from ..base import (
+    BodyPairContactBatch,
     CameraCfg,
     HeightScanner,
     HostBridgeTransferPlan,
@@ -95,6 +96,7 @@ from ..base import (
     TensorIOSpec,
     TensorLifecycleCapabilities,
     TerrainSpawnData,
+    _aggregate_body_pair_contact_records,
     normalize_play_render_mode,
     unsupported_debug_overlay_error,
 )
@@ -858,6 +860,8 @@ class MotrixBackend(SimBackend):
         self._whole_model_runtimes: tuple[Any, ...] = ()
         self._frame_quat_sensor_names = frozenset()
         self._sensor_widths = {}
+        self._body_pair_contact_plans: dict[str, int] = {}
+        self._body_pair_contact_batches: dict[tuple[str, ...], BodyPairContactBatch] = {}
         self._refreshed_sensor_values: dict[str, np.ndarray] = {}
         self._refreshed_sensor_rows = np.zeros((num_envs,), dtype=bool)
         self._joint_actuator_force_sensors: Mapping[str, tuple[Any, ...]] = {}
@@ -995,11 +999,30 @@ class MotrixBackend(SimBackend):
                     }
                     native_contact_identities = {
                         identity.name: (
-                            identity.reduce_mode,
-                            identity.reports_force,
-                            identity.reports_found,
-                            identity.value[0],
-                            identity.value[1],
+                            (
+                                "body_pair_full",
+                                identity.reduce_mode,
+                                identity.max_num,
+                                identity.value[0],
+                                identity.value[1],
+                            )
+                            if (
+                                identity.match_variant == "link_pair"
+                                and identity.reports_found
+                                and identity.reports_force
+                                and not identity.reports_torque
+                                and identity.reports_dist
+                                and identity.reports_pos
+                                and identity.reports_normal
+                                and identity.reports_tangent
+                            )
+                            else (
+                                identity.reduce_mode,
+                                identity.reports_force,
+                                identity.reports_found,
+                                identity.value[0],
+                                identity.value[1],
+                            )
                         )
                         for identity in sensor_inventory.contact_identities
                     }
@@ -1103,7 +1126,15 @@ class MotrixBackend(SimBackend):
                     )
                     found_contact_geom_pairs: dict[str, tuple[int, int]] = {}
                     for identity in sensor_inventory.contact_identities:
-                        if not identity.reports_found:
+                        if (
+                            not identity.reports_found
+                            or identity.reports_force
+                            or identity.reports_torque
+                            or identity.reports_dist
+                            or identity.reports_pos
+                            or identity.reports_normal
+                            or identity.reports_tangent
+                        ):
                             continue
                         if identity.match_variant != "geom_pair":
                             raise NotImplementedError(
@@ -2171,6 +2202,11 @@ class MotrixBackend(SimBackend):
         public_geoms = {
             f"{entity.name}/{geom.name}" for entity in layout.entities for geom in entity.geoms
         }
+        public_bodies = {
+            f"{entity.name}/{body_name}"
+            for entity in layout.entities
+            for body_name in entity.body_names
+        }
         site_names = tuple(str(model.site(site_id).name) for site_id in range(int(model.nsite)))
         if any(not site_name for site_name in site_names) or len(set(site_names)) != len(
             site_names
@@ -2201,6 +2237,37 @@ class MotrixBackend(SimBackend):
                     int(model.sensor_intprm[sensor_id, 1]),
                     int(model.sensor_intprm[sensor_id, 2]),
                 )
+                contact_capacity = int(intprm[2])
+                body_obj = int(mujoco.mjtObj.mjOBJ_BODY)
+                if (
+                    object_type == body_obj
+                    and reference_type == body_obj
+                    and intprm[0] == 123
+                    and intprm[1] == 0
+                    and contact_capacity > 0
+                ):
+                    if dimension != contact_capacity * 14:
+                        raise RuntimeError(
+                            "common body-pair contact sensor dimension disagrees with its fields"
+                        )
+                    body1 = str(model.body(int(model.sensor_objid[sensor_id])).name)
+                    body2 = str(model.body(reference_id).name)
+                    if body1 not in public_bodies or body2 not in public_bodies:
+                        raise RuntimeError(
+                            "Motrix body-pair contact sensor target is not a public body"
+                        )
+                    contracts[name] = _MotrixSourceSensorContract(
+                        identity=(
+                            "body_pair_full",
+                            msd.ContactSensorReduce.None_,
+                            contact_capacity,
+                            body1,
+                            body2,
+                        ),
+                        dimension=1 + contact_capacity * 13,
+                        sensor_kind="contact",
+                    )
+                    continue
                 if (
                     object_type != int(mujoco.mjtObj.mjOBJ_GEOM)
                     or reference_type != int(mujoco.mjtObj.mjOBJ_GEOM)
@@ -4176,6 +4243,8 @@ class MotrixBackend(SimBackend):
             t0 = time.perf_counter()
             self._portable_step_runtimes(nsteps)
             physics_ms = (time.perf_counter() - t0) * 1000.0
+            if self._body_pair_contact_batches:
+                self.refresh_body_pair_contact_views()
             t0 = time.perf_counter()
             self._invalidate_link_pose_cache()
             self._invalidate_link_velocity_cache()
@@ -4207,6 +4276,8 @@ class MotrixBackend(SimBackend):
             self._model.step_n(self._data, nsteps)
         self._advance_playback_time(nsteps)
         physics_ms = (time.perf_counter() - t0) * 1000.0
+        if self._body_pair_contact_batches:
+            self.refresh_body_pair_contact_views()
 
         t0 = time.perf_counter()
         self._invalidate_link_pose_cache()
@@ -4251,6 +4322,9 @@ class MotrixBackend(SimBackend):
             self._invalidate_link_pose_cache()
             self._invalidate_link_velocity_cache()
             refresh_cache_ms += (time.perf_counter() - t0) * 1000.0
+
+        if self._body_pair_contact_batches:
+            self.refresh_body_pair_contact_views()
 
         return {
             "timing": {
@@ -4890,6 +4964,7 @@ class MotrixBackend(SimBackend):
                     randomization=None,
                     native_state_rows=False,
                 )
+            self._clear_body_pair_contact_views(rows)
             return
         if not self._portable_mode:
             rows = (
@@ -4909,6 +4984,7 @@ class MotrixBackend(SimBackend):
                     (rows.size, nv),
                 )
                 self._host_set_state(rows, qpos.copy(), qvel.copy())
+            self._clear_body_pair_contact_views(rows)
             return
         self._require_portable_healthy("reset")
         rows = (
@@ -4928,6 +5004,7 @@ class MotrixBackend(SimBackend):
             roots=self._portable_default_roots[rows],
             root_mask=self._portable_default_root_mask(),
         )
+        self._clear_body_pair_contact_views(rows)
 
     def _portable_current_controls(self) -> np.ndarray:
         controls = np.empty((self._num_envs, self.num_actuators), dtype=self._np_dtype)
@@ -4991,6 +5068,7 @@ class MotrixBackend(SimBackend):
             roots=prepared.roots,
             root_mask=prepared.root_mask,
         )
+        self._clear_body_pair_contact_views(rows)
 
     def _portable_default_root_mask(self) -> np.ndarray:
         layout = self.get_scene_layout()
@@ -6666,6 +6744,144 @@ class MotrixBackend(SimBackend):
         from .tensor import sensor_view
 
         return sensor_view(self, name, device)
+
+    def bind_body_pair_contact_views(
+        self, names: Sequence[str], device: Any | None = None
+    ) -> BodyPairContactBatch:
+        """Bind caller-ordered views over named native Motrix body-pair sensors."""
+        import torch
+
+        if self._closed:
+            raise RuntimeError("Motrix body-pair contact views require an open backend")
+        if isinstance(names, (str, bytes)) or not isinstance(names, Sequence):
+            raise TypeError("Motrix body-pair contact names must be a sequence of strings")
+        requested = tuple(names)
+        if not requested or any(not isinstance(name, str) or not name for name in requested):
+            raise TypeError("Motrix body-pair contact names must be non-empty strings")
+        if len(set(requested)) != len(requested):
+            raise ValueError(f"Motrix body-pair contact names must be unique: {requested}")
+        target = torch.device("cpu" if device is None else device)
+        if target.type not in ("cpu", "cuda"):
+            raise ValueError("Motrix body-pair contact views require a CPU or CUDA Torch device")
+        if target.type == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("Motrix CUDA contact view requested but CUDA is unavailable")
+
+        scene_world = self._scene_world
+        if scene_world is None:
+            raise RuntimeError("Motrix body-pair contact views require a materialized backend")
+        native_contacts = {
+            str(sensor.name): sensor
+            for sensor in scene_world.sensors.contact
+            if sensor.name
+        }
+        for name in requested:
+            if name in self._body_pair_contact_plans:
+                continue
+            sensor = native_contacts.get(name)
+            if sensor is None:
+                raise ValueError(f"Motrix body-pair contact sensor {name!r} was not found")
+            report = sensor.report
+            if (
+                str(sensor.match_.variant) != "link_pair"
+                or sensor.reduce != mtx.msd.ContactSensorReduce.None_
+                or not report.found
+                or not report.force
+                or report.torque
+                or not report.dist
+                or not report.pos
+                or not report.normal
+                or not report.tangent
+            ):
+                raise ValueError(
+                    f"Motrix contact sensor {name!r} must be an ordered body pair with "
+                    "data='found force dist pos normal tangent' and reduce='none'"
+                )
+            capacity = int(sensor.max_num)
+            if capacity <= 0:
+                raise ValueError(f"Motrix contact sensor {name!r} must have num > 0")
+            expected_width = 1 + capacity * 13
+            native_values = np.asarray(self._host_read_sensor(name)).reshape(self._num_envs, -1)
+            if native_values.shape[1] != expected_width:
+                raise RuntimeError(
+                    f"Motrix contact sensor {name!r} has width {native_values.shape[1]}; "
+                    f"expected {expected_width} for max_num={capacity}"
+                )
+            self._body_pair_contact_plans[name] = capacity
+
+        cached = self._body_pair_contact_batches.get(requested)
+        if cached is None:
+            cached = BodyPairContactBatch(
+                sensor_names=requested,
+                active=torch.zeros(
+                    (self._num_envs, len(requested)), dtype=torch.bool, device=target
+                ),
+                count=torch.zeros(
+                    (self._num_envs, len(requested)), dtype=torch.int32, device=target
+                ),
+                position_w=torch.zeros(
+                    (self._num_envs, len(requested), 3), dtype=torch.float32, device=target
+                ),
+                force_w=torch.zeros(
+                    (self._num_envs, len(requested), 3), dtype=torch.float32, device=target
+                ),
+            )
+            self._body_pair_contact_batches[requested] = cached
+        elif cached.active.device != target:
+            raise ValueError(
+                f"Motrix contact batch {requested} is already bound on {cached.active.device}"
+            )
+        self.refresh_body_pair_contact_views(requested)
+        return cached
+
+    def refresh_body_pair_contact_views(self, names: Sequence[str] | None = None) -> None:
+        """Publish completed Motrix contact-sensor records into bound batches."""
+        import torch
+
+        if self._closed:
+            raise RuntimeError("Motrix body-pair contact views require an open backend")
+        if names is not None:
+            requested_names = tuple(names)
+            unknown = tuple(
+                name for name in requested_names if name not in self._body_pair_contact_plans
+            )
+            if unknown:
+                raise ValueError(f"Motrix body-pair contact views are not bound: {unknown}")
+        if not self._body_pair_contact_batches:
+            return
+        aggregates: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        for batch in self._body_pair_contact_batches.values():
+            for name in batch.sensor_names:
+                if name in aggregates:
+                    continue
+                capacity = self._body_pair_contact_plans[name]
+                values = np.asarray(self._host_read_sensor(name)).reshape(self._num_envs, -1)
+                native_values = np.asarray(values, dtype=np.float64)
+                aggregates[name] = _aggregate_body_pair_contact_records(
+                    native_values[:, 0],
+                    native_values[:, 1:].reshape(self._num_envs, capacity, 13),
+                    capacity,
+                    sensor_name=name,
+                )
+        for batch in self._body_pair_contact_batches.values():
+            for slot, name in enumerate(batch.sensor_names):
+                active, count, position, force = aggregates[name]
+                device = batch.active.device
+                batch.active[:, slot].copy_(torch.as_tensor(active, device=device))
+                batch.count[:, slot].copy_(torch.as_tensor(count, device=device))
+                batch.position_w[:, slot].copy_(torch.as_tensor(position, device=device))
+                batch.force_w[:, slot].copy_(torch.as_tensor(force, device=device))
+
+    def _clear_body_pair_contact_views(self, rows: np.ndarray) -> None:
+        if not self._body_pair_contact_batches or not rows.size:
+            return
+        import torch
+
+        for batch in self._body_pair_contact_batches.values():
+            indices = torch.as_tensor(rows, dtype=torch.long, device=batch.active.device)
+            batch.active.index_fill_(0, indices, False)
+            batch.count.index_fill_(0, indices, 0)
+            batch.position_w.index_fill_(0, indices, 0.0)
+            batch.force_w.index_fill_(0, indices, 0.0)
 
     def step_tensor(self, ctrl: Any, nsteps: int = 1) -> dict | None:
         """Bridge one accelerator control tensor to CPU MotrixSim physics."""

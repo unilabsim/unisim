@@ -45,6 +45,12 @@ class _MotrixContactSensorIdentity:
     reduce_mode: Any
     reports_force: bool
     reports_found: bool
+    max_num: int
+    reports_torque: bool
+    reports_dist: bool
+    reports_pos: bool
+    reports_normal: bool
+    reports_tangent: bool
 
 
 @dataclass(frozen=True)
@@ -269,6 +275,12 @@ def _motrix_contact_sensor_identities(
                 reduce_mode=sensor.reduce,
                 reports_force=bool(sensor.report.force),
                 reports_found=bool(sensor.report.found),
+                max_num=int(sensor.max_num),
+                reports_torque=bool(sensor.report.torque),
+                reports_dist=bool(sensor.report.dist),
+                reports_pos=bool(sensor.report.pos),
+                reports_normal=bool(sensor.report.normal),
+                reports_tangent=bool(sensor.report.tangent),
             )
         )
     return tuple(identities)

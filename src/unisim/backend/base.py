@@ -1260,6 +1260,86 @@ class BodyPairContactBatch:
             )
 
 
+def _aggregate_body_pair_contact_records(
+    counts: Any,
+    records: Any,
+    capacity: int,
+    *,
+    sensor_name: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Aggregate normalized body-pair contact records for a batch of environments."""
+    if isinstance(capacity, bool) or not isinstance(capacity, (int, np.integer)):
+        raise TypeError("contact record capacity must be an integer")
+    if int(capacity) <= 0:
+        raise ValueError("contact record capacity must be positive")
+    capacity = int(capacity)
+    counts_float = np.asarray(counts, dtype=np.float64)
+    contact_records = np.asarray(records, dtype=np.float64)
+    if counts_float.ndim != 1 or contact_records.shape != (
+        counts_float.size,
+        capacity,
+        13,
+    ):
+        raise ValueError(
+            f"native contact sensor {sensor_name!r} must provide counts (E,) and "
+            f"records (E, {capacity}, 13)"
+        )
+    if not np.isfinite(counts_float).all() or np.any(counts_float < 0.0):
+        raise RuntimeError(f"native contact sensor {sensor_name!r} returned an invalid count")
+    counts_rounded = np.rint(counts_float)
+    if not np.allclose(counts_float, counts_rounded, rtol=0.0, atol=1e-5):
+        raise RuntimeError(f"native contact sensor {sensor_name!r} returned a non-integer count")
+    counts = counts_rounded.astype(np.int32)
+    overflow = counts > capacity
+    if np.any(overflow):
+        first_row = int(np.flatnonzero(overflow)[0])
+        raise RuntimeError(
+            f"native contact sensor {sensor_name!r} matched {int(counts[first_row])} contacts "
+            f"in environment {first_row}, exceeding its configured num={capacity}; "
+            "increase the native contact sensor capacity"
+        )
+
+    active = counts > 0
+    contact_mask = np.arange(capacity, dtype=np.int32)[None, :] < counts[:, None]
+    active_records = contact_records[contact_mask]
+    if not np.isfinite(active_records).all():
+        raise RuntimeError(
+            f"native contact sensor {sensor_name!r} returned non-finite contact data"
+        )
+    normal = active_records[:, 7:10]
+    tangent = active_records[:, 10:13]
+    normal_length = np.linalg.norm(normal, axis=-1)
+    tangent_length = np.linalg.norm(tangent, axis=-1)
+    if np.any(np.abs(normal_length - 1.0) > 1e-3) or np.any(
+        np.abs(tangent_length - 1.0) > 1e-3
+    ):
+        raise RuntimeError(
+            f"native contact sensor {sensor_name!r} returned invalid contact axes"
+        )
+
+    force_local = active_records[:, 0:3]
+    distance = active_records[:, 3:4]
+    midpoint_w = active_records[:, 4:7]
+    normal_w = active_records[:, 7:10]
+    tangent_w = active_records[:, 10:13]
+    tangent2_w = np.cross(normal_w, tangent_w)
+    force_world_first_to_second = (
+        force_local[:, 0:1] * normal_w
+        + force_local[:, 1:2] * tangent_w
+        + force_local[:, 2:3] * tangent2_w
+    )
+    first_surface_w = midpoint_w - 0.5 * distance * normal_w
+    env_ids = np.repeat(np.arange(counts.size, dtype=np.intp), counts)
+    position_w = np.zeros((counts.size, 3), dtype=np.float64)
+    force_w = np.zeros_like(position_w)
+    np.add.at(position_w, env_ids, first_surface_w)
+    np.add.at(force_w, env_ids, -force_world_first_to_second)
+    position_w /= np.maximum(counts, 1)[:, None]
+    position_w = position_w.astype(np.float32)
+    force_w = force_w.astype(np.float32)
+    return active, counts, position_w, force_w
+
+
 @dataclass(frozen=True)
 class SensorView:
     """Validated batch view over one or more named backend sensors.

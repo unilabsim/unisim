@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Added ordered body-pair contact batches to the public backend contract, with native MuJoCo and Motrix aggregation and capacity validation.
+
 ## 2.9.3 - 2026-12-03
 
 - Updated the `mujoco`, `mjwarp`, and `scene-compiler` extras to the MuJoCo 4.1.0 line (#604): `mujoco~=4.1.0`, `mujoco-warp~=4.1.0`, and the 4.1.0-aligned `mjbatch-uni==0.3.5`, with the upstream-compatible `warp-lang>=1.15` floor. The runtime gate now accepts only the 4.1 line so an older installation cannot load kernels written for the new layout. The 94-commit compatibility review found one required UniSim adaptation: upstream #1868 replaced `Data.geom_xmat`/`site_xmat` with quaternions, so fixed-variant static-frame refresh now writes `geom_xquat`/`site_xquat`; real-CUDA tests independently convert those quaternions and compare both eager and captured refreshes with MuJoCo CPU kinematics. MuJoCo 4.1.0 also removes `MjModel.geom_solmix`, so the shared-topology fail-closed coverage and bilingual architecture contract no longer name that removed field. Deterministic contact/constraint sorting and sparse Jacobian consolidation do not change UniSim's contact storage or `contact_force()` calling contract, and public aggregation follows `worldid`/`geom`/`efc_address` rather than constraint row order. Split FK retains the public `kinematics()` wrapper used by final-state refresh; the used model/data construction, reset, `set_const`, forward/step, sensor, and DR field surfaces remain compatible. Upstream #1972's batched mesh-hull neighbor loading comes from the released wheel. No local third-party patches for `_JTDACJ_sparse` or iterative linesearch are carried: upstream main `46d1c801` still has the lane-0/tile-sharing Hessian path and the 32-thread default for `nv <= 500`, while #2063 changes Newton iteration execution and requires a separate downstream benchmark before any upstream proposal.
