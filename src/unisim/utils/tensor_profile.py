@@ -50,7 +50,6 @@ def require_plugin_tensor_profile(
     torch_devices: Sequence[str],
     stream_event_ownership: str | None,
     cuda_graph: bool = False,
-    pose_sync: bool | None = None,
 ) -> None:
     """Enforce the tensor-profile rules shared by plugin capability declarations.
 
@@ -59,11 +58,6 @@ def require_plugin_tensor_profile(
     ordering, Torch devices are declared exactly when there is device output,
     and CUDA graph capture needs device output.
     """
-    if pose_sync is not None and tensor_pose_sync and not pose_sync:
-        raise ValueError(
-            "supports_tensor_pose_sync requires supports_pose_sync; tensor "
-            "pose sync is a transport profile of the same pose lifecycle"
-        )
     if cuda_graph and not device_output:
         raise ValueError("supports_cuda_graph requires supports_device_output")
     if device_output and not (tensor_pose_sync and operation_flag):

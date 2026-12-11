@@ -15,7 +15,7 @@ import mujoco  # noqa: E402
 import torch  # noqa: E402
 import warp  # noqa: E402
 
-from unisim import CameraAxes, FakeBatchRenderer, MjwarpBackend, MuJoCoBackend  # noqa: E402
+from unisim import FakeBatchRenderer, MjwarpBackend, MuJoCoBackend, PoseTensorView  # noqa: E402
 from unisim.dr.types import (  # noqa: E402
     FixedVariantPlan,
     ModelSourceDescriptor,
@@ -79,7 +79,6 @@ def _camera_tuples(cameras) -> list[tuple]:
             spec.offset_pos.tolist(),
             spec.offset_quat.tolist(),
             spec.fov_y,
-            spec.axes,
             spec.far,
         )
         for spec in cameras
@@ -116,7 +115,6 @@ def test_mjwarp_projects_the_same_canonical_scene_as_mujoco(tmp_path: Path) -> N
             reference.get_render_cameras(CAMERAS, width=16, height=8)
         )
         assert [spec.mount_body for spec in cameras] == [None, None, "slider", None]
-        assert all(spec.axes is CameraAxes.OPENGL for spec in cameras)
         with pytest.raises(ValueError, match="Camera 'nope' not found"):
             mjwarp.get_render_cameras(("nope",), width=8, height=8)
     finally:
@@ -162,9 +160,16 @@ def test_render_pose_follows_mjwarp_device_state(tmp_path: Path) -> None:
         body_pos[env, 0] = data.xpos[slider]
     renderer = FakeBatchRenderer(num_envs=2, num_cameras=1, width=size, height=size)
     renderer.materialize(scene)
+    renderer.bind_pose_layout(scene.body_names)
     renderer.bind_cameras((top,))
-    renderer.update_pose(body_pos, body_quat)
-    depth = renderer.render().depth[:, 0]
+    renderer.update_pose_tensor(
+        PoseTensorView(
+            scene.body_names,
+            torch.as_tensor(body_pos, dtype=torch.float32),
+            torch.as_tensor(body_quat, dtype=torch.float32),
+        )
+    )
+    depth = renderer.render_tensor().depth[:, 0]
     renderer.close()
 
     # At rest the sphere top is ``SLIDER_HEIGHT + radius`` below the camera, in the

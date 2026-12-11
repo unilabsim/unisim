@@ -361,192 +361,15 @@ def _render_conformance_mesh_scene() -> RenderSceneDescription:
 def assert_batch_renderer_conformance(
     renderer: BatchRenderer, *, depth_atol: float = 0.02
 ) -> None:
-    """Run cheap lifecycle and camera checks against a fresh batch renderer.
+    """Run lifecycle and camera checks against a fresh tensor-only renderer.
 
-    The canonical scene is one infinite ground plane at ``z = 0`` under a wide
-    thin slab owned by a single dynamic body, viewed by a world-fixed camera
-    that hangs two metres above the slab and looks straight down. Every
-    renderer must report the same depths: the slab top, the ground once the
-    slab is hidden, exactly ``far`` once the slab is beyond ``far``, and one
-    metre less once the slab is lifted. ``depth_atol`` relaxes the depth
-    checks for renderers whose background is an approximation. The helper
-    covers lifecycle ordering, camera binding, row selection, environment
-    origins, clipping, pose sync, camera filters, the tensor profile when
-    Torch is available, rebuild, and fail-closed rejection of undeclared
-    features. It mutates and closes the renderer, so run it on a dedicated
-    instance.
+    The canonical scene is one infinite ground plane under a wide thin slab
+    owned by one dynamic body. The check covers feature negotiation, camera
+    binding, row selection, environment origins, clipping, pose updates,
+    camera filters, rebuild, persistent outputs, and close. It mutates and
+    closes the renderer, so use a dedicated instance.
     """
-    capabilities = renderer.get_render_capabilities()
-    if not capabilities.supports_host_readback:
-        _assert_device_only_batch_renderer_conformance(renderer, depth_atol=depth_atol)
-        return
-    missing = tuple(
-        name
-        for name in ("supports_dynamic_bodies", "supports_primitives", "supports_plane")
-        if not getattr(capabilities, name)
-    )
-    assert not missing, (
-        f"batch renderer conformance requires {missing}; the canonical scene is a dynamic "
-        "slab over an infinite plane"
-    )
-    num_envs = renderer.num_envs
-    num_cameras = renderer.num_cameras
-    assert num_envs > 0 and num_cameras > 0
-    shape = (num_envs, num_cameras, renderer.height, renderer.width, 4)
-    slab = _render_conformance_scene()
-    slab_depth = _CONFORMANCE_CAMERA_HEIGHT - _CONFORMANCE_SLAB_HALF_HEIGHT
-    ground_depth = _CONFORMANCE_CAMERA_HEIGHT
-
-    def camera(name: str = "cam", **overrides: Any) -> CameraSpec:
-        values: dict[str, Any] = {
-            "name": name,
-            "width": renderer.width,
-            "height": renderer.height,
-            "fov_y": 90.0,
-            "offset_pos": [0.0, 0.0, _CONFORMANCE_CAMERA_HEIGHT],
-            "offset_quat": [1.0, 0.0, 0.0, 0.0],
-        }
-        values.update(overrides)
-        return CameraSpec(**values)
-
-    def camera_set(**overrides: Any) -> tuple[CameraSpec, ...]:
-        return tuple(camera(f"cam_{index}", **overrides) for index in range(num_cameras))
-
-    def expect_raises(error_type: type[Exception], fn) -> None:
-        try:
-            fn()
-        except error_type:
-            return
-        raise AssertionError(f"expected {error_type.__name__}")
-
-    # A scene feature the renderer does not declare fails closed at materialize.
-    if not capabilities.supports_transparency:
-        expect_raises(
-            UnsupportedCapabilityError,
-            lambda: renderer.materialize(_render_conformance_scene((1.0, 0.0, 0.0, 0.5))),
-        )
-    if not capabilities.supports_meshes:
-        mesh_scene = _render_conformance_mesh_scene()
-        expect_raises(UnsupportedCapabilityError, lambda: renderer.materialize(mesh_scene))
-
-    expect_raises(BackendError, lambda: renderer.render())
-    renderer.materialize(slab)
-    expect_raises(BackendError, lambda: renderer.materialize(slab))
-    expect_raises(BackendError, lambda: renderer.render())
-    expect_raises(ValueError, lambda: renderer.bind_cameras((*camera_set(), camera("extra"))))
-    renderer.bind_cameras(camera_set())
-
-    result = renderer.render()
-    assert result.rgbd.shape == shape and result.rgbd.dtype == np.float32
-    np.testing.assert_allclose(result.depth, slab_depth, atol=depth_atol)
-    assert np.all(result.rgb[..., 0] > result.rgb[..., 2]), "the slab must be red"
-
-    origins = np.zeros((num_envs, 3), dtype=np.float64)
-    origins[:, 0] = 3.0 * np.arange(num_envs)
-    origins[:, 1] = -1.5
-    moved = renderer.render(env_origins=origins)
-    np.testing.assert_allclose(moved.depth, slab_depth, atol=depth_atol)
-    selected = renderer.render(env_ids=np.arange(1), env_origins=origins)
-    assert selected.rgbd.shape == (1, num_cameras, renderer.height, renderer.width, 4)
-    np.testing.assert_allclose(selected.depth[0], moved.depth[0], atol=depth_atol)
-
-    # A pixel with no surface within `far` reports exactly `far`.
-    renderer.bind_cameras(camera_set(far=1.5))
-    np.testing.assert_allclose(renderer.render().depth, 1.5, atol=1e-5)
-
-    if capabilities.supports_camera_filter:
-        renderer.bind_cameras(camera_set(hidden_body_names=("slab",)))
-        hidden = renderer.render()
-        np.testing.assert_allclose(hidden.depth, ground_depth, atol=depth_atol)
-        assert np.all(hidden.rgb[..., 2] > hidden.rgb[..., 0]), "the ground must be blue"
-    else:
-        expect_raises(
-            UnsupportedCapabilityError,
-            lambda: renderer.bind_cameras(camera_set(hidden_body_names=("slab",))),
-        )
-    renderer.bind_cameras(camera_set())
-
-    rest_pos = np.zeros((num_envs, 1, 3), dtype=np.float64)
-    rest_quat = np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (num_envs, 1, 1))
-    lift_pos = rest_pos.copy()
-    lift_pos[..., 2] = 1.0
-    if capabilities.supports_pose_sync:
-        renderer.update_pose(lift_pos, rest_quat)
-        np.testing.assert_allclose(renderer.render().depth, slab_depth - 1.0, atol=depth_atol)
-        renderer.update_pose(rest_pos, rest_quat)
-    else:
-        expect_raises(UnsupportedCapabilityError, lambda: renderer.update_pose(lift_pos, rest_quat))
-
-    if (
-        capabilities.supports_tensor_pose_sync
-        and capabilities.supports_tensor_render
-        and capabilities.supports_device_output
-    ):
-        try:
-            import torch
-        except ImportError:
-            torch = None
-        if torch is not None:
-            candidates = []
-            if "cpu" in capabilities.torch_devices:
-                candidates.append(torch.device("cpu"))
-            if (
-                any(label.startswith("cuda") for label in capabilities.torch_devices)
-                and torch.cuda.is_available()
-            ):
-                candidates.append(torch.device("cuda", index=torch.cuda.current_device()))
-
-            def pose_at(height: float, device: Any) -> PoseTensorView:
-                pos_w = torch.zeros((num_envs, 1, 3), dtype=torch.float32, device=device)
-                quat_w = torch.zeros((num_envs, 1, 4), dtype=torch.float32, device=device)
-                pos_w[..., 2] = height
-                quat_w[..., 0] = 1.0
-                return PoseTensorView(body_names=("slab",), pos_w=pos_w, quat_w=quat_w)
-
-            renderer.bind_pose_layout(tuple(slab.body_names))
-            tensor_device = None
-            for candidate in candidates:
-                try:
-                    renderer.update_pose_tensor(pose_at(0.0, candidate))
-                except ValueError:
-                    continue
-                tensor_device = candidate
-                break
-            if tensor_device is not None:
-                tensor_origins = torch.as_tensor(origins, dtype=torch.float32).to(tensor_device)
-                tensor_result = renderer.render_tensor(tensor_origins)
-                assert tuple(int(size) for size in tensor_result.rgbd.shape) == shape
-                assert str(tensor_result.rgbd.dtype) == "torch.float16"
-                tensor_depth = tensor_result.depth.float().cpu().numpy()[..., 0]
-                np.testing.assert_allclose(tensor_depth, slab_depth, atol=depth_atol)
-                tensor_ids = torch.arange(1, dtype=torch.int64, device=tensor_device)
-                tensor_selected = renderer.render_tensor(tensor_origins, tensor_ids)
-                assert tuple(int(size) for size in tensor_selected.rgbd.shape) == (
-                    1, num_cameras, renderer.height, renderer.width, 4
-                )
-                repeated = renderer.render_tensor(tensor_origins)
-                assert repeated.rgbd is tensor_result.rgbd
-                renderer.update_pose_tensor(pose_at(1.0, tensor_device))
-                tensor_lifted = renderer.render_tensor(tensor_origins)
-                np.testing.assert_allclose(
-                    tensor_lifted.depth.float().cpu().numpy()[:, :, :, :, 0],
-                    slab_depth - 1.0,
-                    atol=depth_atol,
-                )
-                renderer.update_pose_tensor(pose_at(0.0, tensor_device))
-
-    if capabilities.supports_rebuild:
-        renderer.rebuild(slab)
-        # Rebuild invalidates the camera binding and every dynamic body pose.
-        expect_raises(BackendError, lambda: renderer.render())
-        renderer.bind_cameras(camera_set())
-        np.testing.assert_allclose(renderer.render().depth, slab_depth, atol=depth_atol)
-    else:
-        expect_raises(UnsupportedCapabilityError, lambda: renderer.rebuild(slab))
-
-    renderer.close()
-    renderer.close()
-    expect_raises(BackendError, lambda: renderer.render())
+    _assert_device_only_batch_renderer_conformance(renderer, depth_atol=depth_atol)
 
 
 def _assert_device_only_batch_renderer_conformance(
@@ -667,14 +490,6 @@ def _assert_device_only_batch_renderer_conformance(
             UnsupportedCapabilityError,
             lambda: renderer.bind_cameras(camera_set(hidden_body_names=("slab",))),
         )
-    expect_raises(UnsupportedCapabilityError, lambda: renderer.render())
-    expect_raises(
-        UnsupportedCapabilityError,
-        lambda: renderer.update_pose(
-            np.zeros((num_envs, 1, 3)), np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (num_envs, 1, 1))
-        ),
-    )
-
     if capabilities.supports_rebuild:
         renderer.rebuild(slab)
         expect_raises(BackendError, lambda: renderer.render_tensor())

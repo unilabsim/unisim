@@ -106,20 +106,12 @@ def tensor_rows(env_ids: Any, num_envs: int, torch: Any) -> np.ndarray:
     return selected_state_rows(env_ids.detach().cpu().numpy(), num_envs)
 
 
-class FakePoseSource(abc.ABC):
-    """The dynamic-body pose source shared by the fake reference implementations.
+class TensorPoseSource(abc.ABC):
+    """Tensor-only pose source shared by the fake perception implementations.
 
-    Poses live in NumPy, one row per environment and one slot per dynamic body
-    in the materialized scene's body order. ``update_pose`` writes selected
-    rows. ``update_pose_tensor`` validates a caller-owned CPU view and aliases
-    it without copying; the view then stays the pose source until the next
-    tensor pose update or ``close``, as the contract states, and every query
-    refreshes the NumPy arrays from it. An in-place write into the caller's
-    storage is therefore observed by the next query, the host and tensor read
-    paths always agree, and a host write in that window is shadowed.
-
-    List the mixin before the contract base class, whose defaults fail closed,
-    so these methods take their place.
+    ``update_pose_tensor`` validates and aliases a caller-owned CPU view. The
+    view stays live until the next tensor update or ``close``; each query
+    refreshes the fake renderer's internal NumPy arrays from that view.
     """
 
     _num_envs: int
@@ -155,27 +147,6 @@ class FakePoseSource(abc.ABC):
             self._body_pos[...] = self._tensor_pos.detach().cpu().numpy()
             self._body_quat[...] = self._tensor_quat.detach().cpu().numpy()
 
-    def update_pose(
-        self,
-        body_pos: np.ndarray,
-        body_quat: np.ndarray,
-        env_ids: Sequence[int] | np.ndarray | None = None,
-    ) -> None:
-        self._require_pose_source()
-        rows = selected_state_rows(env_ids, self._num_envs)
-        pos = np.asarray(body_pos, dtype=np.float64)
-        quat = np.asarray(body_quat, dtype=np.float64)
-        for name, value in (("body_pos", pos), ("body_quat", quat)):
-            expected = (rows.size, len(self._pose_body_names), 3 if name == "body_pos" else 4)
-            if value.shape != expected:
-                raise ValueError(f"{name} must have shape {expected}, got {value.shape}")
-            if not np.isfinite(value).all():
-                raise ValueError(f"{name} must be finite")
-        if not np.allclose(np.linalg.norm(quat, axis=-1), 1.0, rtol=_POSE_RTOL, atol=_POSE_ATOL):
-            raise ValueError("body_quat requires unit wxyz quaternions")
-        self._body_pos[rows] = pos
-        self._body_quat[rows] = quat
-
     def bind_pose_layout(self, body_names: Sequence[str]) -> None:
         self._require_pose_source()
         if self._tensor_layout is not None:
@@ -183,7 +154,7 @@ class FakePoseSource(abc.ABC):
         if isinstance(body_names, (str, bytes)) or not isinstance(body_names, Sequence):
             raise TypeError("tensor body_names must be a sequence of strings")
         names = tuple(body_names)
-        if not names or any(not isinstance(name, str) or not name for name in names):
+        if any(not isinstance(name, str) or not name for name in names):
             raise TypeError("tensor body names must be non-empty strings")
         if len(set(names)) != len(names):
             raise ValueError(f"tensor body_names must be unique: {names}")
@@ -222,8 +193,34 @@ class FakePoseSource(abc.ABC):
         return self._tensor_layout
 
 
+class FakePoseSource(TensorPoseSource):
+    """Ray-caster pose source with an additional NumPy host input profile."""
+
+    def update_pose(
+        self,
+        body_pos: np.ndarray,
+        body_quat: np.ndarray,
+        env_ids: Sequence[int] | np.ndarray | None = None,
+    ) -> None:
+        self._require_pose_source()
+        rows = selected_state_rows(env_ids, self._num_envs)
+        pos = np.asarray(body_pos, dtype=np.float64)
+        quat = np.asarray(body_quat, dtype=np.float64)
+        for name, value in (("body_pos", pos), ("body_quat", quat)):
+            expected = (rows.size, len(self._pose_body_names), 3 if name == "body_pos" else 4)
+            if value.shape != expected:
+                raise ValueError(f"{name} must have shape {expected}, got {value.shape}")
+            if not np.isfinite(value).all():
+                raise ValueError(f"{name} must be finite")
+        if not np.allclose(np.linalg.norm(quat, axis=-1), 1.0, rtol=_POSE_RTOL, atol=_POSE_ATOL):
+            raise ValueError("body_quat requires unit wxyz quaternions")
+        self._body_pos[rows] = pos
+        self._body_quat[rows] = quat
+
+
 __all__ = [
     "FakePoseSource",
+    "TensorPoseSource",
     "require_tensor_shape",
     "tensor_rows",
     "validated_cpu_tensor",

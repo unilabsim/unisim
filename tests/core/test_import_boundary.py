@@ -147,7 +147,7 @@ def test_visualization_resolves_render_many_on_first_access():
 
 
 def test_batch_render_contract_runs_without_torch_or_engine_sdks():
-    """The contract, the fake renderer, the factory, and conformance stay NumPy-only."""
+    """Cold-path contracts and lazy factories do not import optional runtimes."""
     code = """
 import importlib.abc
 import sys
@@ -188,12 +188,9 @@ camera = unisim.CameraSpec(
     offset_pos=[0.0, 0.0, 2.0], offset_quat=[1.0, 0.0, 0.0, 0.0])
 renderer = unisim.create_batch_renderer('fake', num_envs=2, num_cameras=1, width=8, height=8)
 renderer.materialize(scene)
+renderer.bind_pose_layout(scene.body_names)
 renderer.bind_cameras((camera,))
-result = renderer.render()
-assert result.rgbd.shape == (2, 1, 8, 8, 4)
-assert abs(float(result.depth[0, 0, 4, 4]) - 1.9) < 1e-6
-unisim.assert_batch_renderer_conformance(
-    unisim.create_batch_renderer('fake', num_envs=1, num_cameras=2, width=8, height=8))
+renderer.close()
 # The shipped identity is only planned, so it is refused before any import.
 try:
     unisim.create_batch_renderer('uniraster', num_envs=1, num_cameras=1, width=8, height=8)

@@ -38,7 +38,7 @@ A MuJoCo camera is an OpenGL frame that looks along `-Z` with `+Y` up. The contr
 
 ### Persistent outputs, caller-owned poses and streams
 
-The tensor profile follows the ray tensor lifecycle. `update_pose_tensor()` aliases one caller-owned pose view and never copies, `render_tensor()` launches on the caller's current stream without host readback or implicit synchronization, and its result is a `float16` view into a renderer-owned buffer that the next render with the same row count reuses. A consumer that keeps a result copies it. Device-only renderers need not implement NumPy pose writes or host readback; those host capabilities are independent of the tensor profile. `supports_variants` and `supports_dynamic_geometry` are reserved and must stay `False`: topology changes go through `rebuild()`, and this revision has no per-environment scene axis.
+The tensor profile follows the ray tensor lifecycle. `update_pose_tensor()` aliases one caller-owned pose view and never copies, `render_tensor()` launches on the caller's current stream without host readback or implicit synchronization, and its result is a `float16` view into a renderer-owned buffer that the next render with the same row count reuses. A consumer that keeps a result copies it. `supports_variants` and `supports_dynamic_geometry` are reserved and must stay `False`: topology changes go through `rebuild()`, and this revision has no per-environment scene axis.
 
 ### A declared plugin identity is not a released plugin
 

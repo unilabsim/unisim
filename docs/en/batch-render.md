@@ -12,9 +12,9 @@ All names are exported lazily-safe from the `unisim` package root, and the MuJoC
 - `RenderSceneDescription` — the detached visual scene consumed on the cold path.
 - `GeomType` / `geom_type(...)` — the geometry kinds (`plane`, `sphere`, `box`, `cylinder`, `capsule`, `ellipsoid`, `mesh`) and the fail-closed mapping from a kind name or a MuJoCo geom code, shared with the ray-query contract.
 - `MeshDescription` / `PoseTensorView` / `SiteFrameDescription` — the mesh asset, the caller-owned Torch pose view, and the site frame, shared with the ray-query contract.
-- `CameraSpec` / `CameraAxes` / `camera_axes_vectors(...)` — one pinhole camera, its axis convention, and the unit axes of each convention.
+- `CameraSpec` — one OpenGL pinhole camera.
 - `RendererCapabilities` — the fine-grained capability declaration.
-- `RenderOutputSpec` / `RenderResult` / `RenderTensorResult` — the fixed output format and the host and Torch result containers.
+- `RenderOutputSpec` / `RenderTensorResult` — the fixed output format and persistent Torch result container.
 - `require_render_scene_support(...)` / `require_camera_support(...)` — the fail-closed negotiation helpers.
 - `BATCH_RENDERER_SPECS` / `batch_renderer_spec(...)` — the declared plugin manifest, a tuple of `PluginSpec` records.
 - `create_batch_renderer(...)` — the lazy factory dispatch.
@@ -24,13 +24,13 @@ All names are exported lazily-safe from the `unisim` package root, and the MuJoC
 
 ## Type boundary
 
-The host profile is NumPy-only: scenes, cameras, poses, environment origins, and `render()` results are NumPy arrays. The tensor profile accepts and returns Torch tensors through `update_pose_tensor()` and `render_tensor()` without changing package import behavior. Engine-native models and data, Warp arrays, CUDA pointers, streams, events, light-field capsules, and every other renderer-private type must never appear in signatures or results. Importing `unisim` never imports an engine SDK or Torch; the contract lives in `unisim.perception.batch_render`, the reference renderer in `unisim.perception.fake_render`, and the MuJoCo-family projection in `unisim.backend.render_scene`. The descriptors and table validation shared with the ray-query contract live in `unisim.perception.descriptors`, the tensor-profile rules and the Torch device-label grammar in `unisim.utils.tensor_profile`, and the plugin manifest record and dispatch in `unisim.manifest` and `unisim.factory`; none of them imports an engine SDK or Torch either. Plugin packages are imported lazily by `create_batch_renderer()`, tensor methods import Torch lazily, and a missing package or entry point fails closed. A renderer may implement only the device-resident tensor profile; NumPy pose writes and host readback are independent optional capabilities.
+Cold-path scenes and cameras are detached NumPy descriptors. The runtime profile is tensor-only: `update_pose_tensor()` and `render_tensor()` accept and return Torch tensors without changing package import behavior. Engine-native models and data, Warp arrays, CUDA pointers, streams, events, light-field capsules, and every other renderer-private type must never appear in signatures or results. Importing `unisim` never imports an engine SDK or Torch; the contract lives in `unisim.perception.batch_render`, the reference renderer in `unisim.perception.fake_render`, and the MuJoCo-family projection in `unisim.backend.render_scene`. The descriptors and table validation shared with the ray-query contract live in `unisim.perception.descriptors`, the tensor-profile rules and the Torch device-label grammar in `unisim.utils.tensor_profile`, and the plugin manifest record and dispatch in `unisim.manifest` and `unisim.factory`; none of them imports an engine SDK or Torch either. Plugin packages are imported lazily by `create_batch_renderer()`, tensor methods import Torch lazily, and a missing package or entry point fails closed.
 
 ## Scene description
 
 `RenderSceneDescription` is a validated, detached, write-protected structure of arrays with one record per geom: `geom_types`, `geom_sizes` `(G, 3)`, `geom_local_pos` `(G, 3)`, `geom_local_quat` `(G, 4)` unit `wxyz`, `geom_body_ids` `(G,)`, and `geom_colors` `(G, 4)`, plus the dynamic-body axis `body_names`. Sizes follow the MuJoCo-style primitive conventions of the ray-query scene. A geom whose `geom_body_ids` is `-1` is static: its pose is already expressed in the environment-local frame and a renderer bakes it into its background. Every other geom belongs to the dynamic body it names, is expressed in that body's frame, and a renderer groups such geoms per body into a dynamic registry that it poses from the public pose source. `geom_names` default to `geom_<i>`, `geom_tags` are opaque source-qualified labels, `body_parent_ids` is the optional acyclic dynamic-body ancestry, and `approximations` lists the opaque labels of cold-path conversions that are not faithful to the native renderer.
 
-`geom_colors` are resolved display-referred sRGB RGBA values in `[0, 1]`; an alpha below one is transparency that the renderer must declare. A plane is the infinite `z = 0` plane of its geom frame with normal `+z` and ignores its sizes. A mesh geom references one deduplicated `MeshDescription` asset through `geom_mesh_ids`; its float32 points and flat triangle indices are in the geom frame and zero-area triangles are rejected. The mesh asset is one of the descriptors both perception contracts share, so a consumer binds one mesh representation for the ray and the render path, and both scene descriptions validate their tables with the same rules. `geom_types` may be built from kind names, `GeomType` members, or MuJoCo geom codes and is always stored as `GeomType` members; `axes` and `camera_axes` are always stored as `CameraAxes` members.
+`geom_colors` are resolved display-referred sRGB RGBA values in `[0, 1]`; an alpha below one is transparency that the renderer must declare. A plane is the infinite `z = 0` plane of its geom frame with normal `+z` and ignores its sizes. A mesh geom references one deduplicated `MeshDescription` asset through `geom_mesh_ids`; its float32 points and flat triangle indices are in the geom frame and zero-area triangles are rejected. The mesh asset is one of the descriptors both perception contracts share, so a consumer binds one mesh representation for the ray and the render path, and both scene descriptions validate their tables with the same rules. `geom_types` may be built from kind names, `GeomType` members, or MuJoCo geom codes and is always stored as `GeomType` members.
 
 ## Cameras
 
@@ -43,8 +43,8 @@ The output shape `(num_envs, num_cameras, height, width, 4)` is fixed at constru
 1. `materialize(scene)` binds the visual scene on the cold path. A scene with a feature the renderer does not declare fails closed, materializing twice fails, and every dynamic body pose is the identity until a pose update writes it.
 2. `bind_pose_layout(body_names)` fixes the dynamic-body identity axis of the tensor profile. The names must equal the scene's `body_names`, and the layout binds once.
 3. `bind_cameras(cameras)` binds exactly `num_cameras` cameras that share the renderer's resolution, use a declared axis convention, and name only bodies of the materialized scene. Mount and filter names resolve here, once; a render never resolves a name. Binding again replaces the previous camera set.
-4. `update_pose_tensor(pose)` aliases one caller-owned `PoseTensorView` for the whole batch. Renderers that also declare NumPy pose sync accept world-space `(rows, num_bodies, 3)` and `(rows, num_bodies, 4)` arrays through `update_pose(body_pos, body_quat, env_ids=None)`.
-5. `render_tensor(env_origins=None, env_ids=None)` returns persistent device views. Renderers that also declare host readback return detached host results through `render(env_ids=None, env_origins=None)`. `env_origins` is a `(num_envs, 3)` array of environment-frame origins in world space, with `None` meaning zero origins, and `env_ids` selects a validated subset of rows whose order the result rows follow.
+4. `update_pose_tensor(pose)` aliases one caller-owned `PoseTensorView` for the whole batch.
+5. `render_tensor(env_origins=None, env_ids=None)` returns persistent device views. `env_origins` is a `(num_envs, 3)` array of environment-frame origins in world space, with `None` meaning zero origins, and `env_ids` selects a validated subset of rows whose order the result rows follow.
 6. `rebuild(scene)` replaces the scene on the cold path. Topology, sizes, and mesh assets change only here, and the replacement invalidates the pose layout, the bound cameras, and every previously returned view.
 7. `close()` releases the renderer, is idempotent, and makes every later call fail.
 
@@ -53,14 +53,14 @@ renderer = create_batch_renderer("fake", num_envs=64, num_cameras=2, width=128, 
 renderer.materialize(scene)                  # cold path: validate and build
 renderer.bind_pose_layout(scene.body_names)  # cold path: fix the dynamic-body axis
 renderer.bind_cameras(cameras)               # cold path: resolve mounts and filters once
-renderer.update_pose(body_pos, body_quat)    # hot path: validated arrays
-result = renderer.render()                   # hot path: fixed shape, no unbounded allocation
+renderer.update_pose_tensor(pose)            # hot path: alias caller-owned tensors
+result = renderer.render_tensor()            # hot path: fixed shape, persistent device output
 renderer.close()
 ```
 
 ## Output and pose ownership
 
-Channels are R, G, B in `[0, 1]` followed by z-depth in metres measured along the optical axis. The host profile returns a `RenderResult` whose float32 `rgbd` array is detached from the renderer, so a later call does not overwrite it. The tensor profile returns a `RenderTensorResult` whose `rgbd` is a `float16` view into renderer-owned persistent buffers: the next `render_tensor()` with the same row count reuses it, a different row count gets its own buffer, and a consumer that keeps a result across calls copies it into storage it owns. RGB values in the tensor profile therefore carry `float16` precision.
+Channels are R, G, B in `[0, 1]` followed by z-depth in metres measured along the optical axis. `RenderTensorResult.rgbd` is a `float16` view into renderer-owned persistent buffers: the next `render_tensor()` with the same row count reuses it, a different row count gets its own buffer, and a consumer that keeps a result across calls copies it into storage it owns. RGB values in the tensor profile therefore carry `float16` precision.
 
 `update_pose_tensor()` aliases the caller's storage instead of copying it. The view must match the bound layout exactly, hold float32 tensors shaped `(num_envs, num_bodies, 3)` and `(num_envs, num_bodies, 4)` with unit `wxyz` quaternions on an accepted device, and have positive non-overlapping strides with innermost stride one, so a packed host-bridge packet is accepted as is. A renderer must not materialize `.contiguous()`, create a render-specific pose transfer, or synchronize the caller's stream. `render_tensor()` launches on the caller's current stream and performs no host readback or implicit synchronization.
 
@@ -70,13 +70,12 @@ Channels are R, G, B in `[0, 1]` followed by z-depth in metres measured along th
 
 | Field | Declares |
 | --- | --- |
-| `supports_host_readback` / `supports_pose_sync` | the NumPy result path of `render()` and the NumPy pose writes of `update_pose()` |
 | `supports_dynamic_bodies` / `supports_primitives` / `supports_meshes` / `supports_plane` / `supports_transparency` | which scene features render; a scene with an undeclared feature fails at `materialize()` |
 | `supports_camera_filter` / `supports_rebuild` | per-camera self-occlusion filters and the cold `rebuild()` replacement |
 | `supports_tensor_pose_sync` / `supports_tensor_render` / `supports_device_output` | the Torch-native profile of `update_pose_tensor()` and `render_tensor()` |
 | `torch_devices` / `stream_event_ownership` | the exact accepted Torch devices and the ordering policy, which is `caller` only |
 | `supports_cuda_graph` | that both tensor operations can be captured and replayed |
-| `camera_axes` / `camera_chunking` / `min_depth` | the OpenGL convention, whether cameras render in `none`, `fixed`, or `adaptive` chunks, and the smallest reportable z-depth |
+| `camera_chunking` / `min_depth` | whether cameras render in `none`, `fixed`, or `adaptive` chunks, and the smallest reportable z-depth |
 | `supports_variants` / `supports_dynamic_geometry` | reserved; both must stay `False` because this revision has no per-environment scene axis and no runtime geometry transport |
 
 ## MuJoCo-family projection
@@ -104,7 +103,7 @@ The projection is a static snapshot of the playback model, so visual domain rand
 
 ## Reference implementation and conformance
 
-`FakeBatchRenderer` is a NumPy analytic renderer built on `FakeRayCaster`; both fakes take their body poses and their CPU tensor input validation from `unisim.perception.fake_tensor`, so they accept the same tensor profile and report the same diagnostics. It declares host readback, pose sync, dynamic bodies, primitives, meshes, planes, camera filters, rebuild, the complete tensor profile on the CPU, the OpenGL camera convention, and fixed camera chunking. Its depth is exact for the analytic surfaces of the contract; its RGB is a headlight Lambert shade of `geom_colors` and not a physical match of any engine renderer, so conformance compares depth and surface identity and never RGB values. `assert_batch_renderer_conformance(renderer, depth_atol=0.02)` runs a canonical scene, one infinite ground plane under a wide thin slab owned by a single dynamic body and viewed by a camera two metres above it, through the lifecycle: feature negotiation, camera binding, row selection, environment origins, clipping at `far`, pose sync, camera filters, the tensor profile when Torch is available, rebuild, and close. It mutates and closes the renderer, so it runs on a dedicated instance; `depth_atol` relaxes the depth checks for a renderer whose background is an approximation.
+`FakeBatchRenderer` is a NumPy analytic renderer built on `FakeRayCaster`; both fakes take their body poses and their CPU tensor input validation from `unisim.perception.fake_tensor`, so they accept the same tensor profile and report the same diagnostics. It declares dynamic bodies, primitives, meshes, planes, camera filters, rebuild, the complete tensor profile on the CPU, the OpenGL camera convention, and fixed camera chunking. Its depth is exact for the analytic surfaces of the contract; its RGB is a headlight Lambert shade of `geom_colors` and not a physical match of any engine renderer, so conformance compares depth and surface identity and never RGB values. `assert_batch_renderer_conformance(renderer, depth_atol=0.02)` runs a canonical scene, one infinite ground plane under a wide thin slab owned by a single dynamic body and viewed by a camera two metres above it, through the lifecycle: feature negotiation, camera binding, row selection, environment origins, clipping at `far`, pose sync, camera filters, the tensor profile when Torch is available, rebuild, and close. It mutates and closes the renderer, so it runs on a dedicated instance; `depth_atol` relaxes the depth checks for a renderer whose background is an approximation.
 
 ## Plugin discovery
 

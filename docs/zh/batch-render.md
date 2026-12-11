@@ -12,9 +12,9 @@ UniSim 定义了 backend-neutral 的批量相机渲染契约，使渲染器实�
 - `RenderSceneDescription` —— 冷路径消费的 detached 视觉场景。
 - `GeomType` / `geom_type(...)` —— 几何类型（`plane`、`sphere`、`box`、`cylinder`、`capsule`、`ellipsoid`、`mesh`），以及从类型名或 MuJoCo geom code 出发、fail-closed 的映射，与 ray-query 契约共享。
 - `MeshDescription` / `PoseTensorView` / `SiteFrameDescription` —— mesh asset、调用方持有的 Torch 位姿 view 与 site 坐标系，与 ray-query 契约共享。
-- `CameraSpec` / `CameraAxes` / `camera_axes_vectors(...)` —— 单个针孔相机、其坐标轴约定，以及每种约定的单位坐标轴。
+- `CameraSpec` —— 单个 OpenGL 针孔相机。
 - `RendererCapabilities` —— 细粒度的 capability 声明。
-- `RenderOutputSpec` / `RenderResult` / `RenderTensorResult` —— 固定的输出格式，以及 host 与 Torch 结果容器。
+- `RenderOutputSpec` / `RenderTensorResult` —— 固定的输出格式与持久 Torch 结果容器。
 - `require_render_scene_support(...)` / `require_camera_support(...)` —— fail-closed 的协商辅助函数。
 - `BATCH_RENDERER_SPECS` / `batch_renderer_spec(...)` —— 已声明的插件清单，是由 `PluginSpec` 记录组成的 tuple。
 - `create_batch_renderer(...)` —— 惰性工厂分发。
@@ -24,13 +24,13 @@ UniSim 定义了 backend-neutral 的批量相机渲染契约，使渲染器实�
 
 ## 类型边界
 
-host profile 只使用 NumPy：场景、相机、位姿、环境原点与 `render()` 结果都是 NumPy 数组。tensor profile 通过 `update_pose_tensor()` 与 `render_tensor()` 接收并返回 Torch tensor，但不改变包导入行为。引擎原生 model 与 data、Warp 数组、CUDA 指针、stream、event、光场 capsule 以及任何其他渲染器私有类型都不得出现在签名或结果中。导入 `unisim` 不会导入任何引擎 SDK 或 Torch；契约位于 `unisim.perception.batch_render`，参考渲染器位于 `unisim.perception.fake_render`，MuJoCo family 投影位于 `unisim.backend.render_scene`。与 ray-query 契约共享的 descriptor 与表校验位于 `unisim.perception.descriptors`，tensor profile 规则与 Torch 设备标签文法位于 `unisim.utils.tensor_profile`，插件清单记录与分发位于 `unisim.manifest` 与 `unisim.factory`；它们同样不导入任何引擎 SDK 或 Torch。插件包由 `create_batch_renderer()` 惰性导入，tensor 方法惰性导入 Torch，缺失的包或入口会 fail closed。渲染器可以只实现 device-resident tensor profile；NumPy 位姿写入和 host readback 是彼此独立的可选能力。
+冷路径的场景和相机是 detached NumPy descriptor。运行时只提供 tensor profile：`update_pose_tensor()` 与 `render_tensor()` 接收并返回 Torch tensor，且不改变包导入行为。引擎原生 model 与 data、Warp 数组、CUDA 指针、stream、event、光场 capsule 以及任何其他渲染器私有类型都不得出现在签名或结果中。导入 `unisim` 不会导入任何引擎 SDK 或 Torch；契约位于 `unisim.perception.batch_render`，参考渲染器位于 `unisim.perception.fake_render`，MuJoCo family 投影位于 `unisim.backend.render_scene`。与 ray-query 契约共享的 descriptor 与表校验位于 `unisim.perception.descriptors`，tensor profile 规则与 Torch 设备标签文法位于 `unisim.utils.tensor_profile`，插件清单记录与分发位于 `unisim.manifest` 与 `unisim.factory`；它们同样不导入任何引擎 SDK 或 Torch。插件包由 `create_batch_renderer()` 惰性导入，tensor 方法惰性导入 Torch，缺失的包或入口会 fail closed。
 
 ## 场景描述
 
 `RenderSceneDescription` 是经过校验、detached 且写保护的 SoA 结构，为每个 geom 携带一条记录：`geom_types`、`geom_sizes` `(G, 3)`、`geom_local_pos` `(G, 3)`、`geom_local_quat` `(G, 4)`（单位 `wxyz`）、`geom_body_ids` `(G,)` 与 `geom_colors` `(G, 4)`，外加动态 body 轴 `body_names`。尺寸沿用 ray-query 场景的 MuJoCo 风格基元约定。`geom_body_ids` 为 `-1` 的 geom 是静态的：其位姿已经表达在环境局部坐标系中，渲染器把它烘焙进背景。其余每个 geom 属于它所指名的动态 body，表达在该 body 的坐标系中，渲染器按 body 把这些 geom 归入 dynamic registry，并用公开的位姿来源对其摆位姿。`geom_names` 默认为 `geom_<i>`，`geom_tags` 是 opaque 且 source-qualified 的标签，`body_parent_ids` 是可选的无环动态 body ancestry，`approximations` 列出与原生渲染器不一致的冷路径转换的 opaque 标签。
 
-`geom_colors` 是 `[0, 1]` 内已解析的 display-referred sRGB RGBA 值；小于 1 的 alpha 即透明度，渲染器必须声明该能力。plane 是其 geom 坐标系中法线为 `+z` 的无限 `z = 0` 平面，并忽略自身尺寸。mesh geom 通过 `geom_mesh_ids` 引用一个去重后的 `MeshDescription` asset；其 float32 点与扁平三角形索引位于 geom 坐标系中，零面积三角形会被拒绝。mesh asset 是两条感知契约共享的 descriptor 之一，因此消费者为 ray 路径与 render 路径绑定同一份 mesh 表示，并且两个场景描述用同一套规则校验各自的表。`geom_types` 可以由类型名、`GeomType` 成员或 MuJoCo geom code 构造，并始终以 `GeomType` 成员存储；`axes` 与 `camera_axes` 始终以 `CameraAxes` 成员存储。
+`geom_colors` 是 `[0, 1]` 内已解析的 display-referred sRGB RGBA 值；小于 1 的 alpha 即透明度，渲染器必须声明该能力。plane 是其 geom 坐标系中法线为 `+z` 的无限 `z = 0` 平面，并忽略自身尺寸。mesh geom 通过 `geom_mesh_ids` 引用一个去重后的 `MeshDescription` asset；其 float32 点与扁平三角形索引位于 geom 坐标系中，零面积三角形会被拒绝。mesh asset 是两条感知契约共享的 descriptor 之一，因此消费者为 ray 路径与 render 路径绑定同一份 mesh 表示，并且两个场景描述用同一套规则校验各自的表。`geom_types` 可以由类型名、`GeomType` 成员或 MuJoCo geom code 构造，并始终以 `GeomType` 成员存储。
 
 ## 相机
 
@@ -43,8 +43,8 @@ host profile 只使用 NumPy：场景、相机、位姿、环境原点与 `rende
 1. `materialize(scene)` 在冷路径绑定视觉场景。场景含有渲染器未声明的特性时 fail closed，重复 materialize 会失败，并且在 pose 更新写入之前，每个动态 body 的位姿都是单位位姿。
 2. `bind_pose_layout(body_names)` 固定 tensor profile 的动态 body 身份轴。名称必须等于场景的 `body_names`，且 layout 只绑定一次。
 3. `bind_cameras(cameras)` 恰好绑定 `num_cameras` 个相机，它们与渲染器分辨率一致、使用已声明的坐标轴约定，并且只指名已 materialize 场景中的 body。挂载与 filter 名称在此一次性解析；渲染从不解析名称。再次绑定会替换之前的相机集合。
-4. `update_pose_tensor(pose)` 为整个 batch alias 一个调用方持有的 `PoseTensorView`。同时声明 NumPy 位姿同步的渲染器也通过 `update_pose(body_pos, body_quat, env_ids=None)` 接受世界坐标系的 `(rows, num_bodies, 3)` 与 `(rows, num_bodies, 4)` 数组。
-5. `render_tensor(env_origins=None, env_ids=None)` 返回持久的设备 view。同时声明 host readback 的渲染器也通过 `render(env_ids=None, env_origins=None)` 返回 detached 的 host 结果。`env_origins` 是环境坐标系原点在世界坐标系中的 `(num_envs, 3)` 数组，`None` 表示零原点；`env_ids` 选取经校验的行子集，结果行遵循该顺序。
+4. `update_pose_tensor(pose)` 为整个 batch alias 一个调用方持有的 `PoseTensorView`。
+5. `render_tensor(env_origins=None, env_ids=None)` 返回持久的设备 view。`env_origins` 是环境坐标系原点在世界坐标系中的 `(num_envs, 3)` 数组，`None` 表示零原点；`env_ids` 选取经校验的行子集，结果行遵循该顺序。
 6. `rebuild(scene)` 在冷路径替换场景。拓扑、尺寸与 mesh asset 只能在此改变，替换会使 pose layout、已绑定的相机以及此前返回的每个 view 失效。
 7. `close()` 释放渲染器，可重复调用，并使之后的每次调用都失败。
 
@@ -53,14 +53,14 @@ renderer = create_batch_renderer("fake", num_envs=64, num_cameras=2, width=128, 
 renderer.materialize(scene)                  # 冷路径：校验并构建
 renderer.bind_pose_layout(scene.body_names)  # 冷路径：固定动态 body 轴
 renderer.bind_cameras(cameras)               # 冷路径：一次性解析挂载与 filter
-renderer.update_pose(body_pos, body_quat)    # 热路径：已校验的数组
-result = renderer.render()                   # 热路径：固定形状，无无界分配
+renderer.update_pose_tensor(pose)            # 热路径：alias 调用方持有的 tensor
+result = renderer.render_tensor()            # 热路径：固定形状，持久设备输出
 renderer.close()
 ```
 
 ## 输出与位姿所有权
 
-通道依次为 `[0, 1]` 内的 R、G、B，其后是沿光轴以米计量的 z 深度。host profile 返回 `RenderResult`，其 float32 `rgbd` 数组与渲染器 detached，因此后续调用不会覆盖它。tensor profile 返回 `RenderTensorResult`，其 `rgbd` 是指向渲染器持有的持久 buffer 的 `float16` view：下一次行数相同的 `render_tensor()` 会复用它，不同的行数会获得各自的 buffer，需要跨调用保留结果的消费者应把它拷贝到自己持有的存储中。因此 tensor profile 的 RGB 值带有 `float16` 精度。
+通道依次为 `[0, 1]` 内的 R、G、B，其后是沿光轴以米计量的 z 深度。`RenderTensorResult.rgbd` 是指向渲染器持有的持久 buffer 的 `float16` view：下一次行数相同的 `render_tensor()` 会复用它，不同的行数会获得各自的 buffer，需要跨调用保留结果的消费者应把它拷贝到自己持有的存储中。因此 tensor profile 的 RGB 值带有 `float16` 精度。
 
 `update_pose_tensor()` alias 调用方的存储而不是拷贝。该 view 必须与已绑定的 layout 完全一致，在受支持的设备上持有形状为 `(num_envs, num_bodies, 3)` 与 `(num_envs, num_bodies, 4)`、单位 `wxyz` 四元数的 float32 tensor，并且具有正的、互不重叠的 stride 且最内层 stride 为 1，因此 packed host-bridge packet 可以原样接受。渲染器不得显式物化 `.contiguous()`、创建渲染专属的位姿传输，或同步调用方的 stream。`render_tensor()` 在调用方的当前 stream 上启动，不进行 host readback，也不做隐式同步。
 
@@ -70,13 +70,12 @@ renderer.close()
 
 | 字段 | 声明的内容 |
 | --- | --- |
-| `supports_host_readback` / `supports_pose_sync` | `render()` 的 NumPy 结果路径与 `update_pose()` 的 NumPy 位姿写入 |
 | `supports_dynamic_bodies` / `supports_primitives` / `supports_meshes` / `supports_plane` / `supports_transparency` | 可渲染的场景特性；含未声明特性的场景在 `materialize()` 处失败 |
 | `supports_camera_filter` / `supports_rebuild` | 逐相机的自遮挡 filter 与冷路径的 `rebuild()` 替换 |
 | `supports_tensor_pose_sync` / `supports_tensor_render` / `supports_device_output` | `update_pose_tensor()` 与 `render_tensor()` 的 Torch-native profile |
 | `torch_devices` / `stream_event_ownership` | 精确接受的 Torch 设备与排序策略，后者只能是 `caller` |
 | `supports_cuda_graph` | 两个 tensor 操作都可以被 capture 与 replay |
-| `camera_axes` / `camera_chunking` / `min_depth` | OpenGL 坐标约定、相机是否按 `none`、`fixed` 或 `adaptive` chunk 渲染，以及可报告的最小 z 深度 |
+| `camera_chunking` / `min_depth` | 相机是否按 `none`、`fixed` 或 `adaptive` chunk 渲染，以及可报告的最小 z 深度 |
 | `supports_variants` / `supports_dynamic_geometry` | 预留；两者必须保持 `False`，因为本阶段没有逐环境场景轴，也没有运行时几何传输 |
 
 ## MuJoCo family 投影
@@ -104,7 +103,7 @@ renderer.close()
 
 ## 参考实现与一致性检查
 
-`FakeBatchRenderer` 是基于 `FakeRayCaster` 构建的 NumPy 解析渲染器；两个 fake 的 body 位姿与 CPU tensor 输入校验都取自 `unisim.perception.fake_tensor`，因此它们接受同一套 tensor profile，并给出相同的诊断。它声明 host readback、pose sync、动态 body、基元、mesh、plane、相机 filter、rebuild、CPU 上完整的 tensor profile、OpenGL 坐标约定以及固定相机 chunk。它的深度对契约中的解析曲面是精确的；它的 RGB 是对 `geom_colors` 的头灯 Lambert 着色，并不与任何引擎渲染器物理一致，因此一致性检查比较的是深度与表面身份，从不比较 RGB 值。`assert_batch_renderer_conformance(renderer, depth_atol=0.02)` 用一个 canonical 场景（一块无限地面上方悬着一块由单个动态 body 持有的宽大薄板，由位于其上方两米处的相机观察）走完整个生命周期：特性协商、相机绑定、行选择、环境原点、在 `far` 处的裁剪、pose sync、相机 filter、Torch 可用时的 tensor profile、rebuild 与 close。它会修改并关闭渲染器，因此应在专用实例上运行；`depth_atol` 为背景是近似的渲染器放宽深度检查。
+`FakeBatchRenderer` 是基于 `FakeRayCaster` 构建的 NumPy 解析渲染器；两个 fake 的 body 位姿与 CPU tensor 输入校验都取自 `unisim.perception.fake_tensor`，因此它们接受同一套 tensor profile，并给出相同的诊断。它声明动态 body、基元、mesh、plane、相机 filter、rebuild、CPU 上完整的 tensor profile、OpenGL 坐标约定以及固定相机 chunk。它的深度对契约中的解析曲面是精确的；它的 RGB 是对 `geom_colors` 的头灯 Lambert 着色，并不与任何引擎渲染器物理一致，因此一致性检查比较的是深度与表面身份，从不比较 RGB 值。`assert_batch_renderer_conformance(renderer, depth_atol=0.02)` 用一个 canonical 场景（一块无限地面上方悬着一块由单个动态 body 持有的宽大薄板，由位于其上方两米处的相机观察）走完整个生命周期：特性协商、相机绑定、行选择、环境原点、在 `far` 处的裁剪、pose sync、相机 filter、Torch 可用时的 tensor profile、rebuild 与 close。它会修改并关闭渲染器，因此应在专用实例上运行；`depth_atol` 为背景是近似的渲染器放宽深度检查。
 
 ## 插件发现
 

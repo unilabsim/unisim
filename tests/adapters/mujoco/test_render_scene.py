@@ -20,7 +20,7 @@ requires_variant_executor = pytest.mark.skipif(
     reason="mjbatch VariantPack builder API is required",
 )
 
-from unisim import CameraAxes, FakeBatchRenderer, MuJoCoBackend  # noqa: E402
+from unisim import FakeBatchRenderer, MuJoCoBackend, PoseTensorView  # noqa: E402
 from unisim.backend.ray_scene import ray_collision_from_mujoco_model  # noqa: E402
 from unisim.backend.render_scene import (  # noqa: E402
     render_cameras_from_mujoco_model,
@@ -273,7 +273,6 @@ def test_cameras_reproduce_mujoco_camera_frames() -> None:
         axes = np.array(data.cam_xmat[camera_id]).reshape(3, 3)
         np.testing.assert_allclose(np_matrix_from_quat(world_quat), axes, atol=1e-9)
         # A MuJoCo camera is an OpenGL frame with a vertical field of view.
-        assert spec.axes is CameraAxes.OPENGL
         assert spec.fov_y == float(model.cam_fovy[camera_id]) == 45.0
         assert (spec.width, spec.height) == (32, 16)
     # The camera on the static table keeps the table's offset baked in.
@@ -712,11 +711,19 @@ def test_fake_depth_matches_mujoco_native_geometry(tmp_path: Path) -> None:
     body_quat = np.zeros((1, scene.num_bodies, 4))
     for index, name in enumerate(scene.body_names):
         body_pos[0, index], body_quat[0, index] = _body_world_pose(data.model, data, name)
+    torch = pytest.importorskip("torch")
     renderer = FakeBatchRenderer(num_envs=1, num_cameras=2, width=size, height=size)
     renderer.materialize(scene)
+    renderer.bind_pose_layout(scene.body_names)
     renderer.bind_cameras(cameras)
-    renderer.update_pose(body_pos, body_quat)
-    mine = renderer.render()
+    renderer.update_pose_tensor(
+        PoseTensorView(
+            scene.body_names,
+            torch.as_tensor(body_pos, dtype=torch.float32),
+            torch.as_tensor(body_quat, dtype=torch.float32),
+        )
+    )
+    mine = renderer.render_tensor()
     renderer.close()
 
     compared: dict[str, list[str]] = {"static": [], "dynamic": []}

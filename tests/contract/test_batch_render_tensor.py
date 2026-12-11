@@ -88,7 +88,7 @@ def test_conformance_runs_the_tensor_profile(num_envs: int, num_cameras: int) ->
     assert_batch_renderer_conformance(FakeBatchRenderer(num_envs, num_cameras, SIZE, SIZE))
 
 
-def test_tensor_output_is_persistent_float16_and_matches_the_host_path() -> None:
+def test_tensor_output_is_persistent_float16() -> None:
     renderer = _bound(2, 2)
     renderer.update_pose_tensor(_pose(np.array([0.0, 1.0])))
     result = renderer.render_tensor()
@@ -104,9 +104,6 @@ def test_tensor_output_is_persistent_float16_and_matches_the_host_path() -> None
         np.broadcast_to(depth[..., None, None], (2, 2, SIZE, SIZE)),
         atol=2e-3,
     )
-    host = renderer.render()
-    np.testing.assert_allclose(depth, host.depth[..., CENTER[0], CENTER[1]], atol=2e-3)
-
     # The same row count reuses the same buffer; another row count gets its own.
     assert renderer.render_tensor().rgbd is result.rgbd
     selected = renderer.render_tensor(env_ids=torch.tensor([1]))
@@ -177,14 +174,10 @@ def test_packed_column_pose_views_are_accepted_without_materialization() -> None
         _center_depth(renderer.render_tensor())[:, 0], [1.9, 1.9], atol=2e-3
     )
     # The bound view stays the pose source until the next tensor update or
-    # close: an in-place write into the caller's packet needs no second
-    # update, and the host and tensor read paths see the same poses.
+    # close, so an in-place write into the caller's packet needs no second update.
     packet[1, 2] = 1.0
     np.testing.assert_allclose(
         _center_depth(renderer.render_tensor())[:, 0], [1.9, 0.9], atol=2e-3
-    )
-    np.testing.assert_allclose(
-        renderer.render().depth[..., CENTER[0], CENTER[1]], [[1.9], [0.9]], atol=2e-3
     )
     renderer.close()
     assert renderer._tensor_pos is None and renderer._tensor_quat is None

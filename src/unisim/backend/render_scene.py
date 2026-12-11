@@ -19,7 +19,7 @@ from typing import Any
 
 import numpy as np
 
-from ..perception.batch_render import CameraAxes, CameraSpec, RenderSceneDescription
+from ..perception.batch_render import CameraSpec, RenderSceneDescription
 from ..perception.descriptors import GeomType
 from ..utils.math import np_quat_apply, np_quat_mul
 from .mujoco_projection import (
@@ -389,7 +389,6 @@ def render_cameras_from_mujoco_model(
                     offset_quat, np.asarray(model.cam_quat[camera_id], np.float64)
                 ),
                 # A MuJoCo camera is an OpenGL frame: it looks along -Z with +Y up.
-                axes=CameraAxes.OPENGL,
                 mount_body=None if owner < 0 else aliases[owner],
                 far=far,
             )
