@@ -38,7 +38,7 @@ MuJoCo 相机是一个 OpenGL 坐标系，沿 `-Z` 观察、`+Y` 向上。契约
 
 ### 持久输出、调用方持有的位姿与 stream
 
-tensor profile 沿用 ray tensor 生命周期。`update_pose_tensor()` alias 一个调用方持有的位姿 view 且从不拷贝；`render_tensor()` 在调用方的当前 stream 上启动，不进行 host readback，也不做隐式同步；其结果是指向渲染器持有 buffer 的 `float16` view，下一次行数相同的渲染会复用它。需要保留结果的消费者自行拷贝。device-only 渲染器无需实现 NumPy 位姿写入或 host readback，这些 host 能力独立于 tensor profile。`supports_variants` 与 `supports_dynamic_geometry` 为预留且必须保持 `False`：拓扑变化经由 `rebuild()` 进行，且本阶段没有逐环境场景轴。
+tensor profile 沿用 ray tensor 生命周期。`update_pose_tensor()` alias 一个调用方持有的位姿 view 且从不拷贝；`render_tensor()` 在调用方的当前 stream 上启动，不进行 host readback，也不做隐式同步；其结果是指向渲染器持有 buffer 的 `float16` view，下一次行数相同的渲染会复用它。需要保留结果的消费者自行拷贝。`supports_variants` 与 `supports_dynamic_geometry` 为预留且必须保持 `False`：拓扑变化经由 `rebuild()` 进行，且本阶段没有逐环境场景轴。
 
 ### 已声明的插件身份不等于已发布的插件
 

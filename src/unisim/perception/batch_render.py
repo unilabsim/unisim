@@ -19,7 +19,6 @@ from __future__ import annotations
 import abc
 from collections.abc import Sequence
 from dataclasses import dataclass
-from enum import Enum
 from typing import Any, ClassVar
 
 import numpy as np
@@ -182,35 +181,6 @@ class RenderSceneDescription:
         return bool(np.any(self.geom_colors[:, 3] < 1.0))
 
 
-class CameraAxes(str, Enum):
-    """OpenGL camera axes: ``-Z`` forward, ``+Y`` up, and ``+X`` right."""
-
-    OPENGL = "opengl"
-
-
-_CAMERA_AXES: dict[CameraAxes, tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]]] = {
-    CameraAxes.OPENGL: ((0.0, 0.0, -1.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
-}
-
-
-def _camera_convention(axes: CameraAxes | str) -> CameraAxes:
-    """Return ``axes`` as a :class:`CameraAxes` member or fail on an unknown name."""
-    try:
-        return CameraAxes(axes)
-    except ValueError:
-        raise ValueError(f"unknown camera axes convention: {axes!r}") from None
-
-
-def camera_axes_vectors(axes: CameraAxes | str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return the OpenGL ``(forward, right, up)`` image axes."""
-    forward, right, up = _CAMERA_AXES[_camera_convention(axes)]
-    return (
-        np.asarray(forward, dtype=np.float64),
-        np.asarray(right, dtype=np.float64),
-        np.asarray(up, dtype=np.float64),
-    )
-
-
 def _camera_vector(value: Any, name: str, width: int) -> np.ndarray:
     array = np.array(value, dtype=np.float64, copy=True)
     if array.shape != (width,):
@@ -239,8 +209,7 @@ class CameraSpec:
     ``width`` and ``height`` are the image resolution in pixels, ``fov_y`` is
     the vertical field of view in degrees, and pixels are square with the
     principal point at the image center. ``offset_pos`` and ``offset_quat``
-    place the camera frame in its mount frame; ``axes`` names the convention
-    of that frame. ``mount_body=None`` is a camera fixed in the
+    place the OpenGL camera frame in its mount frame. ``mount_body=None`` is a camera fixed in the
     environment-local frame. Otherwise the camera follows the world pose of
     that dynamic body, optionally through the site frame ``mount_site``.
     ``far`` is the clipping distance in metres, and a pixel with no visible
@@ -260,7 +229,6 @@ class CameraSpec:
     fov_y: float
     offset_pos: np.ndarray
     offset_quat: np.ndarray
-    axes: CameraAxes = CameraAxes.OPENGL
     mount_body: str | None = None
     mount_site: SiteFrameDescription | None = None
     far: float = 50.0
@@ -282,7 +250,6 @@ class CameraSpec:
         if not np.isfinite(fov_y) or not 0.0 < fov_y < 180.0:
             raise ValueError(f"camera fov_y must lie in (0, 180) degrees, got {self.fov_y!r}")
         object.__setattr__(self, "fov_y", fov_y)
-        object.__setattr__(self, "axes", _camera_convention(self.axes))
         if self.mount_body is not None and (
             not isinstance(self.mount_body, str) or not self.mount_body
         ):
@@ -328,9 +295,7 @@ class CameraSpec:
 class RendererCapabilities:
     """Fine-grained batch renderer capabilities surfaced through the contract.
 
-    ``supports_host_readback`` covers the NumPy host result path of
-    :meth:`BatchRenderer.render` and ``supports_pose_sync`` the NumPy pose
-    writes of :meth:`BatchRenderer.update_pose`. ``supports_dynamic_bodies``,
+    ``supports_dynamic_bodies``,
     ``supports_primitives``, ``supports_meshes``, ``supports_plane``, and
     ``supports_transparency`` declare which scene features the renderer
     renders; a scene with an undeclared feature fails closed at
@@ -348,9 +313,7 @@ class RendererCapabilities:
     shared rules of :mod:`unisim.utils.tensor_profile`. ``supports_cuda_graph``
     declares that both tensor operations can be captured and replayed.
 
-    ``camera_axes`` declares the OpenGL camera convention. The tensor profile
-    does not require NumPy pose sync or host readback. ``camera_chunking`` is
-    ``none``, ``fixed`` (bounded scratch with a chunk
+    ``camera_chunking`` is ``none``, ``fixed`` (bounded scratch with a chunk
     size fixed at construction), or ``adaptive`` (a chunk size that follows
     free device memory), and ``min_depth`` is the smallest z-depth in metres
     the renderer can report. ``supports_variants`` and
@@ -359,8 +322,6 @@ class RendererCapabilities:
     must stay ``False``.
     """
 
-    supports_host_readback: bool = False
-    supports_pose_sync: bool = False
     supports_dynamic_bodies: bool = False
     supports_primitives: bool = False
     supports_meshes: bool = False
@@ -376,7 +337,6 @@ class RendererCapabilities:
     torch_devices: tuple[str, ...] = ()
     stream_event_ownership: str | None = None
     supports_cuda_graph: bool = False
-    camera_axes: tuple[CameraAxes, ...] = ()
     camera_chunking: str = "none"
     min_depth: float = 0.0
 
@@ -401,12 +361,6 @@ class RendererCapabilities:
             stream_event_ownership=self.stream_event_ownership,
             cuda_graph=self.supports_cuda_graph,
         )
-        if isinstance(self.camera_axes, (str, bytes)) or not isinstance(self.camera_axes, Sequence):
-            raise TypeError("renderer camera_axes must be a sequence of axis conventions")
-        axes = tuple(_camera_convention(value) for value in self.camera_axes)
-        if len(set(axes)) != len(axes):
-            raise ValueError(f"renderer camera_axes must be unique: {self.camera_axes}")
-        object.__setattr__(self, "camera_axes", axes)
         if self.camera_chunking not in ("none", "fixed", "adaptive"):
             raise ValueError(
                 "renderer camera_chunking must be 'none', 'fixed', or 'adaptive', "
@@ -448,15 +402,8 @@ def require_render_scene_support(
 def require_camera_support(
     capabilities: RendererCapabilities, cameras: Sequence[CameraSpec]
 ) -> None:
-    """Fail closed when a camera uses an undeclared axis convention or filter."""
+    """Fail closed when a camera uses an undeclared filter."""
     for camera in cameras:
-        if camera.axes not in capabilities.camera_axes:
-            raise UnsupportedCapabilityError(
-                f"camera '{camera.name}' uses the {camera.axes.value!r} axis convention, "
-                f"which is not declared by this renderer "
-                f"({tuple(axes.value for axes in capabilities.camera_axes)}); use "
-                "a renderer plugin that honors the convention"
-            )
         if camera.has_filter and not capabilities.supports_camera_filter:
             raise UnsupportedCapabilityError(
                 f"camera '{camera.name}' hides bodies or geoms, but per-camera filters are "
@@ -485,39 +432,6 @@ class RenderOutputSpec:
     def shape(self) -> tuple[int, int, int, int, int]:
         """Full output shape including the trailing RGB-D channels."""
         return (self.num_envs, self.num_cameras, self.height, self.width, self.CHANNELS)
-
-
-@dataclass(frozen=True)
-class RenderResult:
-    """One host RGB-D render result.
-
-    ``rgbd`` is a ``(rows, num_cameras, height, width, 4)`` float32 array
-    whose rows follow the selection order of the call. Channels are R, G, B
-    in ``[0, 1]`` then z-depth in metres. The array is detached from the
-    renderer; a later call does not overwrite it.
-    """
-
-    rgbd: np.ndarray
-
-    def __post_init__(self) -> None:
-        rgbd = np.asarray(self.rgbd)
-        if rgbd.dtype != np.float32 or rgbd.ndim != 5 or rgbd.shape[-1] != 4:
-            raise ValueError(
-                f"render rgbd must be a float32 array of shape (rows, cameras, H, W, 4), "
-                f"got {rgbd.dtype} {rgbd.shape}"
-            )
-        if not np.isfinite(rgbd).all():
-            raise ValueError("render rgbd must be finite")
-
-    @property
-    def rgb(self) -> np.ndarray:
-        """RGB channels in ``[0, 1]``."""
-        return self.rgbd[..., :3]
-
-    @property
-    def depth(self) -> np.ndarray:
-        """Z-depth in metres along the optical axis."""
-        return self.rgbd[..., 3]
 
 
 @dataclass(frozen=True)
@@ -556,9 +470,9 @@ class BatchRenderer(abc.ABC):
     """Batched camera-render lifecycle: materialize, bind, render, close.
 
     The output shape ``(num_envs, num_cameras, height, width, 4)`` is fixed at
-    construction. All public scene, camera, and host inputs and results are
-    NumPy arrays; engine-native model, data, kernel, light-field, and
-    device-pointer types must never appear on this interface.
+    construction. Public runtime inputs and results are Torch tensors on the
+    renderer's declared device. Engine-native model, data, kernel, light-field,
+    and device-pointer types must never appear on this interface.
 
     One materialized scene describes every environment. Static geoms are
     environment-local, dynamic bodies are posed in world space, and
@@ -610,25 +524,6 @@ class BatchRenderer(abc.ABC):
         Materializing twice must fail.
         """
 
-    def update_pose(
-        self,
-        body_pos: np.ndarray,
-        body_quat: np.ndarray,
-        env_ids: Sequence[int] | np.ndarray | None = None,
-    ) -> None:
-        """Write world-space body poses for the selected environment rows.
-
-        ``body_pos`` and ``body_quat`` are ``(rows, num_bodies, 3)`` and
-        ``(rows, num_bodies, 4)`` with unit ``wxyz`` quaternions in the scene's
-        dynamic-body order; ``rows`` is ``num_envs`` or ``len(env_ids)``.
-        Renderers without ``supports_pose_sync`` keep this fail-closed default.
-        """
-        raise UnsupportedCapabilityError(
-            f"{type(self).__name__} does not support pose updates after materialize "
-            "(get_render_capabilities().supports_pose_sync is False); use a renderer "
-            "plugin with pose sync"
-        )
-
     def bind_pose_layout(self, body_names: Sequence[str]) -> None:
         """Bind the public dynamic-body name order on the cold path.
 
@@ -664,25 +559,10 @@ class BatchRenderer(abc.ABC):
     def bind_cameras(self, cameras: Sequence[CameraSpec]) -> None:
         """Bind exactly ``num_cameras`` cameras on the cold path.
 
-        Every camera must share the renderer's resolution, use a declared axis
-        convention, and name only bodies of the materialized scene. Mount and
-        filter names resolve here, once; a render never resolves a name.
+        Every camera must share the renderer's resolution and name only bodies
+        of the materialized scene. Mount and filter names resolve here, once;
+        a render never resolves a name.
         Binding again replaces the previous camera set.
-        """
-
-    @abc.abstractmethod
-    def render(
-        self,
-        env_ids: Sequence[int] | np.ndarray | None = None,
-        env_origins: np.ndarray | None = None,
-    ) -> RenderResult:
-        """Render the bound cameras for the selected rows to a host result.
-
-        ``env_origins`` is a ``(num_envs, 3)`` array of environment-frame
-        origins in world space, or ``None`` for zero origins. ``env_ids``
-        selects a validated subset of rows; result rows follow the selection
-        order. Renderers without ``supports_host_readback`` raise
-        :class:`UnsupportedCapabilityError` here.
         """
 
     def render_tensor(
@@ -703,8 +583,8 @@ class BatchRenderer(abc.ABC):
         """
         raise UnsupportedCapabilityError(
             f"{type(self).__name__} does not support tensor rendering "
-            "(get_render_capabilities().supports_device_output is False); use the host "
-            "render path or a tensor-capable renderer plugin"
+            "(get_render_capabilities().supports_device_output is False); use a "
+            "tensor-capable renderer plugin"
         )
 
     def rebuild(self, scene: RenderSceneDescription) -> None:
@@ -794,15 +674,12 @@ def batch_renderer_spec(name: str) -> PluginSpec:
 __all__ = [
     "BATCH_RENDERER_SPECS",
     "BatchRenderer",
-    "CameraAxes",
     "CameraSpec",
     "RenderOutputSpec",
-    "RenderResult",
     "RenderSceneDescription",
     "RenderTensorResult",
     "RendererCapabilities",
     "batch_renderer_spec",
-    "camera_axes_vectors",
     "require_camera_support",
     "require_render_scene_support",
 ]

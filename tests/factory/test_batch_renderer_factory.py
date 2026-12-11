@@ -159,18 +159,15 @@ def test_public_exports_resolve():
         "BATCH_RENDERER_SPECS",
         "BatchRenderer",
         "PluginSpec",
-        "CameraAxes",
         "CameraSpec",
         "GeomType",
         "RenderOutputSpec",
-        "RenderResult",
         "RenderSceneDescription",
         "RenderTensorResult",
         "RendererCapabilities",
         "FakeBatchRenderer",
         "assert_batch_renderer_conformance",
         "batch_renderer_spec",
-        "camera_axes_vectors",
         "create_batch_renderer",
         "require_camera_support",
         "require_render_scene_support",
@@ -179,6 +176,7 @@ def test_public_exports_resolve():
 
 
 def test_scene_descriptor_round_trips_through_plain_numpy_containers():
+    pytest.importorskip("torch")
     scene = RenderSceneDescription(
         body_names=(),
         geom_types=(GeomType.PLANE,),
@@ -190,5 +188,6 @@ def test_scene_descriptor_round_trips_through_plain_numpy_containers():
     )
     renderer = unisim.create_batch_renderer("fake", **FAKE)
     renderer.materialize(scene)
+    renderer.bind_pose_layout(())
     renderer.bind_cameras((_camera(),))
-    assert renderer.render().rgbd.shape == (1, 1, 8, 8, 4)
+    assert renderer.render_tensor().rgbd.shape == (1, 1, 8, 8, 4)

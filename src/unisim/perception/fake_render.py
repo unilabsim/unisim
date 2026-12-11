@@ -23,18 +23,15 @@ from unisim.utils.math import np_quat_mul
 
 from .batch_render import (
     BatchRenderer,
-    CameraAxes,
     CameraSpec,
     RendererCapabilities,
     RenderOutputSpec,
-    RenderResult,
     RenderSceneDescription,
     RenderTensorResult,
-    camera_axes_vectors,
 )
 from .fake_ray import FakeRayCaster
 from .fake_tensor import (
-    FakePoseSource,
+    TensorPoseSource,
     require_tensor_shape,
     tensor_rows,
     validated_cpu_tensor,
@@ -65,9 +62,7 @@ class _BoundCamera:
     cos_forward: np.ndarray
 
 
-def _pinhole_rays(
-    width: int, height: int, fov_y: float, axes: Any
-) -> tuple[np.ndarray, np.ndarray]:
+def _pinhole_rays(width: int, height: int, fov_y: float) -> tuple[np.ndarray, np.ndarray]:
     """Return unit camera-frame rays for every pixel and the camera forward axis.
 
     Pixels are row-major from the top-left corner and sampled at their
@@ -77,31 +72,31 @@ def _pinhole_rays(
     offsets_x = (np.arange(width) + 0.5 - width / 2.0) / (width / 2.0)
     offsets_y = (height / 2.0 - np.arange(height) - 0.5) / (height / 2.0)
     grid_x, grid_y = np.meshgrid(offsets_x * tan_half * (width / height), offsets_y * tan_half)
-    forward, right, up = camera_axes_vectors(axes)
+    forward = np.array([0.0, 0.0, -1.0])
+    right = np.array([1.0, 0.0, 0.0])
+    up = np.array([0.0, 1.0, 0.0])
     rays = forward + grid_x[..., None] * right + grid_y[..., None] * up
     rays = rays.reshape(-1, 3)
     return rays / np.linalg.norm(rays, axis=1, keepdims=True), forward
 
 
-class FakeBatchRenderer(FakePoseSource, BatchRenderer):
+class FakeBatchRenderer(TensorPoseSource, BatchRenderer):
     """A dependency-free analytic renderer with deterministic results.
 
     Depth is the exact analytic intersection distance projected on the optical
     axis. RGB is the geom color under a camera headlight, and a pixel with no
     surface within the camera's ``far`` distance reports depth ``far`` and
-    black. The renderer declares host readback, pose sync, dynamic bodies,
-    primitives, meshes, planes, camera filters, rebuild, and CPU tensor
-    transport. It renders rows in chunks of a size fixed at construction so
+    black. The renderer declares dynamic bodies, primitives, meshes, planes,
+    camera filters, rebuild, and CPU tensor transport. It renders rows in
+    chunks of a size fixed at construction so
     its ray scratch is bounded; chunking is invisible in the output. It traces
     through a :class:`~unisim.perception.fake_ray.FakeRayCaster` and takes its body poses
-    from the shared :class:`~unisim.perception.fake_tensor.FakePoseSource`.
+    from the shared :class:`~unisim.perception.fake_tensor.TensorPoseSource`.
     """
 
     renderer_type = "fake"
 
     _render_capabilities = RendererCapabilities(
-        supports_host_readback=True,
-        supports_pose_sync=True,
         supports_dynamic_bodies=True,
         supports_primitives=True,
         supports_meshes=True,
@@ -113,7 +108,6 @@ class FakeBatchRenderer(FakePoseSource, BatchRenderer):
         supports_device_output=True,
         torch_devices=("cpu",),
         stream_event_ownership="caller",
-        camera_axes=(CameraAxes.OPENGL,),
         camera_chunking="fixed",
     )
 
@@ -184,19 +178,6 @@ class FakeBatchRenderer(FakePoseSource, BatchRenderer):
         self._cameras = tuple(
             self._bind_camera(spec, scene) for spec in self._check_camera_binding(cameras)
         )
-
-    def render(
-        self,
-        env_ids: Sequence[int] | np.ndarray | None = None,
-        env_origins: np.ndarray | None = None,
-    ) -> RenderResult:
-        self._require_open()
-        self._require_materialized()
-        self._adopt_pose_views()
-        self._require_bound_cameras()
-        rows = self._resolve_selected_rows(env_ids)
-        origins = self._resolve_env_origins(env_origins, rows)
-        return RenderResult(rgbd=self._render_rows(rows, origins))
 
     def render_tensor(
         self,
@@ -331,9 +312,7 @@ class FakeBatchRenderer(FakePoseSource, BatchRenderer):
         if spec.mount_site is not None:
             offset_pos = spec.mount_site.pos + rotate_vector(spec.mount_site.quat, offset_pos)
             offset_quat = np_quat_mul(spec.mount_site.quat, offset_quat)
-        camera_directions, camera_forward = _pinhole_rays(
-            spec.width, spec.height, spec.fov_y, spec.axes
-        )
+        camera_directions, camera_forward = _pinhole_rays(spec.width, spec.height, spec.fov_y)
         directions = rotate_vector(offset_quat, camera_directions)
         forward = rotate_vector(offset_quat, camera_forward)
         return _BoundCamera(
