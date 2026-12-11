@@ -64,9 +64,9 @@ from unisim.dr.types import (
     require_op_body_ids,
     validate_tensor_reset_payload,
 )
-from unisim.entity_state import entity_state_snapshot, prepare_scene_reset
 from unisim.scene import SceneCfg, require_scene_composition_support
-from unisim.scene_layout import CompiledSceneLayout
+from unisim.scene.entity_state import entity_state_snapshot, prepare_scene_reset
+from unisim.scene.layout import CompiledSceneLayout
 from unisim.utils import math as np_math
 
 from . import dependencies, materialization, playback
@@ -636,7 +636,7 @@ class GenesisBackend(SimBackend):
         self._portable_pending_body_forces: Any | None = None
         self._portable_pending_body_torques: Any | None = None
         if self._portable_mode:
-            from unisim.mjcf_compiler import compose_scene
+            from unisim.scene.mjcf_compiler import compose_scene
 
             composed = compose_scene(scene, num_envs, float(sim_dt))
             self._composed_scene = composed
@@ -3745,7 +3745,7 @@ class GenesisBackend(SimBackend):
     def get_entity_default_state(
         self, entity: str, env_ids: Sequence[int] | np.ndarray | None = None
     ) -> Mapping[str, np.ndarray]:
-        from unisim.entity_state import selected_state_rows
+        from unisim.scene.entity_state import selected_state_rows
 
         self._require_state("get_entity_default_state")
         layout = self.get_scene_layout()
@@ -3896,7 +3896,7 @@ class GenesisBackend(SimBackend):
             (rows.size, self._metadata.nv),
         )
         self._host_set_state(rows, qpos.copy(), qvel.copy())
-        from unisim.entities import EntityStatePatch, SceneResetRequest
+        from unisim.scene.entities import EntityStatePatch, SceneResetRequest
 
         patches = tuple(
             EntityStatePatch(

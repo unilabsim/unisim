@@ -2,6 +2,9 @@
 
 This module does not discover runtimes or confer runtime verification. DR, play,
 body-wrench and fixed-variant support are resolved by their existing instance APIs.
+It is the data behind :mod:`unisim.capabilities.declarations`: the inventory reads
+the declaration types and the tensor-lifecycle enums, and nothing under
+:mod:`unisim.backend` imports it.
 """
 
 from __future__ import annotations
@@ -9,14 +12,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 
-from unisim.adapters import ADAPTER_SPECS, adapter_spec
 from unisim.backend.base import (
     TensorDataPlane,
     TensorExecution,
     TensorLifecycleCapabilities,
     TensorProcessTopology,
 )
-from unisim.capabilities import (
+from unisim.capabilities.declarations import (
     CapabilityCondition,
     CapabilityDeclaration,
     CapabilityEvidence,
@@ -24,6 +26,7 @@ from unisim.capabilities import (
     CapabilityScope,
     SupportLevel,
 )
+from unisim.manifest import ADAPTER_SPECS, adapter_spec
 
 # Pin source evidence to the implementation reviewed for the current inventory.
 SOURCE_REVISION = "729f6af3ee7991b3970f7019f15de5ca30c95e64"
@@ -187,7 +190,7 @@ _TENSOR_WORKER_REQUIREMENTS = {
 
 
 def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityReport:
-    """Return conservative declarations without loading or discovering an SDK.
+    """Read the audited static inventory without loading or discovering an SDK.
 
     ``exact`` describes only the named semantic subset, never arbitrary importer
     parity. Unknown profiles have unknown declarations. Evidence is source-only;

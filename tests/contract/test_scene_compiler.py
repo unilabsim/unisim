@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from unisim import scene_compiler
-from unisim.inspection import ConfigurationField, ConfigurationProvenance
-from unisim.scene_compiler import (
+import unisim.scene.compiler as scene_compiler
+from unisim.capabilities.inspection import ConfigurationField, ConfigurationProvenance
+from unisim.scene.compiler import (
     PORTABLE_MJCF_PROFILE,
     PORTABLE_MJCF_PROFILE_ID,
     SceneCompilerParameters,

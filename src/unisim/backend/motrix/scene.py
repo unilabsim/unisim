@@ -609,7 +609,7 @@ def _iter_motrix_links(link: Link):
         yield from _iter_motrix_links(child)
 
 
-# Public-layout geom names synthesized by ``unisim.mjcf_compiler`` for geoms
+# Public-layout geom names synthesized by ``unisim.scene.mjcf_compiler`` for geoms
 # without an entity-prefixed source name: ``<body>::geom<ordinal>`` where the
 # ordinal counts every geom of the body in MJCF definition order.  MotrixSim
 # preserves that definition order inside ``link.geoms`` (upstream

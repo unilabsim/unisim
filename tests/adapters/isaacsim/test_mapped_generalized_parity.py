@@ -174,8 +174,8 @@ def write_fixture(directory: Path) -> FixturePaths:
 
 def mapped_scene(paths: FixturePaths) -> Any:
     from unisim.dr.types import ModelSourceDescriptor
-    from unisim.entities import EntityInitialState, SceneEntitySpec
     from unisim.scene import SceneCfg
+    from unisim.scene.entities import EntityInitialState, SceneEntitySpec
 
     return SceneCfg(
         entity_assets=(

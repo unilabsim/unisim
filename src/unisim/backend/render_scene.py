@@ -19,8 +19,8 @@ from typing import Any
 
 import numpy as np
 
-from ..batch_render import CameraAxes, CameraSpec, RenderSceneDescription
-from ..descriptors import GeomType
+from ..perception.batch_render import CameraAxes, CameraSpec, RenderSceneDescription
+from ..perception.descriptors import GeomType
 from ..utils.math import np_quat_apply, np_quat_mul
 from .mujoco_projection import (
     BodyTree,

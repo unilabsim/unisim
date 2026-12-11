@@ -26,15 +26,19 @@ from unisim.backend.base import (
     TensorLifecycleCapabilities,
     normalize_play_render_mode,
 )
+from unisim.capabilities.inspection import ConfigurationField, ConfigurationProvenance
 from unisim.dr.types import (
     DomainRandomizationCapabilities,
     FixedVariantLayout,
     TensorResetRandomizationPayload,
 )
-from unisim.entities import SceneResetRequest
-from unisim.entity_state import entity_state_snapshot, prepare_scene_reset, selected_state_rows
-from unisim.inspection import ConfigurationField, ConfigurationProvenance
 from unisim.scene import SceneCfg, require_scene_composition_support
+from unisim.scene.entities import SceneResetRequest
+from unisim.scene.entity_state import (
+    entity_state_snapshot,
+    prepare_scene_reset,
+    selected_state_rows,
+)
 from unisim.utils.math import (
     np_quat_apply,
     np_quat_apply_inverse,

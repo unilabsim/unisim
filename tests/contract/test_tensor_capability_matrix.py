@@ -4,6 +4,7 @@ from dataclasses import fields, replace
 
 import pytest
 
+import unisim.capabilities.inventory as support_module
 from unisim import (
     COMPLETION_CONTRACT_VERSION,
     CompletionToken,
@@ -15,9 +16,12 @@ from unisim import (
     TensorRuntimeDiagnostic,
     torch_device_matches,
 )
-from unisim import support as support_module
 from unisim.backend.base import SelectedResetPublication
-from unisim.support import FEATURES, get_adapter_capabilities, get_tensor_platform_profiles
+from unisim.capabilities.inventory import (
+    FEATURES,
+    get_adapter_capabilities,
+    get_tensor_platform_profiles,
+)
 
 
 def test_default_tensor_capability_matrix_fails_closed() -> None:

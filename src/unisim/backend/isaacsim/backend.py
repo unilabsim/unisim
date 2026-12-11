@@ -79,8 +79,8 @@ from unisim.dr.types import (
     _validate_reset_term,
     validate_tensor_reset_payload,
 )
-from unisim.entities import SceneResetRequest
-from unisim.progress import progress_enabled
+from unisim.scene.entities import SceneResetRequest
+from unisim.utils.progress import progress_enabled
 
 from .dependencies import build_worker_env, resolve_isaacsim_runtime
 from .physx_solver import PHYSX_SOLVER_AUTHORED_FIELDS, PhysxSolverConfig, solver_value_matches

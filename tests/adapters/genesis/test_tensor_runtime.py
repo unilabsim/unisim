@@ -20,12 +20,12 @@ else:
 from unisim.backend.base import CompletionToken, TensorExecution
 from unisim.backend.genesis.backend import GenesisBackend
 from unisim.capabilities import SupportLevel
+from unisim.capabilities.inventory import _assert_tensor_platform_capabilities
 from unisim.dr.types import (
     DomainRandomizationCapabilities,
     TensorResetRandomizationPayload,
 )
 from unisim.scene import SceneCfg
-from unisim.support import _assert_tensor_platform_capabilities
 
 
 class _NoHostTensor(torch.Tensor):

@@ -43,6 +43,7 @@ from unisim.backend.subprocess_ipc.isaac_common import (
     mapped_default_dof_rows,
     mapped_default_full_geom_friction,
 )
+from unisim.capabilities.inspection import ConfigurationField, ConfigurationProvenance
 from unisim.dr._host import interval_payload_to_host, reset_payload_to_host_dict
 from unisim.dr.interval import (
     INTERVAL_TERM_BODY_FORCE,
@@ -65,9 +66,8 @@ from unisim.dr.types import (
     _validate_reset_term,
     validate_tensor_reset_payload,
 )
-from unisim.entities import SceneResetRequest
-from unisim.inspection import ConfigurationField, ConfigurationProvenance
-from unisim.progress import progress_enabled
+from unisim.scene.entities import SceneResetRequest
+from unisim.utils.progress import progress_enabled
 
 from .dependencies import build_worker_env, resolve_isaacgym_runtime
 from .tensor import IsaacGymCudaIpcPlan

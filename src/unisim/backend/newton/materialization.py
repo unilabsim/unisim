@@ -9,7 +9,7 @@ import numpy as np
 
 from unisim.backend.scene_cleanup import TemporarySceneCleanup
 from unisim.scene import SceneCfg
-from unisim.scene_layout import CompiledSceneLayout
+from unisim.scene.layout import CompiledSceneLayout
 from unisim.utils.math import np_matrix_from_quat
 
 

@@ -6,8 +6,9 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 
-from .contract import SimBackend
-from .dr.types import DomainRandomizationCapabilities
+from unisim.dr.types import DomainRandomizationCapabilities
+
+from .base import SimBackend
 
 
 class FakeBackend(SimBackend):

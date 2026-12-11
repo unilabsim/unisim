@@ -6,7 +6,7 @@ UniSim 定义了 backend-neutral 的 ray-query 插件契约，使 ray caster 实
 
 ## 公开接口
 
-以下名称均可从 `unisim` 包根安全地惰性导出。生命周期位于 `unisim.ray_query`；几何类型、mesh asset、位姿 view 与 site 坐标系是与 batch-render 契约共享的 descriptor，位于 `unisim.descriptors`：
+以下名称均可从 `unisim` 包根安全地惰性导出。生命周期位于 `unisim.perception.ray_query`；几何类型、mesh asset、位姿 view 与 site 坐标系是与 batch-render 契约共享的 descriptor，位于 `unisim.perception.descriptors`：
 
 - `RayCaster` —— 抽象的插件生命周期：`materialize(scene)` → pose 更新 → trace → `close()`。
 - `RaySceneDescription` —— 冷路径消费的 backend-neutral 结构 of arrays（SoA）场景描述。
@@ -107,7 +107,7 @@ capability 构造会做内部交叉校验：tensor pose sync 隐含 pose sync；
 
 ## 参考实现与一致性
 
-`FakeRayCaster` 以 NumPy 对基元与三角形 mesh 做解析求交，并提供 CPU Torch transport profile；其 body 位姿与 CPU tensor 输入校验通过 `unisim.fake_tensor` 与 `FakeBatchRenderer` 共享；mesh geom 要求 public `RayCollisionDescription` companion。它可以在没有 MuJoCo、Warp 或任何引擎 SDK 的环境中运行核心契约测试。`assert_ray_caster_conformance(caster)` 覆盖生命周期顺序、具有已知解析距离的规范地面场景、capability 声明的输出、声明时的富查询、两种 ray profile、选中行以及 fail-closed 拒绝——插件作者应对自己的实现运行该检查。
+`FakeRayCaster` 以 NumPy 对基元与三角形 mesh 做解析求交，并提供 CPU Torch transport profile；其 body 位姿与 CPU tensor 输入校验通过 `unisim.perception.fake_tensor` 与 `FakeBatchRenderer` 共享；mesh geom 要求 public `RayCollisionDescription` companion。它可以在没有 MuJoCo、Warp 或任何引擎 SDK 的环境中运行核心契约测试。`assert_ray_caster_conformance(caster)` 覆盖生命周期顺序、具有已知解析距离的规范地面场景、capability 声明的输出、声明时的富查询、两种 ray profile、选中行以及 fail-closed 拒绝——插件作者应对自己的实现运行该检查。
 
 ## 插件发现
 

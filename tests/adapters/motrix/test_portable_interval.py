@@ -24,8 +24,8 @@ from unisim.dr.types import (  # noqa: E402
     ModelSourceDescriptor,
     TensorIntervalPayload,
 )
-from unisim.entities import EntityInitialState, SceneEntitySpec  # noqa: E402
 from unisim.scene import SceneCfg  # noqa: E402
+from unisim.scene.entities import EntityInitialState, SceneEntitySpec  # noqa: E402
 
 
 def _source(path: Path) -> ModelSourceDescriptor:

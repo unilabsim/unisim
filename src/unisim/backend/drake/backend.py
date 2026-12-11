@@ -51,15 +51,15 @@ from unisim.dr.types import (
     TensorResetRandomizationPayload,
     require_op_body_ids,
 )
-from unisim.entities import SceneResetRequest
-from unisim.entity_state import (
+from unisim.scene import SceneCfg, require_scene_composition_support
+from unisim.scene.compiler import compile_portable_scene
+from unisim.scene.entities import SceneResetRequest
+from unisim.scene.entity_state import (
     entity_state_snapshot,
     prepare_scene_reset,
     selected_state_rows,
 )
-from unisim.scene import SceneCfg, require_scene_composition_support
-from unisim.scene_compiler import compile_portable_scene
-from unisim.scene_layout import CompiledSceneLayout, EntityLayout, JointLayout
+from unisim.scene.layout import CompiledSceneLayout, EntityLayout, JointLayout
 from unisim.utils.math import np_quat_apply
 
 

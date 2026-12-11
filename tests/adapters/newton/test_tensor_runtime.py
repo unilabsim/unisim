@@ -14,9 +14,9 @@ from unisim.backend.newton.dependencies import (
     NewtonDependencyError,
     load_newton_dependencies,
 )
+from unisim.capabilities.inventory import _assert_tensor_platform_capabilities
 from unisim.dr.types import DomainRandomizationCapabilities, TensorResetRandomizationPayload
 from unisim.scene import SceneCfg
-from unisim.support import _assert_tensor_platform_capabilities
 
 from .test_contract import _MODEL
 

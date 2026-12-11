@@ -13,8 +13,8 @@ from unisim.backend.isaacsim.scene_worker import SceneWorkerContext
 from unisim.backend.subprocess_ipc import protocol
 from unisim.dr.interval import INTERVAL_TERM_BODY_FORCE, INTERVAL_TERM_BODY_TORQUE
 from unisim.dr.types import IntervalRandomizationPlan
-from unisim.entities import EntityStatePatch, SceneResetRequest
-from unisim.scene_layout import CompiledSceneLayout
+from unisim.scene.entities import EntityStatePatch, SceneResetRequest
+from unisim.scene.layout import CompiledSceneLayout
 
 from .test_mapped_scene import _payload
 

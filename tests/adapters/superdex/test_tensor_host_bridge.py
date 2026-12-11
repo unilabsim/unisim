@@ -16,8 +16,8 @@ from unisim.backend.base import (
     TensorIOSpec,
     TensorProcessTopology,
 )
+from unisim.capabilities.inventory import _assert_tensor_platform_capabilities
 from unisim.scene import SceneCfg
-from unisim.support import _assert_tensor_platform_capabilities
 
 if sys.version_info[:2] not in ((3, 12), (3, 13)):
     pytest.skip("SuperDex wheels require Python 3.12 or 3.13", allow_module_level=True)

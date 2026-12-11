@@ -9,7 +9,7 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any
 
-from unisim.optional import OptionalDependencyError
+from unisim.errors import OptionalDependencyError
 
 # Temporary: the unilabsim superdex-uni wheels carry the native batch executor
 # until the upstream project_superdex PR merges and publishes equivalent

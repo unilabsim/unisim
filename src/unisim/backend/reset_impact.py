@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Mapping, Sequence
 
-from unisim.scene_layout import BoundSceneReset, CompiledSceneLayout
+from unisim.scene.layout import BoundSceneReset, CompiledSceneLayout
 
 
 @dataclass(frozen=True)

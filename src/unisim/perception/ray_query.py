@@ -9,8 +9,9 @@ and every other backend-private type must never cross this boundary. Real
 adapters translate their native scene and pose state into these NumPy
 containers on their own side of the boundary. Geometry kinds, mesh assets,
 site frames, and pose tensor views are the shared descriptors of
-:mod:`unisim.descriptors`; the plugin manifest and dispatch are shared with
-the batch-render contract through :mod:`unisim.plugin_dispatch`.
+:mod:`unisim.perception.descriptors`; the plugin manifest record and the dispatch are
+shared with the batch-render contract through :mod:`unisim.manifest` and
+:mod:`unisim.factory`.
 """
 
 from __future__ import annotations
@@ -21,6 +22,11 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+
+from unisim.errors import UnsupportedCapabilityError
+from unisim.manifest import PluginSpec, find_plugin_spec
+from unisim.scene.entity_state import selected_state_rows
+from unisim.utils.tensor_profile import require_plugin_tensor_profile
 
 from .descriptors import (
     GeomType,
@@ -37,10 +43,6 @@ from .descriptors import (
     unique_names,
     unit_quat_table,
 )
-from .entity_state import selected_state_rows
-from .errors import UnsupportedCapabilityError
-from .plugin_dispatch import PluginSpec, find_plugin_spec
-from .tensor_profile import require_plugin_tensor_profile
 
 
 @dataclass(frozen=True)

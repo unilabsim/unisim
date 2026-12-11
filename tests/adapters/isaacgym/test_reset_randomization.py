@@ -29,7 +29,7 @@ from unisim.dr.types import (
     IntervalRandomizationPlan,
     TensorResetRandomizationPayload,
 )
-from unisim.scene_layout import CompiledSceneLayout, EntityLayout, GeomLayout, JointLayout
+from unisim.scene.layout import CompiledSceneLayout, EntityLayout, GeomLayout, JointLayout
 
 
 def _payload(**fields) -> TensorResetRandomizationPayload:
@@ -400,8 +400,8 @@ def test_model_file_interval_wrench_fails_closed() -> None:
 def _mock_scene(root: Path):
     pytest.importorskip("mujoco")
     from unisim.dr.types import ModelSourceDescriptor
-    from unisim.entities import SceneEntitySpec
     from unisim.scene import SceneCfg
+    from unisim.scene.entities import SceneEntitySpec
 
     root.mkdir(parents=True, exist_ok=True)
     path = root / "robot.xml"

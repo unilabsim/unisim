@@ -16,9 +16,10 @@ from typing import Any
 
 import numpy as np
 
+from unisim.errors import BackendError
+from unisim.scene.entity_state import selected_state_rows
+
 from .descriptors import PoseTensorView
-from .entity_state import selected_state_rows
-from .errors import BackendError
 
 _POSE_RTOL = 1e-5
 _POSE_ATOL = 1e-6

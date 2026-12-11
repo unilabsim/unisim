@@ -166,7 +166,7 @@ def load_scene_layout(payload: Dict[str, Any]) -> Any:
     module_name = "unisim_worker_scene_layout"
     module = sys.modules.get(module_name)
     if module is None:
-        path = Path(__file__).resolve().parents[2] / "scene_layout.py"
+        path = Path(__file__).resolve().parents[2] / "scene" / "layout.py"
         module = _load_path_module(module_name, path, "cannot load shared scene layout validator")
     return module.CompiledSceneLayout.from_dict(payload)
 

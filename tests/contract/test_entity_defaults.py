@@ -7,8 +7,8 @@ import pytest
 
 from unisim import create_backend
 from unisim.dr.types import FixedVariantPlan, ModelSourceDescriptor
-from unisim.entities import EntityInitialState, EntityVariantBinding, SceneEntitySpec
 from unisim.scene import SceneCfg
+from unisim.scene.entities import EntityInitialState, EntityVariantBinding, SceneEntitySpec
 
 
 def _scene(tmp_path: Path) -> SceneCfg:

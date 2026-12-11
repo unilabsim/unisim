@@ -67,7 +67,7 @@ def test_fixed_worker_gravity_requires_consent_and_solver_stays_unknown(tmp_path
     from dataclasses import replace
 
     from unisim.capabilities import CapabilityReport, CapabilityScope
-    from unisim.validation import (
+    from unisim.capabilities.validation import (
         SemanticRequirements,
         SemanticValidationError,
         validate_semantic_requirements,

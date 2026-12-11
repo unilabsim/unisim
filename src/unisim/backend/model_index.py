@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 if TYPE_CHECKING:
-    from unisim.scene_layout import CompiledSceneLayout
+    from unisim.scene.layout import CompiledSceneLayout
 
 _JOINT_WIDTHS = {0: (7, 6), 1: (4, 3), 2: (1, 1), 3: (1, 1)}
 _PUBLIC_JOINT_KINDS = {1: "ball", 2: "slide", 3: "hinge"}
@@ -285,7 +285,7 @@ class CompiledModelIndex:
 
     def validate_entity_layout(self, layout: CompiledSceneLayout) -> None:
         """Cross-check a declared entity projection against actual compiled trees."""
-        from unisim.scene_layout import CompiledSceneLayout
+        from unisim.scene.layout import CompiledSceneLayout
 
         if not isinstance(layout, CompiledSceneLayout):
             raise TypeError("layout must be CompiledSceneLayout")

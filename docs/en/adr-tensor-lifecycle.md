@@ -77,7 +77,6 @@ CPU contract/kernel tests establish equations and lifecycle wiring. The CUDA ora
 - [Entities and state ADR](adr-entities.md) defines the selected-row reset and public state-layout boundary.
 - [Torch-first DR payload ADR](adr-dr-torch-first-payloads.md) defines the single torch DR payload family and unified term capabilities.
 - [Ray tensor lifecycle ADR](adr-ray-tensor-lifecycle.md) extends public tensor views to ray-query pose sources and persistent caster outputs.
-- [Benchmark API reservation](benchmark-api.md) defines schema, synchronization, digest, and provenance expectations for stable benchmark contracts.
 
 ## Consequences
 

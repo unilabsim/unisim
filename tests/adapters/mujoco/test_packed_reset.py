@@ -11,8 +11,8 @@ from unisim.dr.types import (  # noqa: E402
     RESET_TERM_KP,
     TensorResetRandomizationPayload,
 )
-from unisim.entities import ModelSourceDescriptor, SceneEntitySpec  # noqa: E402
 from unisim.scene import SceneCfg  # noqa: E402
+from unisim.scene.entities import ModelSourceDescriptor, SceneEntitySpec  # noqa: E402
 
 MODEL = """<mujoco model='packed-reset'>
   <option timestep='0.01' gravity='0 0 -9.81'/>

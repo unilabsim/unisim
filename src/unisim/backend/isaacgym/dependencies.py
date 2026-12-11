@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from unisim.backend.subprocess_ipc.runtime import WorkerRuntime, build_worker_environment
-from unisim.optional import OptionalDependencyError
+from unisim.errors import OptionalDependencyError
 
 ENV_PYTHON = "UNISIM_ISAACGYM_PYTHON"
 ENV_HOME = "UNISIM_ISAACGYM_HOME"

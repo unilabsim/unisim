@@ -13,8 +13,8 @@ from typing import Any
 
 import numpy as np
 
-from ..descriptors import SiteFrameDescription, geom_type
-from ..ray_query import RayCollisionDescription, RaySceneDescription
+from ..perception.descriptors import SiteFrameDescription, geom_type
+from ..perception.ray_query import RayCollisionDescription, RaySceneDescription
 from .mujoco_projection import (
     body_aliases,
     geom_alias,

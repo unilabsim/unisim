@@ -31,7 +31,7 @@ Issue #2387 将该 packed-reset 集合扩展到 Genesis、Newton、IsaacGym 与 
 
 公开 DR payload 为 torch-first：`TensorResetRandomizationPayload` 与 `TensorIntervalPayload` 是唯一公开的 payload。自 UniLab issue #2550 起，`DomainRandomizationCapabilities` 只声明统一的 `supported_reset_terms`/`supported_interval_terms` 集合，覆盖各后端私有 host 与 device 实现；plane 参数、device 专用集合与 `dr.device.*` 聚合 key 均已删除。未声明的 term 按名称快速失败，payload 设备 guard 与任何转换或 fallback 保持 adapter 私有。MJWarp 声明全部 16 个 reset term，对 device `geom_size` 及其派生 bounds 使用私有 host fallback；在对应 root/push 绑定存在时，其 device interval 路径覆盖 `body_force`、`body_torque`、`body_linear_velocity_delta`、`body_angular_velocity_delta` 与 `push`。NumPy 仅保留在 adapter 私有的 `unisim.dr._host` 转换 helper、冷 `get_reset_term_default()` 元数据与 serialization/playback leaf 之后。MuJoCo 与 MJWarp 还通过 `supports_actuator_gain_masks` 声明独立的 `(nu,)` 布尔 `kp_mask`/`kd_mask` 列选择，提供严格的位置/速度伺服语义并逐位保留未选列。见 [torch-first DR payload ADR](adr-dr-torch-first-payloads.md)。
 
-`unisim.support.get_tensor_platform_profiles()` 为全部声明适配器提供这些已审查默认 tensor 边界的 SDK-free 视图。它不发现已安装 engine，也不提升 task owner；平台专属 lifecycle 字段保留 `SupportLevel` 值，包括 MuJoCo 需要运行时协商的 `unknown` reset randomization 与 fixed-variant 声明。
+`unisim.capabilities.inventory.get_tensor_platform_profiles()` 为全部声明适配器提供这些已审查默认 tensor 边界的 SDK-free 视图。它不发现已安装 engine，也不提升 task owner；平台专属 lifecycle 字段保留 `SupportLevel` 值，包括 MuJoCo 需要运行时协商的 `unknown` reset randomization 与 fixed-variant 声明。
 
 MJWarp body-state tracking 在 factory 冷路径通过 `body_state_required=True` 加可选 `tracked_body_names` 选择。`None` 保持既有全部 named bodies 行为；非空且无重复的选择按调用方顺序注入，并可使用 flat、fragment 组合或最终 `entity/local-name` body 名称。空、重复、缺失或歧义名称会在 runtime 绑定前快速失败；即使 MjSpec 编译改变 body ID，sensor-to-body 身份也会在编译后重新绑定。随后 `get_tracked_body_views(body_names)` 可返回该已声明集合的任意子集或重排子集，单 sensor 名称与语义不变。MJWarp 有序 body-pair contact sensor 仅在与 Newton 相同的 MJCF 声明（`body1`/`body2`、`data="found force pos"`、`num="1"`、`reduce="none"`）下由 `get_sensor_view(name)` 返回 `unisim.BodyPairContactData`。其他 MuJoCo 原生 contact 布局——包括 `num>1`、额外逐接触字段、`mindist`/`netforce` 归约的 body-pair 声明以及 geom 选择——保留编译后的原生 `sensordata` 切片，不进入聚合 decode，也不在 materialize 时快速失败。adapter 在冷路径缓存不可变 geom/body 映射与固定容量接触 decode scratch，随后完全在 CUDA 设备端聚合原生 `contact.worldid`/`geom`/`pos`/`dist`/`frame` 与 `contact_force()`。`count` 是该有序 pair 上真实接触数，`position_w` 是第一 body witness 表面接触点的世界系算术平均，`force_w` 是第二 body 施加于第一 body 的世界系力和。inactive 行清零，数值对应最近完成子步；交换声明会反转力方向并选择另一 body 的 witness 点。精确 geom-pair found sensor 与其他 scalar/vector sensor 保持既有 tensor 行为。
 
@@ -129,7 +129,7 @@ Drake 适配器转发可选的引擎物理配置：`create_backend("drake", ...,
 
 ## 语义清单
 
-下表由 `src/unisim/support.py` 中的 `get_adapter_capabilities()` 生成；运行 `uv run scripts/diagnostics/check_support.py --check-docs` 校验，或用 `--write-docs` 同步生成两种语言。这些是源码审查声明，不是真实运行验证。`exact` 仅针对所述子集；`approximate` 要求逐项授权，`unsupported` 拒绝对应请求，`unknown` 不承诺支持。`*` 表示必须满足声明中的配置条件；原因、条件和固定版本源码证据可从公共报告查询。当前只声明 default profile；未知 profile 保持未知。
+下表由 `src/unisim/capabilities/inventory.py` 中的 `get_adapter_capabilities()` 生成；运行 `uv run scripts/diagnostics/check_support.py --check-docs` 校验，或用 `--write-docs` 同步生成两种语言。这些是源码审查声明，不是真实运行验证。`exact` 仅针对所述子集；`approximate` 要求逐项授权，`unsupported` 拒绝对应请求，`unknown` 不承诺支持。`*` 表示必须满足声明中的配置条件；原因、条件和固定版本源码证据可从公共报告查询。当前只声明 default profile；未知 profile 保持未知。
 
 <!-- semantic-inventory:start -->
 | Feature | mujoco | motrix | motrix_gpu | drake | mjwarp | newton | superdex | genesis | isaacgym | isaacsim |

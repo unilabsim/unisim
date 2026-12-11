@@ -11,14 +11,14 @@ import pytest
 
 from unisim import create_backend
 from unisim.dr.types import FixedVariantLayout, FixedVariantPlan, ModelSourceDescriptor
-from unisim.entities import (
+from unisim.scene import SceneCfg
+from unisim.scene.entities import (
     EntityInitialState,
     EntityStatePatch,
     EntityVariantBinding,
     SceneEntitySpec,
     SceneResetRequest,
 )
-from unisim.scene import SceneCfg
 
 if sys.version_info[:2] not in ((3, 12), (3, 13)):
     pytest.skip("SuperDex wheels require Python 3.12 or 3.13", allow_module_level=True)

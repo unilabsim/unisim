@@ -766,7 +766,7 @@ class MotrixGpuBackend(SimBackend):
 
     def _capture_import_report(self) -> None:
         """Record the cold-path effective configuration (dt/gravity readback)."""
-        from unisim.inspection import (
+        from unisim.capabilities.inspection import (
             REPORT_FIELDS,
             ConfigurationField,
             ConfigurationProvenance,

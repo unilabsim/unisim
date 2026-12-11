@@ -45,7 +45,7 @@ from unisim.backend.subprocess_ipc.scene_materialization import (
     body_sphere_radii_close,
     validate_body_sphere_radii,
 )
-from unisim.scene_compiler import (
+from unisim.scene.compiler import (
     SceneContentIdentity,
     derive_scene_artifact_identity,
 )

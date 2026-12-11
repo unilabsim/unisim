@@ -16,8 +16,8 @@ from unisim import (
 )
 from unisim.backend.graph_capture import GraphCaptureError
 from unisim.dr.types import TensorResetRandomizationPayload
-from unisim.entities import ModelSourceDescriptor, SceneEntitySpec
 from unisim.scene import SceneCfg
+from unisim.scene.entities import ModelSourceDescriptor, SceneEntitySpec
 from unisim.utils.math import np_quat_from_angle_axis
 
 pytest.importorskip("mujoco_warp")

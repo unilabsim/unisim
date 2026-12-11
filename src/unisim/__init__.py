@@ -4,45 +4,9 @@ The distribution is named ``unisim-core`` while the public Python namespace is
 ``unisim``. Engine adapters are optional and are loaded explicitly by callers.
 """
 
-from .adapters import ADAPTER_SPECS, AdapterSpec, adapter_spec
-from .batch_render import (
-    BATCH_RENDERER_SPECS,
-    BatchRenderer,
-    CameraAxes,
-    CameraSpec,
-    RendererCapabilities,
-    RenderOutputSpec,
-    RenderResult,
-    RenderSceneDescription,
-    RenderTensorResult,
-    batch_renderer_spec,
-    camera_axes_vectors,
-    require_camera_support,
-    require_render_scene_support,
-)
-from .benchmark import BenchmarkCase, BenchmarkResult
-from .capabilities import (
-    CapabilityCondition,
-    CapabilityDeclaration,
-    CapabilityEvidence,
-    CapabilityReport,
-    CapabilityScope,
-    SupportLevel,
-    get_adapter_capabilities,
-)
-from .conformance import (
-    assert_backend_conformance,
-    assert_batch_renderer_conformance,
-    assert_floating_root_servo_conformance,
-    assert_ray_caster_conformance,
-)
-from .contract import (
+from .backend.base import (
     COMPLETION_CONTRACT_VERSION,
     COMPLETION_OPERATIONS,
-    PACKED_RESET_MODEL_FIELDS,
-    PACKED_RESET_PERSISTENT_CHANNELS,
-    BackendCapability,
-    BackendError,
     BodyPairContactBatch,
     BodyPairContactData,
     CameraCfg,
@@ -54,7 +18,6 @@ from .contract import (
     FloatingRootServoGainBatch,
     FloatingRootServoWrench,
     HostBridgeTransferPlan,
-    PackedResetTransaction,
     PhysicsStateLayout,
     PhysicsStateParts,
     PhysicsStepTensorDataView,
@@ -66,40 +29,63 @@ from .contract import (
     TensorLifecycleCapabilities,
     TensorProcessTopology,
     TensorRuntimeDiagnostic,
-    UnsupportedCapabilityError,
     torch_device_matches,
     validate_debug_overlays,
     validate_torch_device,
 )
-from .descriptors import (
-    GeomType,
-    MeshDescription,
-    PoseTensorView,
-    SiteFrameDescription,
-    geom_type,
+from .backend.fake import FakeBackend
+from .backend.floating_root_servo import FloatingRootServoGainRandomization
+from .backend.packed_reset import (
+    PACKED_RESET_MODEL_FIELDS,
+    PACKED_RESET_PERSISTENT_CHANNELS,
+    PackedResetTransaction,
 )
-from .entities import (
-    EntityInitialState,
-    EntityStatePatch,
-    EntityVariantBinding,
-    SceneEntitySpec,
-    SceneResetRequest,
-)
-from .factory import create_backend, create_batch_renderer, create_ray_caster
-from .fake import FakeBackend
-from .fake_ray import FakeRayCaster
-from .fake_render import FakeBatchRenderer
-from .floating_root_servo import FloatingRootServoGainRandomization
-from .inspection import (
+from .capabilities import (
+    CapabilityCondition,
+    CapabilityDeclaration,
+    CapabilityEvidence,
+    CapabilityReport,
+    CapabilityScope,
     ConfigurationField,
     ConfigurationProvenance,
     ConfigurationScope,
     ImportReport,
+    SemanticRequirements,
+    SemanticValidationError,
+    SupportLevel,
+    get_adapter_capabilities,
+    validate_semantic_requirements,
 )
-from .optional import OptionalDependencyError
-from .plugin_dispatch import PluginSpec
-from .ray_query import (
+from .conformance import (
+    assert_backend_conformance,
+    assert_batch_renderer_conformance,
+    assert_floating_root_servo_conformance,
+    assert_ray_caster_conformance,
+)
+from .errors import (
+    BackendCapability,
+    BackendError,
+    OptionalDependencyError,
+    UnsupportedCapabilityError,
+)
+from .factory import create_backend, create_batch_renderer, create_ray_caster
+from .manifest import (
+    ADAPTER_SPECS,
+    AdapterSpec,
+    PluginSpec,
+    adapter_spec,
+)
+from .perception import (
+    BATCH_RENDERER_SPECS,
     RAY_CASTER_SPECS,
+    BatchRenderer,
+    CameraAxes,
+    CameraSpec,
+    FakeBatchRenderer,
+    FakeRayCaster,
+    GeomType,
+    MeshDescription,
+    PoseTensorView,
     RayCaster,
     RayCasterCapabilities,
     RayCollisionDescription,
@@ -110,16 +96,29 @@ from .ray_query import (
     RayTraceOutputs,
     RayTraceResult,
     RayTraceTensorResult,
+    RendererCapabilities,
+    RenderOutputSpec,
+    RenderResult,
+    RenderSceneDescription,
+    RenderTensorResult,
+    SiteFrameDescription,
+    batch_renderer_spec,
+    camera_axes_vectors,
+    geom_type,
     ray_caster_spec,
+    require_camera_support,
     require_ray_trace_outputs,
     require_ray_trace_query,
+    require_render_scene_support,
 )
-from .scene_layout import CompiledSceneLayout, EntityLayout, JointLayout
-from .validation import (
-    SemanticRequirements,
-    SemanticValidationError,
-    validate_semantic_requirements,
+from .scene.entities import (
+    EntityInitialState,
+    EntityStatePatch,
+    EntityVariantBinding,
+    SceneEntitySpec,
+    SceneResetRequest,
 )
+from .scene.layout import CompiledSceneLayout, EntityLayout, JointLayout
 
 __all__ = [
     "CompiledSceneLayout",
@@ -162,8 +161,6 @@ __all__ = [
     "BodyPairContactData",
     "BodyPairContactBatch",
     "ContactWrenchViews",
-    "BenchmarkCase",
-    "BenchmarkResult",
     "ADAPTER_SPECS",
     "AdapterSpec",
     "CameraCfg",

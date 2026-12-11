@@ -14,14 +14,14 @@ from unisim.dr.types import (
     FixedVariantPlan,
     ModelSourceDescriptor,
 )
-from unisim.entities import (
+from unisim.scene import SceneCfg
+from unisim.scene.entities import (
     EntityInitialState,
     EntityStatePatch,
     EntityVariantBinding,
     SceneEntitySpec,
     SceneResetRequest,
 )
-from unisim.scene import SceneCfg
 
 pytest.importorskip("drake_uni")
 

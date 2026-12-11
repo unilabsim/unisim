@@ -18,8 +18,8 @@ import torch
 
 from unisim import MjwarpBackend, create_backend
 from unisim.dr.types import ModelSourceDescriptor
-from unisim.entities import EntityInitialState, SceneEntitySpec
 from unisim.scene import SceneCfg
+from unisim.scene.entities import EntityInitialState, SceneEntitySpec
 
 
 @pytest.fixture(scope="module", autouse=True)

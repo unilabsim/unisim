@@ -7,7 +7,7 @@ import numpy as np
 from tests.adapters.isaacgym.test_model_file_adoption import _Tensor
 from unisim.backend.isaacgym.scene_worker import SceneWorker
 from unisim.backend.subprocess_ipc import protocol
-from unisim.scene_layout import CompiledSceneLayout, EntityLayout, JointLayout
+from unisim.scene.layout import CompiledSceneLayout, EntityLayout, JointLayout
 
 
 def refresh_fixture(count=3, joints=2):

@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
-from unisim.floating_root_servo import (
+from unisim.backend.floating_root_servo import (
     FLOATING_ROOT_SERVO_GAINS,
     FloatingRootServo,
     FloatingRootServoGainBatch,

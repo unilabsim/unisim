@@ -20,8 +20,8 @@ from typing import Any
 import torch
 
 from unisim.dr.types import ModelSourceDescriptor
-from unisim.entities import EntityInitialState, SceneEntitySpec
 from unisim.scene import SceneCfg
+from unisim.scene.entities import EntityInitialState, SceneEntitySpec
 
 ASSET_ROOT = (
     Path(__file__).resolve().parents[3] / "UniLab" / "src" / "unilab" / "assets" / "robots" / "g1"

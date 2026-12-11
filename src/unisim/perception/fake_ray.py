@@ -14,9 +14,10 @@ from typing import Any
 
 import numpy as np
 
+from unisim.errors import BackendError, UnsupportedCapabilityError
+from unisim.scene.entity_state import inverse_rotate_vector, rotate_vector
+
 from .descriptors import GeomType
-from .entity_state import inverse_rotate_vector, rotate_vector
-from .errors import BackendError, UnsupportedCapabilityError
 from .fake_tensor import FakePoseSource, tensor_rows, validated_cpu_tensor
 from .ray_query import (
     RayCaster,
@@ -276,7 +277,7 @@ class FakeRayCaster(FakePoseSource, RayCaster):
     pose sync, per-environment rays, static filtering, minimum distance, CPU
     tensor transport, and every optional output on both profiles. Mesh geoms
     require a public :class:`RayCollisionDescription` companion. Body poses
-    come from the shared :class:`~unisim.fake_tensor.FakePoseSource`.
+    come from the shared :class:`~unisim.perception.fake_tensor.FakePoseSource`.
     """
 
     caster_type = "fake"

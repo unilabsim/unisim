@@ -16,7 +16,7 @@ UniSim 负责物理实体声明、物化、原生映射、IPC、adapter 生命�
 
 ## 实体与 variant 声明
 
-公共值位于 `unisim.entities`；`SceneCfg` 承载它们在场景中的关系。
+公共值位于 `unisim.scene.entities`；`SceneCfg` 承载它们在场景中的关系。
 
 | 值 | 决策 |
 | --- | --- |

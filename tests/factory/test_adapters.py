@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 import unisim
-from unisim.optional import OptionalDependencyError
+from unisim.errors import OptionalDependencyError
 
 
 def test_manifest_covers_all_current_backends():

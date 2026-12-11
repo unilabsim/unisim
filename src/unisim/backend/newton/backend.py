@@ -54,14 +54,14 @@ from unisim.dr.types import (
     _validate_reset_term,
     validate_tensor_reset_payload,
 )
-from unisim.entities import SceneResetRequest
-from unisim.entity_state import (
+from unisim.scene import SceneCfg, require_scene_composition_support
+from unisim.scene.entities import SceneResetRequest
+from unisim.scene.entity_state import (
     entity_state_snapshot,
     prepare_scene_reset,
     selected_state_rows,
 )
-from unisim.scene import SceneCfg, require_scene_composition_support
-from unisim.scene_layout import CompiledSceneLayout
+from unisim.scene.layout import CompiledSceneLayout
 from unisim.utils.math import (
     np_quat_apply,
     np_quat_apply_inverse,
@@ -263,7 +263,7 @@ class NewtonBackend(SimBackend):
         self._entity_faulted = False
         self._portable_mode = bool(scene.entity_assets)
         if self._portable_mode:
-            from unisim.mjcf_compiler import compose_scene
+            from unisim.scene.mjcf_compiler import compose_scene
 
             composed = compose_scene(
                 scene,

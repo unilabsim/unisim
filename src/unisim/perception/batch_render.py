@@ -9,8 +9,9 @@ contract is deliberately array-only and single-scene: ``mujoco.MjModel``,
 Warp kernels or arrays, CUDA pointers, streams, light-field assets, and every
 other plugin-private type must never cross this boundary. Geometry kinds,
 mesh assets, site frames, and pose tensor views are the shared descriptors of
-:mod:`unisim.descriptors`; the plugin manifest and dispatch are shared with
-the ray-query contract through :mod:`unisim.plugin_dispatch`.
+:mod:`unisim.perception.descriptors`; the plugin manifest record and the dispatch are
+shared with the ray-query contract through :mod:`unisim.manifest` and
+:mod:`unisim.factory`.
 """
 
 from __future__ import annotations
@@ -22,6 +23,11 @@ from enum import Enum
 from typing import Any, ClassVar
 
 import numpy as np
+
+from unisim.errors import UnsupportedCapabilityError
+from unisim.manifest import PluginSpec, find_plugin_spec
+from unisim.scene.entity_state import selected_state_rows
+from unisim.utils.tensor_profile import require_plugin_tensor_profile
 
 from .descriptors import (
     GeomType,
@@ -39,10 +45,6 @@ from .descriptors import (
     unique_names,
     unit_quat_table,
 )
-from .entity_state import selected_state_rows
-from .errors import UnsupportedCapabilityError
-from .plugin_dispatch import PluginSpec, find_plugin_spec
-from .tensor_profile import require_plugin_tensor_profile
 
 
 @dataclass(frozen=True)
@@ -56,7 +58,7 @@ class RenderSceneDescription:
     body's frame; a renderer groups those geoms per body into its dynamic
     registry and poses them from the public pose source. Geometry kinds, mesh
     assets, and every per-geom and per-body table follow the shared
-    :mod:`unisim.descriptors` conventions and arrive normalized. Quaternions
+    :mod:`unisim.perception.descriptors` conventions and arrive normalized. Quaternions
     are unit ``wxyz``. ``geom_colors`` are resolved display-referred sRGB RGBA
     values in ``[0, 1]``. ``approximations`` lists the opaque
     source-qualified labels of cold-path conversions that are not faithful to
@@ -356,7 +358,7 @@ class RendererCapabilities:
     Torch device families or exact CUDA indices using the same spelling as
     the backend tensor contract, and ``stream_event_ownership`` names the
     ordering policy, which is ``caller`` only. The tensor profile follows the
-    shared rules of :mod:`unisim.tensor_profile`. ``supports_cuda_graph``
+    shared rules of :mod:`unisim.utils.tensor_profile`. ``supports_cuda_graph``
     declares that both tensor operations can be captured and replayed.
 
     ``camera_axes`` enumerates the axis conventions the renderer honors,

@@ -8,8 +8,8 @@ mujoco = pytest.importorskip("mujoco")
 torch = pytest.importorskip("torch")
 from unisim.backend.mjwarp.backend import MjwarpBackend
 from unisim.dr.types import TensorResetRandomizationPayload
-from unisim.entities import EntityStatePatch, SceneResetRequest
 from unisim.scene import SceneCfg
+from unisim.scene.entities import EntityStatePatch, SceneResetRequest
 
 MODEL = """<mujoco><option gravity="0 0 0" integrator="Euler"/>
 <worldbody><geom name="plane" type="plane" size="1 1 .1"/>

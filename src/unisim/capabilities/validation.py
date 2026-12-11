@@ -6,8 +6,9 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
-from .capabilities import CapabilityCondition, CapabilityReport, SupportLevel
-from .errors import BackendError
+from unisim.errors import BackendError
+
+from .declarations import CapabilityCondition, CapabilityReport, SupportLevel
 
 if TYPE_CHECKING:
     from .inspection import ImportReport

@@ -16,15 +16,15 @@ from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
 
-from unisim.inspection import (
+from unisim.capabilities.inspection import (
     ConfigurationField,
     ConfigurationProvenance,
     ConfigurationScope,
 )
 
 if TYPE_CHECKING:
-    from unisim.mjcf_compiler import ComposedScene
     from unisim.scene import SceneCfg
+    from unisim.scene.mjcf_compiler import ComposedScene
 
 PORTABLE_MJCF_PROFILE_NAME = "portable-mjcf"
 PORTABLE_MJCF_PROFILE_VERSION = 1
@@ -462,6 +462,6 @@ def compile_portable_scene(scene: SceneCfg, num_envs: int, sim_dt: float) -> Com
     layout, report and identity on its cold materialization path.
     """
     load_portable_mjcf_compiler()
-    from unisim.mjcf_compiler import compose_scene
+    from unisim.scene.mjcf_compiler import compose_scene
 
     return compose_scene(scene, num_envs, sim_dt)

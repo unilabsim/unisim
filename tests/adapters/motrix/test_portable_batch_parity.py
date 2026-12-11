@@ -13,8 +13,8 @@ pytest.importorskip("motrixsim")
 from tests.adapters.motrix.test_portable_entities import _heavy_passive, _scene
 from unisim.backend.motrix.backend import MotrixBackend
 from unisim.dr.types import FixedVariantPlan
-from unisim.entities import EntityStatePatch, EntityVariantBinding, SceneResetRequest
 from unisim.scene import SceneCfg
+from unisim.scene.entities import EntityStatePatch, EntityVariantBinding, SceneResetRequest
 
 
 def _fixed_variant_scene(tmp_path: Path, assignment: tuple[int, ...]) -> SceneCfg:

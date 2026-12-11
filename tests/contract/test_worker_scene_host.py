@@ -8,7 +8,7 @@ import pytest
 from tests.contract.test_worker_scene_materialization import scene
 from unisim.backend.isaacgym.backend import IsaacGymBackend
 from unisim.backend.subprocess_ipc import protocol
-from unisim.entities import EntityStatePatch, SceneResetRequest
+from unisim.scene.entities import EntityStatePatch, SceneResetRequest
 
 
 def backend(tmp_path: Path, monkeypatch, *, limited=False) -> IsaacGymBackend:

@@ -12,13 +12,13 @@ from unisim.capabilities import (
     CapabilityScope,
     SupportLevel,
 )
-from unisim.inspection import (
+from unisim.capabilities.inspection import (
     ConfigurationField,
     ConfigurationProvenance,
     ConfigurationScope,
     ImportReport,
 )
-from unisim.validation import (
+from unisim.capabilities.validation import (
     SemanticRequirements,
     SemanticValidationError,
     validate_semantic_requirements,

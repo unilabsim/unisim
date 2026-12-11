@@ -8,9 +8,13 @@ from typing import Any, Literal, TypeAlias
 
 import numpy as np
 
-from unisim.batch_render import CameraSpec, RenderSceneDescription
+from unisim.backend.floating_root_servo import (
+    FloatingRootServoConfig,
+    FloatingRootServoGainBatch,
+    FloatingRootServoWrench,
+)
 from unisim.capabilities import CapabilityReport, backend_capabilities
-from unisim.descriptors import SiteFrameDescription
+from unisim.capabilities.inspection import ImportReport
 from unisim.dr.types import (
     DomainRandomizationCapabilities,
     IntervalRandomizationPlan,
@@ -18,16 +22,16 @@ from unisim.dr.types import (
     TensorResetRandomizationPayload,
     _validate_reset_term,
 )
-from unisim.entities import SceneResetRequest
-from unisim.floating_root_servo import (
-    FloatingRootServoConfig,
-    FloatingRootServoGainBatch,
-    FloatingRootServoWrench,
+from unisim.perception.batch_render import CameraSpec, RenderSceneDescription
+from unisim.perception.descriptors import SiteFrameDescription
+from unisim.perception.ray_query import (
+    RayCollisionDescription,
+    RayGeometryState,
+    RaySceneDescription,
 )
-from unisim.inspection import ImportReport
-from unisim.ray_query import RayCollisionDescription, RayGeometryState, RaySceneDescription
-from unisim.scene_layout import CompiledSceneLayout
-from unisim.tensor_profile import require_device_declarations, tensor_device_parts
+from unisim.scene.entities import SceneResetRequest
+from unisim.scene.layout import CompiledSceneLayout
+from unisim.utils.tensor_profile import require_device_declarations, tensor_device_parts
 
 
 @dataclass

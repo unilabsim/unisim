@@ -12,8 +12,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from unisim.entities import EntityStatePatch, SceneResetRequest
-from unisim.scene_layout import CompiledSceneLayout, EntityLayout, GeomLayout, JointLayout
+from unisim.scene.entities import EntityStatePatch, SceneResetRequest
+from unisim.scene.layout import CompiledSceneLayout, EntityLayout, GeomLayout, JointLayout
 
 
 def _two_roots() -> CompiledSceneLayout:
@@ -471,7 +471,7 @@ def test_entire_reset_validates_before_any_adapter_commit_can_run() -> None:
 
 
 def test_worker_can_load_layout_by_path_without_importing_unisim() -> None:
-    import unisim.scene_layout as module
+    import unisim.scene.layout as module
 
     source = Path(module.__file__)
     ast.parse(source.read_text(), feature_version=(3, 8))

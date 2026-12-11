@@ -17,6 +17,10 @@ from typing import Any
 
 import numpy as np
 
+from unisim.errors import BackendError, UnsupportedCapabilityError
+from unisim.scene.entity_state import rotate_vector
+from unisim.utils.math import np_quat_mul
+
 from .batch_render import (
     BatchRenderer,
     CameraAxes,
@@ -28,8 +32,6 @@ from .batch_render import (
     RenderTensorResult,
     camera_axes_vectors,
 )
-from .entity_state import rotate_vector
-from .errors import BackendError, UnsupportedCapabilityError
 from .fake_ray import FakeRayCaster
 from .fake_tensor import (
     FakePoseSource,
@@ -43,7 +45,6 @@ from .ray_query import (
     RayTraceFilter,
     RayTraceOutputs,
 )
-from .utils.math import np_quat_mul
 
 _AMBIENT = 0.35
 _DEFAULT_MAX_RAYS_PER_CHUNK = 1 << 16
@@ -92,8 +93,8 @@ class FakeBatchRenderer(FakePoseSource, BatchRenderer):
     primitives, meshes, planes, camera filters, rebuild, and CPU tensor
     transport. It renders rows in chunks of a size fixed at construction so
     its ray scratch is bounded; chunking is invisible in the output. It traces
-    through a :class:`~unisim.fake_ray.FakeRayCaster` and takes its body poses
-    from the shared :class:`~unisim.fake_tensor.FakePoseSource`.
+    through a :class:`~unisim.perception.fake_ray.FakeRayCaster` and takes its body poses
+    from the shared :class:`~unisim.perception.fake_tensor.FakePoseSource`.
     """
 
     renderer_type = "fake"

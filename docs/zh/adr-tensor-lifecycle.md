@@ -77,7 +77,6 @@ CPU contract/kernel 测试验证公式和生命周期接线；CUDA oracle 单独
 - [实体与状态 ADR](adr-entities.md) 定义选中行 reset 与公开 state 布局边界。
 - [torch-first DR payload ADR](adr-dr-torch-first-payloads.md) 定义单一 torch DR payload 家族与统一的 term 能力声明。
 - [Ray tensor lifecycle ADR](adr-ray-tensor-lifecycle.md) 把公开 tensor view 扩展到 ray-query pose source 与 caster 持有的 persistent output。
-- [Benchmark API 预留](benchmark-api.md) 定义稳定 benchmark 契约的 schema、同步、digest 与溯源要求。
 
 ## 影响
 

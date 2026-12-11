@@ -25,9 +25,9 @@ from unisim.backend.subprocess_ipc import protocol
 from unisim.backend.subprocess_ipc.model_file_projection import ModelFileExecutionLayout
 from unisim.conformance import assert_physics_state_playback_conformance
 from unisim.dr.types import ModelSourceDescriptor
-from unisim.entities import EntityInitialState, SceneEntitySpec
 from unisim.factory import create_backend
 from unisim.scene import SceneCfg
+from unisim.scene.entities import EntityInitialState, SceneEntitySpec
 
 _MOCK_WORKER = Path(__file__).resolve().parent / "mock_worker.py"
 _SIM_DT = 0.005

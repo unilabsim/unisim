@@ -12,9 +12,9 @@ import pytest
 
 from unisim import create_backend
 from unisim.dr.types import FixedVariantPlan, ModelSourceDescriptor
-from unisim.entities import EntityInitialState, EntityVariantBinding, SceneEntitySpec
 from unisim.scene import SceneCfg
-from unisim.scene_compiler import compile_portable_scene
+from unisim.scene.compiler import compile_portable_scene
+from unisim.scene.entities import EntityInitialState, EntityVariantBinding, SceneEntitySpec
 
 
 def _png(rgb: tuple[int, int, int] = (255, 0, 0)) -> bytes:
@@ -515,7 +515,7 @@ def test_content_identity_tracks_referenced_resource_content(tmp_path):
 
 
 def test_compile_wrapper_surfaces_missing_compiler_dependency(monkeypatch: pytest.MonkeyPatch):
-    from unisim import scene_compiler
+    import unisim.scene.compiler as scene_compiler
 
     def missing() -> None:
         raise ImportError("install unisim-core[scene-compiler]")

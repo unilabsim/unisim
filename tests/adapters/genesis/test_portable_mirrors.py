@@ -19,13 +19,13 @@ from tests.adapters.genesis.test_portable_entities import (
     _scene,
 )
 from unisim.backend.genesis.backend import GenesisBackend
-from unisim.entities import (
+from unisim.scene import SceneCfg
+from unisim.scene.entities import (
     EntityInitialState,
     EntityStatePatch,
     SceneEntitySpec,
     SceneResetRequest,
 )
-from unisim.scene import SceneCfg
 
 
 def _enable_contact_masks_only(scene: SceneCfg) -> None:

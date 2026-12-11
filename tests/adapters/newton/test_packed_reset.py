@@ -8,13 +8,13 @@ import numpy as np
 import pytest
 
 from unisim.dr.types import RESET_TERM_KD, RESET_TERM_KP, FixedVariantPlan
-from unisim.entities import (
+from unisim.scene import SceneCfg
+from unisim.scene.entities import (
     EntityStatePatch,
     EntityVariantBinding,
     SceneEntitySpec,
     SceneResetRequest,
 )
-from unisim.scene import SceneCfg
 
 from .test_multi_entity_feasibility import _backend, _object, _scene
 

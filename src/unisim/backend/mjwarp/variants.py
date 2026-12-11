@@ -9,7 +9,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from unisim.inspection import mujoco_model_configuration
+from unisim.capabilities.inspection import mujoco_model_configuration
 
 _GEOM_FIELD_NAMES = (
     "geom_size",

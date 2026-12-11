@@ -16,8 +16,25 @@ from mjbatch import RecomputeLevel
 from mjbatch._bindings import Batch as _RawMjBatch
 from mjbatch.variants import VariantPack
 
+from unisim.backend.floating_root_servo import (
+    FLOATING_ROOT_SERVO_GAINS,
+    FloatingRootServo,
+    FloatingRootServoConfig,
+    FloatingRootServoGainBatch,
+    FloatingRootServoWrench,
+    selected_servo_rows,
+)
 from unisim.backend.model_index import CompiledModelIndex
 from unisim.capabilities import CapabilityReport, SupportLevel
+from unisim.capabilities.inspection import (
+    ConfigurationField,
+    ConfigurationProvenance,
+    ConfigurationScope,
+    ImportReport,
+    compare_configuration,
+    mujoco_actuator_configuration,
+    mujoco_model_configuration,
+)
 from unisim.dr._host import interval_payload_to_host, reset_payload_to_host_dict
 from unisim.dr.types import (
     ACTUATOR_GAIN_MASK_FIELDS,
@@ -54,35 +71,21 @@ from unisim.dr.types import (
     require_op_body_ids,
     validate_tensor_reset_payload,
 )
-from unisim.dtype import get_global_dtype
-from unisim.entities import SceneEntitySpec, SceneResetRequest
-from unisim.entity_state import (
+from unisim.perception.ray_query import (
+    RayCollisionDescription,
+    RayGeometryState,
+    RaySceneDescription,
+)
+from unisim.scene import SceneCfg, require_scene_composition_support
+from unisim.scene.entities import SceneEntitySpec, SceneResetRequest
+from unisim.scene.entity_state import (
     entity_state_snapshot,
     prepare_scene_reset,
     rotate_vector,
     row_columns,
     selected_state_rows,
 )
-from unisim.floating_root_servo import (
-    FLOATING_ROOT_SERVO_GAINS,
-    FloatingRootServo,
-    FloatingRootServoConfig,
-    FloatingRootServoGainBatch,
-    FloatingRootServoWrench,
-    selected_servo_rows,
-)
-from unisim.inspection import (
-    ConfigurationField,
-    ConfigurationProvenance,
-    ConfigurationScope,
-    ImportReport,
-    compare_configuration,
-    mujoco_actuator_configuration,
-    mujoco_model_configuration,
-)
-from unisim.ray_query import RayCollisionDescription, RayGeometryState, RaySceneDescription
-from unisim.scene import SceneCfg, require_scene_composition_support
-from unisim.scene_layout import CompiledSceneLayout
+from unisim.scene.layout import CompiledSceneLayout
 from unisim.utils.math import np_quat_apply, np_quat_apply_inverse
 
 from ..base import (
@@ -110,6 +113,7 @@ from ..base import (
     validate_torch_device,
 )
 from ..body_state import copy_selected_body_state
+from ..floating_root_servo import resolve_floating_root_servo_layout
 from ..ray_scene import (
     ray_collision_from_mujoco_model,
     ray_scene_from_mujoco_model,
@@ -121,7 +125,6 @@ from ..render_scene import (
     require_pinned_render_sizes,
 )
 from ..reset_impact import bind_reset_impacts
-from ..root_servo import resolve_floating_root_servo_layout
 from ..scene_cleanup import remove_temporary_file
 from .actuators import mujoco_servo_actuator_masks, resolve_actuator_gain_target_mask
 from .playback import run_mujoco_playback
@@ -712,7 +715,7 @@ class MuJoCoBackend(RenderProjection, SimBackend):
         push_body_name: Optional[str] = None,
         cpu_ids: Optional[Sequence[int]] = None,
     ):
-        from unisim.mjcf_compiler import compose_scene
+        from unisim.scene.mjcf_compiler import compose_scene
 
         self._composed_scene = None
         self._host_bridge_plans: weakref.WeakSet[Any] = weakref.WeakSet()
@@ -846,7 +849,7 @@ class MuJoCoBackend(RenderProjection, SimBackend):
         self._fixed_variant_build: _FixedVariantBuild | None = None
         self._static_playback_model: mujoco.MjModel | None = None
         self._num_envs = num_envs
-        self._np_dtype = np_dtype if np_dtype is not None else get_global_dtype()
+        self._np_dtype = np_dtype if np_dtype is not None else np.dtype(np.float32)
         self.backend_type = "mujoco"
 
         # Thread configuration. An explicit ``cpu_ids`` affinity pins one worker
@@ -913,7 +916,7 @@ class MuJoCoBackend(RenderProjection, SimBackend):
             self._install_fixed_variant_plan(scene.fixed_variant_plan)
 
     def _initialize_entities(self, scene: SceneCfg) -> None:
-        from unisim.mjcf_compiler import (
+        from unisim.scene.mjcf_compiler import (
             UniformVariantLayoutSummary,
             _layout_without_geoms,
             compile_scene_layout,
@@ -1108,7 +1111,7 @@ class MuJoCoBackend(RenderProjection, SimBackend):
         model: mujoco.MjModel, data: mujoco.MjData, body: int
     ) -> dict[str, list[float]]:
         """Read a cold compiled default/key state at a top-level root link."""
-        from unisim.mjcf_compiler import composite_floating_base_joints
+        from unisim.scene.mjcf_compiler import composite_floating_base_joints
 
         joint = int(model.body_jntadr[body])
         mocap = int(model.body_mocapid[body])
@@ -1282,7 +1285,7 @@ class MuJoCoBackend(RenderProjection, SimBackend):
             # effective staged values correctly contain no joints/controls/act.
             # Composite-base chain joints carry the root state, so they are
             # excluded exactly like a root free joint.
-            from unisim.mjcf_compiler import composite_floating_base_joints
+            from unisim.scene.mjcf_compiler import composite_floating_base_joints
 
             base = composite_floating_base_joints(source, 1)
             base_ids = frozenset(base) if isinstance(base, tuple) else frozenset()
@@ -1469,7 +1472,7 @@ class MuJoCoBackend(RenderProjection, SimBackend):
     def get_entity_default_state(
         self, entity: str, env_ids: Sequence[int] | np.ndarray | None = None
     ) -> Mapping[str, np.ndarray]:
-        from unisim.entity_state import selected_state_rows
+        from unisim.scene.entity_state import selected_state_rows
 
         layout = self.get_scene_layout()
         owner = layout.get_entity(entity)

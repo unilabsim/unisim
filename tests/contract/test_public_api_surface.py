@@ -39,7 +39,7 @@ LEGACY_METHODS = frozenset(
 
 def test_concrete_backends_do_not_republish_numpy_lifecycle() -> None:
     root = Path(__file__).resolve().parents[2] / "src" / "unisim"
-    paths = [root / "fake.py", *(root / "backend").glob("*/backend.py")]
+    paths = [root / "backend" / "fake.py", *(root / "backend").glob("*/backend.py")]
     assert paths
     for path in paths:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -129,3 +129,52 @@ def test_backend_namespace_does_not_reexport_implementation_imports() -> None:
 
     for leaked in ("np", "abc", "math", "re"):
         assert not hasattr(backend, leaked)
+
+
+def test_subpackages_export_their_public_names() -> None:
+    import importlib
+
+    import unisim
+
+    for module_name in ("unisim.capabilities", "unisim.perception", "unisim.scene"):
+        module = importlib.import_module(module_name)
+        namespace: dict[str, object] = {}
+        exec(f"from {module_name} import *", {}, namespace)
+        assert set(module.__all__) == set(namespace), module_name
+        # A name the package root exports as well is the same object, not a copy.
+        for name in set(module.__all__) & set(unisim.__all__):
+            assert getattr(unisim, name) is getattr(module, name), f"{module_name}.{name}"
+
+
+def test_former_top_level_module_paths_stay_cut() -> None:
+    import importlib.util
+
+    # Regrouped into the subpackages without aliases; a module reappearing at
+    # the top level would reintroduce the flat layout these were cut from.
+    for name in (
+        "adapters",
+        "batch_render",
+        "benchmark",
+        "contract",
+        "descriptors",
+        "dtype",
+        "entities",
+        "entity_state",
+        "fake",
+        "fake_ray",
+        "fake_render",
+        "fake_tensor",
+        "floating_root_servo",
+        "inspection",
+        "mjcf_compiler",
+        "optional",
+        "plugin_dispatch",
+        "progress",
+        "ray_query",
+        "scene_compiler",
+        "scene_layout",
+        "support",
+        "tensor_profile",
+        "validation",
+    ):
+        assert importlib.util.find_spec(f"unisim.{name}") is None, name

@@ -23,14 +23,14 @@ from unisim.backend.base import (
     TensorProcessTopology,
 )
 from unisim.backend.motrix import tensor as motrix_tensor
+from unisim.capabilities.inventory import _assert_tensor_platform_capabilities
 from unisim.dr.types import (
     FixedVariantLayout,
     ModelSourceDescriptor,
     TensorResetRandomizationPayload,
 )
-from unisim.entities import EntityInitialState, SceneEntitySpec
 from unisim.scene import SceneCfg, TerrainSceneCfg
-from unisim.support import _assert_tensor_platform_capabilities
+from unisim.scene.entities import EntityInitialState, SceneEntitySpec
 from unisim.terrain.generator import (
     SubTerrainCfg,
     TerrainGeneratorCfg,
