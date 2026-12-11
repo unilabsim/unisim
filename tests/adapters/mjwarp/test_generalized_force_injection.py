@@ -384,9 +384,6 @@ def test_eager_and_cuda_graph_execution_match_and_one_shot_wrench_is_unchanged(
         views = graph.get_state_views()
         device = views["qpos"].device
         graph.step_tensor(_ctrl(graph, device), nsteps=1)["completion"].wait_before_read()
-        # The legacy one-shot interval guard is still host-freshness based;
-        # only clear it after awaiting the completed event.
-        graph._host_cache_stale = False
         push = torch.ones((_NUM_ENVS, 3), dtype=torch.float32, device=device) * torch.tensor(
             [[1.0], [-1.0]], device=device
         )

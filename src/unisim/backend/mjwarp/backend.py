@@ -309,10 +309,18 @@ def _cuda_graph_eligibility(warp: Any, device: Any) -> tuple[bool, str | None]:
 
 
 class _EventCompletionToken(CompletionToken):
-    """Backend-owned completion receipt with its ordered CUDA event."""
+    """Backend-owned completion receipt with its ordered CUDA event.
+
+    Both read gates await the step for the backend's host bookkeeping: the
+    host-blocking ``synchronize()`` and the stream-ordered ``event.wait(stream)``.
+    """
 
     def __init__(
-        self, token: CompletionToken, event: Any, after_wait: Callable[[], None] | None = None
+        self,
+        token: CompletionToken,
+        event: Any,
+        after_wait: Callable[[], None] | None = None,
+        on_await: Callable[[], None] | None = None,
     ) -> None:
         object.__setattr__(self, "contract_version", token.contract_version)
         object.__setattr__(self, "operation", token.operation)
@@ -320,14 +328,19 @@ class _EventCompletionToken(CompletionToken):
         object.__setattr__(self, "producer_id", token.producer_id)
         self.event = event
         self.after_wait = after_wait
+        self.on_await = on_await
 
     def wait_before_read(self, stream: Any | None = None) -> None:
         if stream is None:
             self.event.synchronize()
+            if self.on_await is not None:
+                self.on_await()
             if self.after_wait is not None:
                 self.after_wait()
             return
         self.event.wait(stream)
+        if self.on_await is not None:
+            self.on_await()
 
 
 class _CapturedStepCompletionToken(CompletionToken):
@@ -339,17 +352,22 @@ class _CapturedStepCompletionToken(CompletionToken):
     must use the owner's replay ordering instead of this receipt.
     """
 
-    def __init__(self, token: CompletionToken, stream: Any) -> None:
+    def __init__(
+        self, token: CompletionToken, stream: Any, on_await: Callable[[], None] | None = None
+    ) -> None:
         object.__setattr__(self, "contract_version", token.contract_version)
         object.__setattr__(self, "operation", token.operation)
         object.__setattr__(self, "sequence", token.sequence)
         object.__setattr__(self, "producer_id", token.producer_id)
         self.stream = stream
+        self.on_await = on_await
 
     def wait_before_read(self, stream: Any | None = None) -> None:
         if stream is not None and getattr(stream, "cuda_stream", None) == getattr(
             self.stream, "cuda_stream", None
         ):
+            if self.on_await is not None:
+                self.on_await()
             return
         raise GraphCaptureError(
             "a captured mjwarp step receipt orders only readers on its capture/replay stream"
@@ -421,6 +439,13 @@ class MjwarpBackend(RenderProjection, SimBackend):
     _reset_scratch_model_rows_uniform: bool = True
     _cuda_graph_disable_reason: str | None
     _device_xfrc_pending: bool
+    # Sequence of the newest ``step_tensor`` receipt that no read gate has
+    # awaited yet (``None`` once awaited, or once the backend synchronized the
+    # device after publishing it).  It is distinct from ``_host_cache_stale``:
+    # awaiting a receipt orders device readers and leaves the host NumPy cache
+    # behind, while a tensor reset or a mocap write makes that cache stale
+    # without any step being pending.
+    _pending_step_sequence: int | None = None
     # Guard for the sensor columns the position/velocity kernels read from the
     # live contact records (None when the model has none).
     # ``_contact_record_frozen`` marks the interval between a reset and the
@@ -2062,6 +2087,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 "mjwarp host synchronization is not allowed inside an external CUDA graph capture"
             )
         self._warp.synchronize_device()
+        # Nothing published before this device-wide barrier is still running,
+        # so no earlier step receipt remains to be awaited.
+        self._pending_step_sequence = None
 
     def _refresh_tracked_body_state_device(self) -> None:
         """Refresh only tracked body sensors for the final generalized state.
@@ -2461,6 +2489,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             raise ValueError("completion requires the ordered Torch stream device")
         if self._external_capture is not None:
             self._completion_sequence += 1
+            self._pending_step_sequence = self._completion_sequence
             return _CapturedStepCompletionToken(
                 CompletionToken(
                     contract_version=COMPLETION_CONTRACT_VERSION,
@@ -2469,6 +2498,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
                     producer_id=self._completion_producer_id,
                 ),
                 stream,
+                partial(self._note_step_receipt_awaited, self._completion_sequence),
             )
         event = torch.cuda.Event()
         event.record(stream)
@@ -2484,7 +2514,19 @@ class MjwarpBackend(RenderProjection, SimBackend):
             if self._solver_capacity is not None and self._solver_capacity.enabled
             else None
         )
-        return _EventCompletionToken(token, event, after_wait)
+        self._pending_step_sequence = token.sequence
+        return _EventCompletionToken(
+            token, event, after_wait, partial(self._note_step_receipt_awaited, token.sequence)
+        )
+
+    def _note_step_receipt_awaited(self, sequence: int) -> None:
+        """Release the step gate once its own receipt passed a public read gate.
+
+        A receipt that was superseded by a newer step does not release the
+        gate: the newest step is the one device interval staging follows.
+        """
+        if self._pending_step_sequence == sequence:
+            self._pending_step_sequence = None
 
     def _torch_execution_stream(self, device: Any) -> Any:
         """Return the backend-owned Torch view of Warp's current stream."""
@@ -6247,6 +6289,23 @@ class MjwarpBackend(RenderProjection, SimBackend):
         device = getattr(value, "device", None)
         return device is not None and device.type != "cpu"
 
+    def _require_step_receipt_awaited(self, operation: str) -> None:
+        """Fail closed while the newest tensor step receipt is still ungated.
+
+        Device interval staging is ordered after that step either way, because
+        it is issued on the backend execution stream.  The gate is the
+        producer's contract: an interval term perturbs the step boundary its
+        producer sampled from, and the producer has not observed that boundary
+        until the receipt passed ``wait_before_read()``.  Both read gates
+        release it, and so does a backend device-wide barrier, after which
+        nothing is running.
+        """
+        if self._pending_step_sequence is None:
+            return
+        raise RuntimeError(
+            f"mjwarp {operation} requires the previous tensor step receipt to be awaited"
+        )
+
     def apply_interval_randomization(self, plan: IntervalRandomizationPlan) -> None:
         if plan.is_empty():
             return
@@ -6272,11 +6331,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 raise NotImplementedError(
                     "mixing host and device-resident interval wrenches is unsupported"
                 )
-            if self._host_cache_stale:
-                raise RuntimeError(
-                    "mjwarp device interval randomization requires the previous "
-                    "tensor step receipt to be awaited"
-                )
+            self._require_step_receipt_awaited("device interval randomization")
             self._device_xfrc_pending = False
             super().apply_interval_randomization(plan)
             return
@@ -6333,12 +6388,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 "mjwarp interval push requires base_name or push_body_name to identify "
                 "a push target body"
             )
-        if self._host_cache_stale:
-            # A pending async tensor step is a live-input hazard, not merely a
-            # host-publication concern: xfrc staging would race that step.
-            raise RuntimeError(
-                "mjwarp device push requires the previous tensor step receipt to be awaited"
-            )
+        self._require_step_receipt_awaited("device push")
         if self._xfrc_pending:
             raise NotImplementedError(
                 "mixing host and device-resident interval wrenches is unsupported"
@@ -6489,21 +6539,28 @@ class MjwarpBackend(RenderProjection, SimBackend):
         qvel_ids, quat_qpos_ids = resolved
         import torch
 
-        qvel = self._stable_tensor_field_view("qvel")
-        columns = torch.as_tensor(
-            qvel_ids[3:6] if angular else qvel_ids[:3],
-            dtype=torch.int64,
-            device=qvel.device,
-        )
-        values = delta[:, 0, :]
-        if angular:
-            from unisim.utils import math as tensor_math
+        # The read-modify-write and the forward replay must share the backend
+        # execution stream, the stream that ran the preceding step: on a
+        # caller-owned stream the write would be ordered after that step, but
+        # the Warp forward launched next would not be ordered after the write.
+        with self._torch_execution_context(delta.device):
+            qvel = self._stable_tensor_field_view("qvel")
+            columns = torch.as_tensor(
+                qvel_ids[3:6] if angular else qvel_ids[:3],
+                dtype=torch.int64,
+                device=qvel.device,
+            )
+            values = delta[:, 0, :]
+            if angular:
+                from unisim.utils import math as tensor_math
 
-            quat_columns = torch.as_tensor(quat_qpos_ids, dtype=torch.int64, device=qvel.device)
-            quat = self._stable_tensor_field_view("qpos")[:, quat_columns]
-            values = tensor_math.quat_apply_inverse(quat, values)
-        qvel[:, columns] += values
-        self._execute_device_forward()
+                quat_columns = torch.as_tensor(
+                    quat_qpos_ids, dtype=torch.int64, device=qvel.device
+                )
+                quat = self._stable_tensor_field_view("qpos")[:, quat_columns]
+                values = tensor_math.quat_apply_inverse(quat, values)
+            qvel[:, columns] += values
+            self._execute_device_forward()
         self._tracked_body_state_dirty = False
         self._host_cache_stale = True
 

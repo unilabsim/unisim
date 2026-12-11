@@ -6,6 +6,8 @@ convention for optional runtime tests.
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 
@@ -86,6 +88,25 @@ def test_conformance_runs_the_tensor_profile(num_envs: int, num_cameras: int) ->
     assert capabilities.stream_event_ownership == "caller"
     assert not capabilities.supports_cuda_graph
     assert_batch_renderer_conformance(FakeBatchRenderer(num_envs, num_cameras, SIZE, SIZE))
+
+
+def test_reference_renderer_enters_the_tensor_profile_with_writable_float32() -> None:
+    """The float64 NumPy reference crosses into the caster's CPU ``float32`` profile.
+
+    ``FakeBatchRenderer`` evaluates in NumPy float64 and composes ``FakeRayCaster``
+    through its public tensor profile. The caster rejects a float64 ray or pose
+    tensor with ``TypeError``, but Torch only warns about a read-only NumPy
+    array, so this render pins both halves of that boundary: the explicit
+    ``float32`` dtype and the writable copy handed to the caster.
+    """
+    renderer = _bound(3, 2)
+    renderer.update_pose_tensor(_pose(np.array([0.0, 1.0, 0.5])))
+    origins = torch.zeros((3, 3), dtype=torch.float32)
+    origins[:, 0] = 1.5
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*not writable.*")
+        result = renderer.render_tensor(origins, torch.tensor([2, 0]))
+    np.testing.assert_allclose(_center_depth(result)[:, 0], [1.4, 1.9], atol=2e-3)
 
 
 def test_tensor_output_is_persistent_float16() -> None:

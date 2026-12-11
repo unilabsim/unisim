@@ -4,8 +4,11 @@ The fake ray caster and the fake batch renderer accept the same Torch
 profile: CPU ``float32`` tensors whose type, device, dtype, shape, and
 storage are validated before use. A pose view is validated without ever
 calling ``contiguous()`` and is then aliased, never copied, so the caller
-keeps ownership of its storage. Torch is a lazy runtime dependency of the
-tensor path: callers import it and pass it in, and nothing here imports it.
+keeps ownership of its storage. The fakes evaluate in float64 NumPy, and an
+owned float64 working array becomes a tensor-profile input only through
+:func:`float32_tensor`, which makes that NumPy-to-Torch boundary explicit.
+Torch is a lazy runtime dependency of the tensor path: callers import it and
+pass it in, and nothing here imports it.
 """
 
 from __future__ import annotations
@@ -38,6 +41,18 @@ def validated_cpu_tensor(
     if not allow_packed_strides and not bool(value.is_contiguous()):
         raise ValueError(f"tensor {name} must be contiguous; caller materialization required")
     return value
+
+
+def float32_tensor(values: np.ndarray, torch: Any) -> Any:
+    """Return an owned NumPy working array as a CPU ``float32`` input tensor.
+
+    The fakes evaluate in float64 NumPy while the tensor profile accepts CPU
+    ``float32`` only. This is the explicit boundary between the two: the
+    result wraps a fresh C-ordered ``float32`` copy, so it never aliases the
+    float64 working storage or a read-only broadcast view. The output
+    satisfies :func:`validated_cpu_tensor` by construction.
+    """
+    return torch.from_numpy(np.array(values, dtype=np.float32, order="C", copy=True))
 
 
 def require_tensor_shape(value: Any, name: str, expected_shape: tuple[int, ...]) -> None:
@@ -195,6 +210,7 @@ class TensorPoseSource(abc.ABC):
 
 __all__ = [
     "TensorPoseSource",
+    "float32_tensor",
     "require_tensor_shape",
     "tensor_rows",
     "validated_cpu_tensor",
