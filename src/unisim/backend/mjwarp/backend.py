@@ -130,6 +130,11 @@ from ..ray_scene import (
     ray_scene_from_mujoco_model,
     ray_site_frames_from_mujoco_model,
 )
+from ..render_scene import (
+    RenderProjection,
+    require_canonical_render_scene,
+    require_pinned_render_sizes,
+)
 from ..reset_impact import bind_reset_impacts
 from ..root_servo import resolve_floating_root_servo_layout
 from .dependencies import load_mjwarp_dependencies
@@ -347,7 +352,7 @@ class _CapturedStepCompletionToken(CompletionToken):
         )
 
 
-class MjwarpBackend(SimBackend):
+class MjwarpBackend(RenderProjection, SimBackend):
     """Independent CUDA backend exposed through the host NumPy profile.
 
     State and control cross the host/device boundary only at explicit
@@ -1128,6 +1133,24 @@ class MjwarpBackend(SimBackend):
         """Return detached public site-to-body frames."""
         self._require_entity_healthy()
         return ray_site_frames_from_mujoco_model(self._cpu_model, site_names)
+
+    def _require_render_projection(self) -> None:
+        self._require_entity_healthy()
+        require_canonical_render_scene(
+            fixed_variants=self._fixed_variant_realization is not None,
+            generated_terrain=self.terrain_origins is not None,
+        )
+
+    def _visual_model(self) -> Any:
+        """Compile the shared visual twin from the playback model path."""
+        return self._mujoco.MjModel.from_xml_path(str(self.get_playback_model()))
+
+    def _physics_model(self) -> Any:
+        return self._cpu_model
+
+    def _current_geom_sizes(self) -> np.ndarray:
+        self._require_fresh_dr_mirror("geom_size")
+        return self._dr_geom_size
 
     def get_entity_names(self) -> tuple[str, ...]:
         return tuple(entity.name for entity in self.get_scene_layout().entities)
@@ -6134,6 +6157,8 @@ class MjwarpBackend(SimBackend):
             with np.errstate(over="ignore", invalid="ignore"):
                 staged["body_ipos"][:, base_id] += offset
         staged.update(self._validate_extended_randomization(rows, host_values))
+        if "geom_size" in staged:
+            require_pinned_render_sizes(self._render_pinned_sizes, staged["geom_size"])
         for name, values in staged.items():
             if not np.isfinite(values).all():
                 raise ValueError(f"computed {name} must be finite")

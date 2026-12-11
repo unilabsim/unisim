@@ -144,3 +144,77 @@ def test_visualization_resolves_render_many_on_first_access():
     assert renderer is visualization.render_many
     with pytest.raises(AttributeError, match="has no attribute 'missing'"):
         visualization.missing
+
+
+def test_batch_render_contract_runs_without_torch_or_engine_sdks():
+    """The contract, the fake renderer, the factory, and conformance stay NumPy-only."""
+    code = """
+import importlib.abc
+import sys
+
+# The conformance helper may probe whether Torch exists and the factory has to
+# try the plugin package, so both fail as if they were not installed. Every
+# other optional runtime must not be looked up at all.
+absent = {'torch', 'spatialrt'}
+blocked = {'unilab', 'mujoco', 'mjbatch', 'motrixsim', 'pydrake', 'warp', 'newton', 'genesis',
+           'superdex', 'isaacgym', 'isaacsim', 'uniray', 'viser', 'trimesh', 'omni'}
+
+class NoOptionalRuntime(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        root = fullname.split('.')[0]
+        if root in absent:
+            raise ModuleNotFoundError(f'No module named {fullname!r}')
+        assert root not in blocked, fullname
+        return None
+
+sys.meta_path.insert(0, NoOptionalRuntime())
+import numpy as np
+import unisim
+from unisim import BackendError, PluginSpec, OptionalDependencyError
+from unisim.backend import render_scene
+import unisim.factory
+scene = unisim.RenderSceneDescription(
+    body_names=('slab',),
+    geom_types=(unisim.GeomType.PLANE, unisim.GeomType.BOX),
+    geom_sizes=np.array([[0.0, 0.0, 0.0], [5.0, 5.0, 0.1]]),
+    geom_local_pos=np.zeros((2, 3)),
+    geom_local_quat=np.tile([1.0, 0.0, 0.0, 0.0], (2, 1)),
+    geom_body_ids=np.array([-1, 0], dtype=np.intp),
+    geom_colors=np.array([[0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]], dtype=np.float32),
+    body_parent_ids=np.array([-1], dtype=np.intp),
+)
+camera = unisim.CameraSpec(
+    name='cam', width=8, height=8, fov_y=90.0,
+    offset_pos=[0.0, 0.0, 2.0], offset_quat=[1.0, 0.0, 0.0, 0.0])
+renderer = unisim.create_batch_renderer('fake', num_envs=2, num_cameras=1, width=8, height=8)
+renderer.materialize(scene)
+renderer.bind_cameras((camera,))
+result = renderer.render()
+assert result.rgbd.shape == (2, 1, 8, 8, 4)
+assert abs(float(result.depth[0, 0, 4, 4]) - 1.9) < 1e-6
+unisim.assert_batch_renderer_conformance(
+    unisim.create_batch_renderer('fake', num_envs=1, num_cameras=2, width=8, height=8))
+# The shipped identity is only planned, so it is refused before any import.
+try:
+    unisim.create_batch_renderer('spatialrt', num_envs=1, num_cameras=1, width=8, height=8)
+except BackendError:
+    pass
+else:
+    raise AssertionError('a planned renderer must not be created')
+# Dispatched as released, the lazy plugin import still fails closed.
+unisim.batch_render.BATCH_RENDERER_SPECS = (
+    PluginSpec('spatialrt', 'spatialrt', 'available'),
+)
+try:
+    unisim.create_batch_renderer('spatialrt', num_envs=1, num_cameras=1, width=8, height=8)
+except OptionalDependencyError:
+    pass
+else:
+    raise AssertionError('spatialrt must fail closed without the plugin')
+loaded = (absent | blocked).intersection(sys.modules)
+assert not loaded, loaded
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], check=False, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr or result.stdout

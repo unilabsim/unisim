@@ -18,12 +18,12 @@ The ray-query plugin contract is two-profile and remains backend-private at its 
 
 ```text
 bind_pose_layout(body_names)
-  → update_pose_tensor(RayPoseTensorView)
+  → update_pose_tensor(PoseTensorView)
   → trace_tensor(...)
   → RayTraceTensorResult
 ```
 
-The public tensor types are `RayPoseTensorView`, `RayTraceTensorResult`, and the tensor fields of `RayCasterCapabilities`. Torch remains a lazy runtime dependency: importing `unisim` or a caster package must not eager-import Torch, Warp, or an engine SDK. No `MjModel`, `MjData`, `mjwarp.Data`, `SceneData`, native model, Warp array, pointer, stream, or event crosses the boundary.
+The public tensor types are `PoseTensorView`, `RayTraceTensorResult`, and the tensor fields of `RayCasterCapabilities`. Torch remains a lazy runtime dependency: importing `unisim` or a caster package must not eager-import Torch, Warp, or an engine SDK. No `MjModel`, `MjData`, `mjwarp.Data`, `SceneData`, native model, Warp array, pointer, stream, or event crosses the boundary.
 
 Pose sources are caller-owned. A caller passes full-batch float32 Torch views named by `body_names`, with positions shaped `(E, B, 3)` and unit quaternions shaped `(E, B, 4)` in public `wxyz` order. Fully contiguous storage is valid, and packed packet column views are equally valid when their innermost stride is one and their strides are positive and non-overlapping. The caster aliases that storage for the duration of one update only; it does not copy, reorder, transpose, silently call `.contiguous()`, extend source lifetime, or retain the tensors as its next source. Bind-time validation resolves the immutable name layout once. A second bind, missing body, wrong order, wrong device, wrong dtype, or unsupported storage pattern fails closed.
 

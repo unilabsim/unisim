@@ -5,6 +5,21 @@ The distribution is named ``unisim-core`` while the public Python namespace is
 """
 
 from .adapters import ADAPTER_SPECS, AdapterSpec, adapter_spec
+from .batch_render import (
+    BATCH_RENDERER_SPECS,
+    BatchRenderer,
+    CameraAxes,
+    CameraSpec,
+    RendererCapabilities,
+    RenderOutputSpec,
+    RenderResult,
+    RenderSceneDescription,
+    RenderTensorResult,
+    batch_renderer_spec,
+    camera_axes_vectors,
+    require_camera_support,
+    require_render_scene_support,
+)
 from .benchmark import BenchmarkCase, BenchmarkResult
 from .capabilities import (
     CapabilityCondition,
@@ -17,6 +32,7 @@ from .capabilities import (
 )
 from .conformance import (
     assert_backend_conformance,
+    assert_batch_renderer_conformance,
     assert_floating_root_servo_conformance,
     assert_ray_caster_conformance,
 )
@@ -55,6 +71,13 @@ from .contract import (
     validate_debug_overlays,
     validate_torch_device,
 )
+from .descriptors import (
+    GeomType,
+    MeshDescription,
+    PoseTensorView,
+    SiteFrameDescription,
+    geom_type,
+)
 from .entities import (
     EntityInitialState,
     EntityStatePatch,
@@ -62,9 +85,10 @@ from .entities import (
     SceneEntitySpec,
     SceneResetRequest,
 )
-from .factory import create_backend, create_ray_caster
+from .factory import create_backend, create_batch_renderer, create_ray_caster
 from .fake import FakeBackend
 from .fake_ray import FakeRayCaster
+from .fake_render import FakeBatchRenderer
 from .floating_root_servo import FloatingRootServoGainRandomization
 from .inspection import (
     ConfigurationField,
@@ -73,25 +97,20 @@ from .inspection import (
     ImportReport,
 )
 from .optional import OptionalDependencyError
+from .plugin_dispatch import PluginSpec
 from .ray_query import (
     RAY_CASTER_SPECS,
     RayCaster,
     RayCasterCapabilities,
-    RayCasterSpec,
     RayCollisionDescription,
     RayGeometryState,
     RayGeometryTensorView,
-    RayGeomType,
-    RayMeshDescription,
-    RayPoseTensorView,
     RaySceneDescription,
-    RaySiteFrameDescription,
     RayTraceFilter,
     RayTraceOutputs,
     RayTraceResult,
     RayTraceTensorResult,
     ray_caster_spec,
-    ray_geom_type,
     require_ray_trace_outputs,
     require_ray_trace_query,
 )
@@ -111,6 +130,19 @@ __all__ = [
     "EntityVariantBinding",
     "SceneEntitySpec",
     "SceneResetRequest",
+    "BATCH_RENDERER_SPECS",
+    "BatchRenderer",
+    "CameraAxes",
+    "CameraSpec",
+    "RenderOutputSpec",
+    "RenderResult",
+    "RenderSceneDescription",
+    "RenderTensorResult",
+    "RendererCapabilities",
+    "batch_renderer_spec",
+    "camera_axes_vectors",
+    "require_camera_support",
+    "require_render_scene_support",
     "CapabilityCondition",
     "CapabilityDeclaration",
     "CapabilityEvidence",
@@ -180,31 +212,34 @@ __all__ = [
     "UnsupportedCapabilityError",
     "torch_device_matches",
     "assert_backend_conformance",
+    "assert_batch_renderer_conformance",
     "assert_floating_root_servo_conformance",
     "assert_ray_caster_conformance",
     "adapter_spec",
     "create_backend",
+    "create_batch_renderer",
     "create_ray_caster",
     "validate_debug_overlays",
     "validate_torch_device",
     "RAY_CASTER_SPECS",
     "RayCaster",
     "RayCasterCapabilities",
-    "RayCasterSpec",
+    "PluginSpec",
     "RayCollisionDescription",
-    "RayGeomType",
+    "GeomType",
     "RayGeometryState",
     "RayGeometryTensorView",
-    "RayMeshDescription",
-    "RayPoseTensorView",
+    "MeshDescription",
+    "PoseTensorView",
     "RaySceneDescription",
-    "RaySiteFrameDescription",
+    "SiteFrameDescription",
     "RayTraceFilter",
     "RayTraceTensorResult",
     "RayTraceOutputs",
     "RayTraceResult",
-    "ray_geom_type",
+    "geom_type",
     "FakeRayCaster",
+    "FakeBatchRenderer",
     "ray_caster_spec",
     "require_ray_trace_outputs",
     "require_ray_trace_query",

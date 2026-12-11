@@ -115,6 +115,11 @@ from ..ray_scene import (
     ray_scene_from_mujoco_model,
     ray_site_frames_from_mujoco_model,
 )
+from ..render_scene import (
+    RenderProjection,
+    require_canonical_render_scene,
+    require_pinned_render_sizes,
+)
 from ..reset_impact import bind_reset_impacts
 from ..root_servo import resolve_floating_root_servo_layout
 from ..scene_cleanup import remove_temporary_file
@@ -671,7 +676,7 @@ def _build_mujoco_scene_context(scene: SceneCfg) -> _MuJoCoSceneContext:
     )
 
 
-class MuJoCoBackend(SimBackend):
+class MuJoCoBackend(RenderProjection, SimBackend):
     """MuJoCo backend implementation.
 
     The native batch executor is ``mjbatch.Batch`` (unilabsim fork). Canonical
@@ -1437,6 +1442,26 @@ class MuJoCoBackend(SimBackend):
         """Return detached public site-to-body frames."""
         self._require_entity_healthy()
         return ray_site_frames_from_mujoco_model(self._model, site_names)
+
+    def _require_render_projection(self) -> None:
+        self._require_entity_healthy()
+        require_canonical_render_scene(
+            fixed_variants=self._fixed_variant_build is not None,
+            generated_terrain=self.terrain_origins is not None,
+        )
+
+    def _visual_model(self):
+        """Return the playback model, which carries the visual geometry."""
+        return self.get_playback_model()
+
+    def _physics_model(self):
+        return self._model
+
+    def _current_geom_sizes(self) -> np.ndarray:
+        pool = self._pool
+        if pool is not None:
+            return np.asarray(pool.expand("geom_size"), dtype=np.float64)
+        return np.asarray(self._model.geom_size, dtype=np.float64)[None]
 
     def get_entity_names(self) -> tuple[str, ...]:
         return tuple(entity.name for entity in self.get_scene_layout().entities)
@@ -4506,6 +4531,7 @@ class MuJoCoBackend(SimBackend):
                 num_reset=num_reset,
                 shaped_tail=(self._model.ngeom, 3),
             ).reshape(num_reset, self._model.ngeom, 3)
+            require_pinned_render_sizes(self._render_pinned_sizes, geom_size)
             writes.append(ModelWrite("geom_size", geom_size))
 
         geom_solref_field = randomization.get("geom_solref")
