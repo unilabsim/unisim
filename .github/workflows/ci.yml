@@ -16,8 +16,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        # The MuJoCo 4.1 line (mujoco/mjbatch/mujoco-warp extras) requires
-        # Python >=3.11; the test jobs install the mujoco adapter extra.
+        # The package and the MuJoCo 4.1 line (mujoco/mjbatch/mujoco-warp extras)
+        # require Python >=3.11; the test jobs install the mujoco adapter extra.
         python: ["3.11"]
     runs-on: ${{ matrix.os }}
     steps:

@@ -12,6 +12,8 @@ UniSim 是从 UniLab 抽取的后端中立物理层。UniLab 保留 Hydra 配置
 
 ## 安装
 
+要求 Python `>=3.11,<3.14`。
+
 ```bash
 pip install unisim-core                         # 基础契约、工厂和 fake backend
 pip install "unisim-core[<adapter-extra>]"      # 按需加入一个可选引擎运行时
