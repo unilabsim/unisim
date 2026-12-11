@@ -83,10 +83,8 @@ class MuJoCoHostBridgeTransferPlan(HostBridgeTransferPlan):
             self._packet_body_ids = np.asarray(
                 backend.get_body_ids(body_block.body_names), dtype=np.intp
             )
-            self._packet_body_names = body_block.body_names
         else:
             self._packet_body_ids = np.empty(0, dtype=np.intp)
-            self._packet_body_names = ()
 
         target = _torch.device(spec.device) if spec.device is not None else _torch.device("cpu")
         if target.type not in {"cpu", "cuda"}:

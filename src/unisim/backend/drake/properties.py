@@ -11,14 +11,6 @@ from unisim.scene_layout import CompiledSceneLayout
 
 
 @dataclass(frozen=True)
-class _ExpectedBodyProperties:
-    name: str
-    mass: float
-    com: tuple[float, float, float]
-    inertia: tuple[tuple[float, float, float], ...]
-
-
-@dataclass(frozen=True)
 class _ExpectedGeometryProperties:
     name: str
     body_name: str

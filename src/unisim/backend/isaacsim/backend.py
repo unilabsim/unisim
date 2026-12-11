@@ -1263,9 +1263,6 @@ class IsaacSimBackend(MjcfSubprocessBackend):
             for entity in layout.entities
             for body_name, body_id in zip(entity.body_names, entity.body_ids)
         }
-        self._cuda_sensor_spec_names = frozenset(
-            descriptor["name"] for descriptor in sensor_descriptors
-        )
         self._cuda_sensor_aliases = self._cuda_sensor_aliases_from_descriptors(sensor_descriptors)
         return arena
 

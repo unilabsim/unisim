@@ -41,8 +41,6 @@ class NativeSceneActors:
     actor_links: tuple[tuple[Any, ...], ...]
     actor_dof_counts: tuple[int, ...]
     cleanups: tuple[Callable[[], None], ...]
-    body_actor_indices: np.ndarray
-    flattened_body_link_indices: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -57,7 +55,6 @@ class SensorPlan:
     native_link_index: int = -1
     other_actor_name: str | None = None
     contact_distance: float = 0.0
-    other_body_id: int = -1
     source_actor_index: int = -1
     source_link_index: int = -1
     other_actor_index: int = -1

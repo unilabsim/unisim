@@ -699,47 +699,6 @@ def validate_uniform_entity_variant_layout_summaries(
     return canonical_index
 
 
-def validate_uniform_entity_variant_layouts(
-    bootstrap_model: mujoco.MjModel,
-    bootstrap_layout: CompiledSceneLayout,
-    variant_models: tuple[mujoco.MjModel, ...],
-    variant_layouts: tuple[CompiledSceneLayout, ...],
-    affected_entities: tuple[str, ...],
-) -> int:
-    """Validate portable uniform-public semantics and return its canonical index.
-
-    ``bootstrap_model`` is the target entity's declared base source in the
-    compiler. A MuJoCo backend can pass its already-canonical source model to
-    revalidate independently loaded realizations. In both cases the catalog
-    variants, not the bootstrap model, define the executor's canonical layout.
-    """
-    if not variant_models or len(variant_models) != len(variant_layouts):
-        raise ValueError("uniform entity variants require compiled source layouts")
-
-    affected_body_names = uniform_variant_body_names(
-        bootstrap_model, bootstrap_layout, affected_entities
-    )
-    bootstrap_core = _layout_without_geoms(bootstrap_layout)
-    layouts = (bootstrap_layout, *variant_layouts)
-    labels = ("base source", *(f"variant {index}" for index in range(len(variant_models))))
-    for label, layout in zip(labels, layouts, strict=True):
-        try:
-            bootstrap_core.require_same_layout(_layout_without_geoms(layout))
-        except ValueError as exc:
-            raise ValueError(f"{label} changes uniform entity public topology") from exc
-    return validate_uniform_entity_variant_layout_summaries(
-        summarize_uniform_variant_layout(
-            bootstrap_model,
-            bootstrap_layout,
-            affected_body_names,
-        ),
-        tuple(
-            summarize_uniform_variant_layout(model, layout, affected_body_names)
-            for model, layout in zip(variant_models, variant_layouts, strict=True)
-        ),
-    )
-
-
 _CONTENT_TYPE_ATTRIBUTE = re.compile(r' content_type="[^"]*"')
 
 def _serialize_spec_xml(spec: mujoco.MjSpec) -> str:

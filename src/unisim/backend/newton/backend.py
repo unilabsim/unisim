@@ -379,7 +379,6 @@ class NewtonBackend(SimBackend):
         self._tensor_contact_host_dirty: dict[str, Any] = {}
         self._tensor_body_pair_contact_plans: tuple[Any, ...] = ()
         self._tensor_body_pair_contact_a: Any = None
-        self._tensor_body_pair_contact_b: Any = None
         self._tensor_body_pair_contact_keys: Any = None
         self._tensor_body_pair_contact_groups: Any = None
         self._tensor_body_pair_contact_group_a: Any = None
@@ -2555,7 +2554,6 @@ class NewtonBackend(SimBackend):
         )
         self._tensor_body_pair_contact_plans = plans
         self._tensor_body_pair_contact_a = None
-        self._tensor_body_pair_contact_b = None
         self._tensor_body_pair_contact_keys = None
         self._tensor_body_pair_contact_groups = None
         self._tensor_body_pair_contact_group_a = None
@@ -2603,7 +2601,6 @@ class NewtonBackend(SimBackend):
         group_b[groups] = canonical_b
         output_size = len(plans) * self._num_envs
         self._tensor_body_pair_contact_a = body_a
-        self._tensor_body_pair_contact_b = body_b
         self._tensor_body_pair_contact_keys = keys
         self._tensor_body_pair_contact_groups = groups
         self._tensor_body_pair_contact_group_a = group_a

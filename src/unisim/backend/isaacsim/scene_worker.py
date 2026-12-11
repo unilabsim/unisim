@@ -1842,27 +1842,6 @@ class SceneWorkerContext:
         self._temporary = tempfile.TemporaryDirectory(prefix="unisim-isaacsim-scene-")
 
     @staticmethod
-    def _native_visual_sphere_radii(prim: Any) -> list[float]:
-        """Read sphere dimensions from the body's imported visual subtree."""
-        from pxr import Usd, UsdGeom
-
-        visuals = prim.GetChild("visuals")
-        if not visuals or not visuals.IsValid():
-            return []
-        result: list[float] = []
-        for child in Usd.PrimRange(visuals):
-            if not child.IsA(UsdGeom.Sphere):
-                continue
-            radius = UsdGeom.Sphere(child).GetRadiusAttr().Get()
-            if radius is None:
-                raise RuntimeError(f"native sphere {child.GetPath()} has no radius")
-            value = float(radius)
-            if not np.isfinite(value) or value <= 0.0:
-                raise RuntimeError(f"native sphere {child.GetPath()} has an invalid radius")
-            result.append(value)
-        return result
-
-    @staticmethod
     def _native_source_sphere_radii(
         prim: Any, record: dict[str, Any], body_name: str
     ) -> list[float]:
