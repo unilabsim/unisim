@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import sys
 import types
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -17,12 +17,14 @@ from unisim import (
     RayGeomType,
     RaySceneDescription,
     RaySiteFrameDescription,
+    TactileContactBatch,
     TactileFieldSpec,
     TactileSceneDescription,
     TactileSensor,
     TactileSensorCapabilities,
 )
-from unisim.errors import BackendError
+from unisim import factory as unisim_factory
+from unisim.errors import BackendError, UnsupportedCapabilityError
 from unisim.optional import OptionalDependencyError
 
 
@@ -179,6 +181,59 @@ def test_tactile_scene_rejects_invalid_geom_selection_and_misaligned_geometry_st
         )
 
 
+def test_tactile_contact_batch_uses_site_axis_without_copying_inputs():
+    active = np.zeros((3, 5), dtype=np.bool_)
+    count = np.zeros((3, 5), dtype=np.int32)
+    position = np.zeros((3, 5, 3), dtype=np.float32)
+    force = np.zeros_like(position)
+
+    batch = TactileContactBatch(
+        sensor_names=tuple(f"pad_{index}" for index in range(5)),
+        active=active,
+        count=count,
+        position_w=position,
+        force_w=force,
+    )
+
+    assert batch.active is active
+    assert batch.count is count
+    assert batch.position_w is position
+    assert batch.force_w is force
+    assert batch.active.shape == (3, 5)
+    assert batch.position_w.shape == batch.force_w.shape == (3, 5, 3)
+
+    with pytest.raises(ValueError, match="active sensor axis"):
+        TactileContactBatch(
+            sensor_names=("pad_0",),
+            active=active,
+            count=count,
+            position_w=position,
+            force_w=force,
+        )
+    with pytest.raises(ValueError, match="force_w shape"):
+        TactileContactBatch(
+            sensor_names=tuple(f"pad_{index}" for index in range(5)),
+            active=active,
+            count=count,
+            position_w=position,
+            force_w=np.zeros((3, 4, 3), dtype=np.float32),
+        )
+
+
+def test_tactile_scene_allows_contact_only_without_collision_description():
+    frame = RaySiteFrameDescription(
+        "finger_pad", "finger", np.zeros(3), np.array([1.0, 0.0, 0.0, 0.0])
+    )
+    scene = TactileSceneDescription(
+        collision=None,
+        object_body_names=("object",),
+        sensor_frames=(frame,),
+        pose_body_names=("finger",),
+    )
+    assert scene.collision is None
+    assert scene.pose_body_names == ("finger",)
+
+
 def test_tactile_field_spec_preserves_unstructured_shape_metadata():
     field = TactileFieldSpec(
         "nodes",
@@ -199,6 +254,28 @@ def test_tactile_field_spec_preserves_unstructured_shape_metadata():
         )
 
 
+def test_tactile_geometry_sync_is_an_explicit_capability():
+    sensor = _Sensor()
+    assert not sensor.get_tactile_capabilities().supports_geometry_sync
+    with pytest.raises(UnsupportedCapabilityError, match="supports_geometry_sync is False"):
+        sensor.sync_geometry(_scene())
+
+
+@dataclass
+class _EntryPoint:
+    name: str
+    provider: Any
+    loads: int = 0
+
+    def load(self):
+        self.loads += 1
+        return lambda: self.provider
+
+
+def _provider(factory):
+    return types.SimpleNamespace(create_sensor=factory)
+
+
 def test_factory_validates_before_import_and_forwards_opaque_tactile_config(monkeypatch):
     with pytest.raises(ValueError, match="tactile_type must be a non-empty string"):
         unisim.create_tactile_sensor(tactile_type="")
@@ -211,7 +288,6 @@ def test_factory_validates_before_import_and_forwards_opaque_tactile_config(monk
 
     config = {"gel_triangles": "opaque to UniSim"}
     seen: dict[str, Any] = {}
-    module = types.ModuleType("unitac")
 
     def tactile_factory(
         tactile_type: str, num_envs: int, config: Mapping[str, Any], **kwargs: Any
@@ -219,8 +295,10 @@ def test_factory_validates_before_import_and_forwards_opaque_tactile_config(monk
         seen.update(tactile_type=tactile_type, num_envs=num_envs, config=config, **kwargs)
         return _Sensor(num_envs)
 
-    module.create_tactile_sensor = tactile_factory
-    monkeypatch.setitem(sys.modules, "unitac", module)
+    entry_point = _EntryPoint(
+        "hydroshear", _provider(lambda **kwargs: tactile_factory("hydroshear", **kwargs))
+    )
+    monkeypatch.setattr(unisim_factory, "entry_points", lambda **kwargs: (entry_point,))
     sensor = unisim.create_tactile_sensor(
         tactile_type="hydroshear", num_envs=4, config=config, device="cuda:0"
     )
@@ -231,6 +309,7 @@ def test_factory_validates_before_import_and_forwards_opaque_tactile_config(monk
         "config": config,
         "device": "cuda:0",
     }
+    assert entry_point.loads == 1
     sensor.materialize(_scene())
     sensor.update_pose(np.zeros((4, 2, 3)), np.tile([1.0, 0.0, 0.0, 0.0], (4, 2, 1)))
     sensor.advance()
@@ -242,20 +321,40 @@ def test_factory_validates_before_import_and_forwards_opaque_tactile_config(monk
     sensor.close()
 
 
-def test_tactile_factory_fails_closed_without_package_or_entry_point(monkeypatch):
-    monkeypatch.setitem(sys.modules, "unitac", None)
-    with pytest.raises(OptionalDependencyError, match="unitac"):
+def test_tactile_factory_fails_closed_without_provider_or_plugin(monkeypatch):
+    monkeypatch.setattr(unisim_factory, "entry_points", lambda **kwargs: ())
+    with pytest.raises(OptionalDependencyError, match="registered in.*unisim.tactile_sensors"):
         unisim.create_tactile_sensor(tactile_type="hydroshear")
 
-    module = types.ModuleType("unitac")
-    monkeypatch.setitem(sys.modules, "unitac", module)
-    with pytest.raises(OptionalDependencyError, match="create_tactile_sensor"):
+    entry_point = _EntryPoint("hydroshear", None)
+    entry_point.load = lambda: (_ for _ in ()).throw(ImportError("unitac is not installed"))
+    monkeypatch.setattr(unisim_factory, "entry_points", lambda **kwargs: (entry_point,))
+    with pytest.raises(OptionalDependencyError, match="could not load its optional dependencies"):
         unisim.create_tactile_sensor(tactile_type="hydroshear")
 
 
-def test_tactile_factory_checks_result_type(monkeypatch):
-    module = types.ModuleType("unitac")
-    module.create_tactile_sensor = lambda **kwargs: object()
-    monkeypatch.setitem(sys.modules, "unitac", module)
+def test_tactile_factory_reports_unknown_and_duplicate_provider_names(monkeypatch):
+    first = _EntryPoint("sharpa", _provider(lambda **kwargs: _Sensor()))
+    monkeypatch.setattr(unisim_factory, "entry_points", lambda **kwargs: (first,))
+    with pytest.raises(ValueError, match="unknown UniSim tactile type.*sharpa"):
+        unisim.create_tactile_sensor(tactile_type="missing")
+
+    second = _EntryPoint("sharpa", _provider(lambda **kwargs: _Sensor()))
+    monkeypatch.setattr(unisim_factory, "entry_points", lambda **kwargs: (first, second))
+    with pytest.raises(RuntimeError, match="multiple tactile plugins"):
+        unisim.create_tactile_sensor(tactile_type="sharpa")
+
+
+def test_tactile_factory_requires_provider_and_sensor_contract(monkeypatch):
+    monkeypatch.setattr(
+        unisim_factory,
+        "entry_points",
+        lambda **kwargs: (_EntryPoint("hydroshear", object()),),
+    )
+    with pytest.raises(OptionalDependencyError, match="callable create_sensor"):
+        unisim.create_tactile_sensor(tactile_type="hydroshear")
+
+    entry_point = _EntryPoint("hydroshear", _provider(lambda **kwargs: object()))
+    monkeypatch.setattr(unisim_factory, "entry_points", lambda **kwargs: (entry_point,))
     with pytest.raises(BackendError, match="not a unisim.TactileSensor"):
         unisim.create_tactile_sensor(tactile_type="hydroshear")

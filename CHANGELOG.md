@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Added ordered body-pair contact batches to the public backend contract, with native MuJoCo and Motrix aggregation and capacity validation.
+- Added lazy `unisim.tactile_sensors` entry-point discovery, optional collision-free tactile scenes, output input-dependency metadata, per-site `TactileContactBatch`, and selected-environment advance/contact updates. UniSim no longer imports the concrete `unitac` package from its tactile factory.
 
 ## 2.9.3 - 2026-12-03
 

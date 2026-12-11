@@ -5,6 +5,7 @@ from __future__ import annotations
 import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from importlib.metadata import entry_points
 from typing import Any, cast
 
 import numpy as np
@@ -572,15 +573,16 @@ def create_tactile_sensor(
     tactile_type: str,
     *,
     num_envs: int = 1,
+    num_sensors: int | None = None,
     config: Mapping[str, Any] | None = None,
     **kwargs: Any,
 ) -> TactileSensor:
-    """Construct a UniTac tactile implementation without importing it eagerly.
+    """Construct a registered tactile plugin without importing it eagerly.
 
-    ``tactile_type`` selects the implementation provided by the optional
-    ``unitac`` package. Its ``config`` mapping is passed through untouched.
-    The package exposes ``create_tactile_sensor(tactile_type=..., num_envs=...,
-    config=..., **kwargs) -> TactileSensor`` and is imported only when selected.
+    ``tactile_type`` selects one provider registered in the
+    ``unisim.tactile_sensors`` entry-point group. The selected provider is
+    loaded only when requested; UniSim and non-tactile tasks do not import a
+    sensor package. ``config`` remains opaque to this contract.
     """
     if not isinstance(tactile_type, str) or not tactile_type:
         raise ValueError("tactile_type must be a non-empty string")
@@ -588,34 +590,50 @@ def create_tactile_sensor(
         raise TypeError("num_envs must be an integer")
     if num_envs <= 0:
         raise ValueError("num_envs must be positive")
+    if num_sensors is not None and (
+        isinstance(num_sensors, bool) or not isinstance(num_sensors, int)
+    ):
+        raise TypeError("num_sensors must be an integer or None")
+    if num_sensors is not None and num_sensors <= 0:
+        raise ValueError("num_sensors must be positive")
     if config is not None and not isinstance(config, Mapping):
         raise TypeError("config must be a mapping or None")
-    import importlib
-
+    providers = tuple(entry_points(group="unisim.tactile_sensors"))
+    matches = tuple(provider for provider in providers if provider.name == tactile_type)
+    if not matches and not providers:
+        raise OptionalDependencyError(
+            f"tactile type '{tactile_type}' requires a provider registered in "
+            "'unisim.tactile_sensors'; install the optional tactile plugin package"
+        )
+    if not matches:
+        available = ", ".join(sorted(provider.name for provider in providers))
+        raise ValueError(
+            f"unknown UniSim tactile type: {tactile_type!r}; available providers: {available}"
+        )
+    if len(matches) != 1:
+        raise RuntimeError(f"multiple tactile plugins are registered as {tactile_type!r}")
     try:
-        module = importlib.import_module("unitac")
+        provider = matches[0].load()()
     except ImportError as error:
         raise OptionalDependencyError(
-            f"tactile type '{tactile_type}' requires the optional package 'unitac', "
-            "which is not installed; install it to use this sensor"
+            f"tactile plugin '{tactile_type}' could not load its optional dependencies"
         ) from error
-    tactile_factory = getattr(module, "create_tactile_sensor", None)
+    tactile_factory = getattr(provider, "create_sensor", None)
     if not callable(tactile_factory):
         raise OptionalDependencyError(
-            "tactile sensor package 'unitac' does not expose a callable "
-            "create_tactile_sensor entry point; the UniTac contract requires "
-            "create_tactile_sensor(tactile_type=..., num_envs=..., config=..., **kwargs) "
-            "-> TactileSensor"
+            f"tactile plugin '{tactile_type}' must provide a callable create_sensor"
         )
+    options = dict(kwargs)
+    if num_sensors is not None:
+        options["num_sensors"] = num_sensors
     sensor = tactile_factory(
-        tactile_type=tactile_type,
         num_envs=num_envs,
         config={} if config is None else config,
-        **kwargs,
+        **options,
     )
     if not isinstance(sensor, TactileSensor):
         raise BackendError(
-            f"unitac factory for tactile type '{tactile_type}' returned "
+            f"tactile plugin '{tactile_type}' returned "
             f"{type(sensor).__name__}, which is not a unisim.TactileSensor"
         )
     return sensor

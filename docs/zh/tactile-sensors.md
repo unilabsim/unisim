@@ -6,7 +6,7 @@ UniSim 提供后端中立的触觉计算生命周期。触觉实现负责自己�
 
 ## 场景与几何
 
-`TactileSceneDescription` 复用公共 `RayCollisionDescription` 表示碰撞几何，并复用 `RaySiteFrameDescription` 表示传感器相对安装体的局部位姿。`object_body_names` 选择 body；可选的 `object_geom_names` 将感知范围精确限制到指定碰撞 geom，默认使用这些 body 下的全部 geom。`geometry_state` 可携带与碰撞 geom 顺序对齐的逐环境快照，来源为 `SimBackend.get_ray_geometry_state()`。可在冷路径调用 `SimBackend.get_ray_collision_description(body_names=...)`、`SimBackend.get_ray_geometry_state()` 和 `SimBackend.get_ray_site_frames(site_names)` 构造场景。插件可以拒绝自身无法表示的几何随机化。几何改变后需要构造新场景并调用 `rebuild()`；插件可以拒绝逐环境拓扑或几何差异。名称和数组均脱离引擎所有权。SDF、FEM 矩阵、marker 网格和图像标定等求解器专属数据不属于该描述。
+`TactileSceneDescription` 在输出需要碰撞几何时复用公共 `RayCollisionDescription`，并复用 `RaySiteFrameDescription` 表示传感器相对安装体的局部位姿。仅依赖接触的输出可以使用 `collision=None` 物化。`object_body_names` 选择 body；存在碰撞几何时，可选的 `object_geom_names` 将感知范围精确限制到指定碰撞 geom，默认使用这些 body 下的全部 geom。`pose_body_names` 声明调用者传给 `update_pose()` 的 body 轴布局。`geometry_state` 可携带与碰撞 geom 顺序对齐的逐环境快照，来源为 `SimBackend.get_ray_geometry_state()`。可在冷路径调用 `SimBackend.get_ray_collision_description(body_names=...)`、`SimBackend.get_ray_geometry_state()` 和 `SimBackend.get_ray_site_frames(site_names)` 构造场景。插件可以拒绝自身无法表示的几何随机化。几何改变后需要构造新场景并调用 `rebuild()`；插件可以拒绝逐环境拓扑或几何差异。名称和数组均脱离引擎所有权。SDF、FEM 矩阵、marker 网格和图像标定等求解器专属数据不属于该描述。
 
 ## 生命周期
 
@@ -30,15 +30,16 @@ UniSim 固定加载 `unitac` 包，`tactile_type="hydroshear"` 选择触觉实�
 
 | 操作 | 语义 |
 | --- | --- |
-| `materialize(scene)` | 一次性绑定碰撞几何和传感器安装位姿。缓存的 body 位姿从零平移和单位 `wxyz` 旋转开始；第一次 `advance()` 前调用者必须通过 `update_pose()` 同步实际位姿。 |
+| `materialize(scene)` | 一次性绑定所选输出所需的输入和传感器安装位姿。缓存的 body 位姿从零平移和单位 `wxyz` 旋转开始；依赖位姿的输出在第一次 `advance()` 前必须通过 `update_pose()` 同步实际位姿。 |
 | `update_pose(pos, quat, env_ids=None)` | 替换所选行的世界位姿；输入位置形状为 `(rows, bodies, 3)`，单位 `wxyz` 四元数形状为 `(rows, bodies, 4)`。不会推进历史状态。 |
-| `advance()` | 根据最近缓存的位姿计算一次观测，并且只推进一次历史状态。即使位姿未变，重复调用仍会重复推进。 |
+| `update_contact_data(contacts, env_ids=None)` | 替换选中行的逐 site 接触输入。`TactileContactBatch` 包含 active/count 字段，以及世界坐标系下按接触数加权的位置和力聚合值。不会推进历史状态。 |
+| `advance(env_ids=None)` | 根据最近缓存的输入，为全部或选中环境计算输出，并且只推进一次对应行的历史状态。即使输入未变，重复调用仍会重复推进。 |
 | `read()` | 读取最近观测，不改变状态。`materialize()` 后且第一次 `advance()` 或 `reset()` 前读取属于实现错误；`reset()` 后可在第一次 `advance()` 前读取清零值。 |
 | `reset(env_ids=None)` | 清除全部或选中环境的历史状态和观测值，并保留缓存位姿。 |
 | `rebuild(scene)` | 仅在声明 `supports_geometry_rebuild` 时重新绑定静态几何。成功后会清除历史、使旧输出视图失效，并要求在下次 `advance()` 前重新同步位姿。 |
 | `close()` | 释放资源；可重复调用。关闭后其他操作失败。 |
 
-`TactileSensorCapabilities` 声明接受的 NumPy/Torch/CuPy 输入 profile、输出 profile、选中环境支持、几何重建支持和 CUDA stream 所有权。未声明的 profile 会 fail closed。
+`TactileSensorCapabilities` 声明接受的位姿/接触输入 profile、输出 profile、选中环境输入与推进支持、几何重建支持和 CUDA stream 所有权。`TactileFieldSpec.inputs` 列出每个输出依赖的输入，使调用者可以跳过无关的状态读取和计算。未声明的 profile 会 fail closed。
 
 ## 观测
 
@@ -52,6 +53,6 @@ MuJoCo 和 Motrix 绑定要求原生传感器提供 `found`、`force`、`dist`�
 
 ## UniTac 边界
 
-`create_tactile_sensor(tactile_type=..., num_envs=..., config=..., **kwargs)` 延迟导入 `unitac`，并将 `tactile_type` 和不透明的 `config` 原样传入。Unitac 提供 `create_tactile_sensor(tactile_type=..., num_envs=..., config=..., **kwargs) -> TactileSensor`。
+`create_tactile_sensor(tactile_type=..., num_envs=..., num_sensors=..., config=..., **kwargs)` 从 Python entry-point 组 `unisim.tactile_sensors` 解析一个 provider，并仅在选中后加载。Provider 接收不透明的 `config` 并返回 `TactileSensor`；工厂不导入 UniLab，也不依赖 UniLab。
 
-基础包保持 NumPy-only。Unitac 在创建或物化所选触觉类型时加载自己的可选计算库。
+基础包保持 NumPy-only。选中的 provider 在创建或物化传感器时加载其可选计算库；未使用触觉传感器的项目不需要安装 provider 包。

@@ -1864,6 +1864,47 @@ class SimBackend(abc.ABC):
             f"{self.get_tensor_execution()}"
         )
 
+    @staticmethod
+    def _normalize_body_pair_contact_pairs(
+        body_pairs: Sequence[tuple[str, str]],
+    ) -> tuple[tuple[str, str], ...]:
+        if isinstance(body_pairs, (str, bytes)) or not isinstance(body_pairs, Sequence):
+            raise TypeError("body_pairs must be a sequence of ordered body-name pairs")
+        if any(
+            isinstance(pair, (str, bytes)) or not isinstance(pair, Sequence)
+            for pair in body_pairs
+        ):
+            raise TypeError("body_pairs must contain ordered two-name sequences")
+        normalized = tuple(tuple(pair) for pair in body_pairs)
+        if any(
+            len(pair) != 2
+            or any(not isinstance(name, str) or not name for name in pair)
+            or pair[0] == pair[1]
+            for pair in normalized
+        ):
+            raise ValueError("body_pairs must contain two distinct non-empty body names each")
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("body_pairs must not contain duplicates")
+        return normalized
+
+    def resolve_body_pair_contact_sensor_names(
+        self, body_pairs: Sequence[tuple[str, str]]
+    ) -> tuple[str, ...]:
+        """Resolve authored, ordered body-pair contact sensors for batch binding.
+
+        Each returned name corresponds to the body pair at the same index.
+        Resolution selects only a native sensor profile supported by
+        :meth:`bind_body_pair_contact_views`; it never creates or guesses a
+        sensor. Body order is significant because contact force direction is
+        defined by the selected backend's public aggregation contract.
+        """
+        pairs = self._normalize_body_pair_contact_pairs(body_pairs)
+        if not pairs:
+            return ()
+        raise NotImplementedError(
+            f"{self.backend_type} cannot resolve authored ordered body-pair contact sensors"
+        )
+
     def refresh_body_pair_contact_views(self, names: Sequence[str] | None = None) -> None:
         """Explicitly publish the latest completed contacts to bound batches.
 

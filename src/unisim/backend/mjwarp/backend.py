@@ -3608,10 +3608,13 @@ class MjwarpBackend(SimBackend):
         canonical_forward = body0 <= body1
         canonical_a_position = torch.where(canonical_forward[:, None], position0, position1)
         canonical_b_position = torch.where(canonical_forward[:, None], position1, position0)
-        force = (
-            snapshot["force_w"][indices]
-            * torch.where(canonical_forward, 1.0, -1.0).to(dtype=torch.float32)[:, None]
-        )
+        # contact_force reports the force applied to geom1. When geom0 is the
+        # canonical first body, that force acts on canonical body B; invert it
+        # to obtain the force on canonical body A. The reverse geom ordering
+        # already reports force on canonical A.
+        force = snapshot["force_w"][indices] * torch.where(
+            canonical_forward, -1.0, 1.0
+        ).to(dtype=torch.float32)[:, None]
 
         count = index.count
         position_a = index.position
@@ -3741,7 +3744,7 @@ class MjwarpBackend(SimBackend):
             matched = forward | reverse
             # Resolve declared order without scalar host reads.  The elementwise
             # float difference encodes +1 forward and -1 reverse.
-            direction = forward.to(dtype=torch.float32) - reverse.to(dtype=torch.float32)
+            direction = reverse.to(dtype=torch.float32) - forward.to(dtype=torch.float32)
             # Contact.pos is the midpoint. Recover the first declared body's
             # witness point with the native normal (geom0 -> geom1) and depth.
             signed_half_depth = 0.5 * dist[:, None] * native_normal
@@ -3847,6 +3850,37 @@ class MjwarpBackend(SimBackend):
         else:
             self._publish_body_pair_contact_batches()
         return batch
+
+    def resolve_body_pair_contact_sensor_names(
+        self, body_pairs: Sequence[tuple[str, str]]
+    ) -> tuple[str, ...]:
+        """Resolve ordered pairs to authored MJWarp aggregate contact sensors."""
+        self._require_entity_healthy()
+        pairs = self._normalize_body_pair_contact_pairs(body_pairs)
+        if not pairs:
+            return ()
+        body_type = self._mujoco.mjtObj.mjOBJ_BODY
+        sensor_type = self._mujoco.mjtObj.mjOBJ_SENSOR
+        candidates: dict[tuple[str, str], list[str]] = {}
+        for name, plan in self._body_pair_sensor_plans.items():
+            body1 = self._mujoco.mj_id2name(self._cpu_model, body_type, plan.body1_id)
+            body2 = self._mujoco.mj_id2name(self._cpu_model, body_type, plan.body2_id)
+            sensor_name = self._mujoco.mj_id2name(
+                self._cpu_model, sensor_type, int(plan.sensor_id)
+            )
+            if body1 and body2 and sensor_name:
+                candidates.setdefault((str(body1), str(body2)), []).append(str(sensor_name))
+        resolved: list[str] = []
+        for pair in pairs:
+            matches = candidates.get(pair, [])
+            if len(matches) != 1:
+                raise ValueError(
+                    f"mjwarp ordered body pair {pair!r} must have exactly one authored "
+                    "contact sensor matching data='found force pos', num=1; "
+                    f"found {matches}"
+                )
+            resolved.append(matches[0])
+        return tuple(resolved)
 
     def refresh_body_pair_contact_views(self, names: Sequence[str] | None = None) -> None:
         self._require_entity_healthy()

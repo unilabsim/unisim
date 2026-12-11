@@ -2668,6 +2668,49 @@ class MuJoCoBackend(SimBackend):
         self.refresh_body_pair_contact_views(requested)
         return cached
 
+    def resolve_body_pair_contact_sensor_names(
+        self, body_pairs: Sequence[tuple[str, str]]
+    ) -> tuple[str, ...]:
+        """Resolve ordered body pairs to authored full-record MuJoCo sensors."""
+        self._require_entity_healthy()
+        pairs = self._normalize_body_pair_contact_pairs(body_pairs)
+        if not pairs:
+            return ()
+        sensor_type = int(mujoco.mjtSensor.mjSENS_CONTACT)
+        body_type = int(mujoco.mjtObj.mjOBJ_BODY)
+        candidates: dict[tuple[str, str], list[str]] = {}
+        for sensor_id in range(int(self._model.nsensor)):
+            intprm = np.asarray(self._model.sensor_intprm[sensor_id], dtype=np.int64)
+            capacity = int(intprm[2])
+            if (
+                int(self._model.sensor_type[sensor_id]) != sensor_type
+                or int(self._model.sensor_objtype[sensor_id]) != body_type
+                or int(self._model.sensor_reftype[sensor_id]) != body_type
+                or int(intprm[0]) != 123
+                or int(intprm[1]) != 0
+                or capacity <= 0
+                or int(self._model.sensor_dim[sensor_id]) != capacity * 14
+            ):
+                continue
+            body1_id = int(self._model.sensor_objid[sensor_id])
+            body2_id = int(self._model.sensor_refid[sensor_id])
+            body1 = mujoco.mj_id2name(self._model, mujoco.mjtObj.mjOBJ_BODY, body1_id)
+            body2 = mujoco.mj_id2name(self._model, mujoco.mjtObj.mjOBJ_BODY, body2_id)
+            name = mujoco.mj_id2name(self._model, mujoco.mjtObj.mjOBJ_SENSOR, sensor_id)
+            if body1 and body2 and name:
+                candidates.setdefault((str(body1), str(body2)), []).append(str(name))
+        resolved: list[str] = []
+        for pair in pairs:
+            matches = candidates.get(pair, [])
+            if len(matches) != 1:
+                raise ValueError(
+                    f"MuJoCo ordered body pair {pair!r} must have exactly one authored "
+                    f"body-pair contact sensor with data='found force dist pos normal tangent', "
+                    f"reduce='none', and num > 0; found {matches}"
+                )
+            resolved.append(matches[0])
+        return tuple(resolved)
+
     def refresh_body_pair_contact_views(self, names: Sequence[str] | None = None) -> None:
         """Publish completed MuJoCo contact-sensor records into bound batches."""
         import torch

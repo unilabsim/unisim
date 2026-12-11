@@ -17,6 +17,63 @@ from .errors import UnsupportedCapabilityError
 from .ray_query import RayCollisionDescription, RayGeometryState, RaySiteFrameDescription
 
 
+@dataclass(frozen=True, slots=True)
+class TactileContactBatch:
+    """Per-environment aggregate contact input aligned to tactile site order.
+
+    ``sensor_names`` identifies mounted tactile sites, not backend sensor
+    names. Fields use shapes ``(num_envs, num_sites)`` for ``active`` and
+    ``count``, and ``(num_envs, num_sites, 3)`` for ``position_w`` and
+    ``force_w``. ``active`` is bool and ``count`` is int32. Position and
+    force use the backend model's length and force units without conversion.
+    Positions are count-weighted world-frame contact points; forces are
+    world-frame sums exerted on the tactile side. UniLab's body-pair adapter
+    orders the tactile body first and target body second. The batch always
+    carries every environment row; ``update_contact_data(env_ids=...)`` selects
+    rows to update. Arrays remain owned by the caller and must stay valid until
+    ``update_contact_data`` returns.
+    """
+
+    sensor_names: tuple[str, ...]
+    active: Any
+    count: Any
+    position_w: Any
+    force_w: Any
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.sensor_names, tuple) or not self.sensor_names:
+            raise ValueError("TactileContactBatch sensor_names must be a non-empty tuple")
+        if any(not isinstance(name, str) or not name for name in self.sensor_names):
+            raise ValueError("TactileContactBatch sensor names must be non-empty strings")
+        if len(set(self.sensor_names)) != len(self.sensor_names):
+            raise ValueError("TactileContactBatch sensor names must be unique")
+        num_envs, num_sensors = _batch_shape(self.active, "active", 2)
+        if num_sensors != len(self.sensor_names):
+            raise ValueError("TactileContactBatch active sensor axis must match sensor_names")
+        for name, value, rank, suffix in (
+            ("count", self.count, 2, ()),
+            ("position_w", self.position_w, 3, (3,)),
+            ("force_w", self.force_w, 3, (3,)),
+        ):
+            shape = _batch_shape(value, name, rank)
+            if shape[0] != num_envs or shape[1] != num_sensors or shape[2:] != suffix:
+                raise ValueError(
+                    f"TactileContactBatch {name} shape is incompatible with active "
+                    f"{(num_envs, num_sensors)}"
+                )
+
+
+def _batch_shape(value: Any, name: str, rank: int) -> tuple[int, ...]:
+    """Read an array-like shape without copying device data to the host."""
+    shape = getattr(value, "shape", None)
+    if shape is None:
+        raise TypeError(f"TactileContactBatch {name} must expose an array shape")
+    normalized = tuple(int(dimension) for dimension in shape)
+    if len(normalized) != rank or any(dimension < 0 for dimension in normalized):
+        raise ValueError(f"TactileContactBatch {name} must have rank {rank}, got {normalized}")
+    return normalized
+
+
 @dataclass(frozen=True)
 class TactileSceneDescription:
     """Detached geometry and sensor mounts for one tactile materialization.
@@ -29,15 +86,18 @@ class TactileSceneDescription:
     pointer, or model-specific configuration crosses this boundary.
     """
 
-    collision: RayCollisionDescription
+    collision: RayCollisionDescription | None
     object_body_names: tuple[str, ...]
     sensor_frames: tuple[RaySiteFrameDescription, ...]
     object_geom_names: tuple[str, ...] | None = None
     geometry_state: RayGeometryState | None = None
+    pose_body_names: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.collision, RayCollisionDescription):
-            raise TypeError("tactile collision must be a RayCollisionDescription")
+        if self.collision is not None and not isinstance(
+            self.collision, RayCollisionDescription
+        ):
+            raise TypeError("tactile collision must be a RayCollisionDescription or None")
         if isinstance(self.object_body_names, (str, bytes)) or not isinstance(
             self.object_body_names, Sequence
         ):
@@ -47,17 +107,22 @@ class TactileSceneDescription:
             raise TypeError("object_body_names must contain non-empty strings")
         if len(set(object_names)) != len(object_names):
             raise ValueError("object_body_names must be unique")
-        body_names = set(self.collision.scene.body_names)
-        missing_objects = tuple(name for name in object_names if name not in body_names)
-        if missing_objects:
-            raise ValueError(
-                "tactile object bodies are absent from collision geometry: "
-                f"{missing_objects}"
-            )
+        scene_body_names = (
+            tuple(self.collision.scene.body_names) if self.collision is not None else ()
+        )
+        if self.collision is not None:
+            missing_objects = tuple(name for name in object_names if name not in scene_body_names)
+            if missing_objects:
+                raise ValueError(
+                    "tactile object bodies are absent from collision geometry: "
+                    f"{missing_objects}"
+                )
 
         if self.object_geom_names is None:
             object_geom_names = None
         else:
+            if self.collision is None:
+                raise ValueError("object_geom_names requires collision geometry")
             if isinstance(self.object_geom_names, (str, bytes)) or not isinstance(
                 self.object_geom_names, Sequence
             ):
@@ -93,6 +158,8 @@ class TactileSceneDescription:
 
         geometry_state = self.geometry_state
         if geometry_state is not None:
+            if self.collision is None:
+                raise ValueError("geometry_state requires collision geometry")
             if not isinstance(geometry_state, RayGeometryState):
                 raise TypeError("geometry_state must be a RayGeometryState or None")
             if geometry_state.geom_names != self.collision.geom_names:
@@ -112,17 +179,45 @@ class TactileSceneDescription:
         names = tuple(frame.site_name for frame in frames)
         if len(set(names)) != len(names):
             raise ValueError("sensor frame names must be unique")
-        missing_bodies = tuple(
-            frame.body_name for frame in frames if frame.body_name not in body_names
+        if self.collision is not None:
+            missing_bodies = tuple(
+                frame.body_name for frame in frames if frame.body_name not in scene_body_names
+            )
+            if missing_bodies:
+                raise ValueError(
+                    "tactile sensor bodies are absent from collision geometry: "
+                    f"{missing_bodies}"
+                )
+        if self.pose_body_names is None:
+            pose_body_names = scene_body_names or tuple(
+                dict.fromkeys(frame.body_name for frame in frames)
+            )
+        else:
+            if isinstance(self.pose_body_names, (str, bytes)) or not isinstance(
+                self.pose_body_names, Sequence
+            ):
+                raise TypeError("pose_body_names must be a sequence of body names")
+            pose_body_names = tuple(self.pose_body_names)
+        if any(not isinstance(name, str) or not name for name in pose_body_names):
+            raise TypeError("pose_body_names must contain non-empty strings")
+        if len(set(pose_body_names)) != len(pose_body_names):
+            raise ValueError("pose_body_names must be unique")
+        missing_pose_bodies = tuple(
+            frame.body_name for frame in frames if frame.body_name not in pose_body_names
         )
-        if missing_bodies:
+        if missing_pose_bodies:
             raise ValueError(
-                "tactile sensor bodies are absent from collision geometry: "
-                f"{missing_bodies}"
+                "pose_body_names must include every tactile sensor body: "
+                f"{missing_pose_bodies}"
+            )
+        if self.collision is not None and pose_body_names != scene_body_names:
+            raise ValueError(
+                "pose_body_names must match collision scene body order when collision is present"
             )
         object.__setattr__(self, "object_body_names", object_names)
         object.__setattr__(self, "object_geom_names", object_geom_names)
         object.__setattr__(self, "sensor_frames", frames)
+        object.__setattr__(self, "pose_body_names", tuple(pose_body_names))
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +239,7 @@ class TactileFieldSpec:
     dimensions: tuple[str, ...]
     buffer_owner: Literal["sensor", "caller"]
     buffer_lifetime: str
+    inputs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name:
@@ -160,6 +256,13 @@ class TactileFieldSpec:
             not isinstance(name, str) or not name for name in dimensions
         ):
             raise ValueError("tactile field dimensions must name each shape axis")
+        inputs = tuple(self.inputs)
+        allowed_inputs = {"collision_geometry", "pose", "contact_data"}
+        if any(value not in allowed_inputs for value in inputs) or len(set(inputs)) != len(inputs):
+            raise ValueError(
+                "inputs must be unique values from "
+                f"{tuple(sorted(allowed_inputs))}"
+            )
         for field_name in ("dtype", "units", "frame", "buffer_lifetime"):
             value = getattr(self, field_name)
             if not isinstance(value, str) or not value:
@@ -172,6 +275,7 @@ class TactileFieldSpec:
             raise ValueError("sensor-owned tactile fields must describe their buffer lifetime")
         object.__setattr__(self, "shape", shape)
         object.__setattr__(self, "dimensions", dimensions)
+        object.__setattr__(self, "inputs", inputs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,8 +285,11 @@ class TactileSensorCapabilities:
     pose_input_profiles: tuple[str, ...] = ("numpy",)
     output_profiles: tuple[str, ...] = ("numpy",)
     supports_selected_environments: bool = False
+    supports_selected_advance: bool = False
     supports_geometry_rebuild: bool = False
     stream_event_ownership: Literal["none", "caller", "sensor"] = "none"
+    contact_input_profiles: tuple[str, ...] = ()
+    supports_geometry_sync: bool = False
 
     def __post_init__(self) -> None:
         allowed = {"numpy", "torch_cpu", "torch_cuda", "cupy_cuda"}
@@ -193,6 +300,15 @@ class TactileSensorCapabilities:
             if len(set(values)) != len(values):
                 raise ValueError(f"{name} must not contain duplicates")
             object.__setattr__(self, name, values)
+        contact_profiles = tuple(self.contact_input_profiles)
+        if any(value not in allowed for value in contact_profiles):
+            raise ValueError(
+                "contact_input_profiles must contain supported array profiles: "
+                f"{sorted(allowed)}"
+            )
+        if len(set(contact_profiles)) != len(contact_profiles):
+            raise ValueError("contact_input_profiles must not contain duplicates")
+        object.__setattr__(self, "contact_input_profiles", contact_profiles)
         if self.stream_event_ownership not in ("none", "caller", "sensor"):
             raise ValueError(
                 "stream_event_ownership must be 'none', 'caller', or 'sensor'"
@@ -220,6 +336,17 @@ class TactileSensor(abc.ABC):
     @abc.abstractmethod
     def output_specs(self) -> tuple[TactileFieldSpec, ...]:
         """Observation field names, shapes, units, frames, and ownership."""
+
+    def describe_outputs(self, sensor_count: int) -> tuple[TactileFieldSpec, ...]:
+        """Describe output shapes before materialization when they are fixed."""
+        if isinstance(sensor_count, bool) or not isinstance(sensor_count, int) or sensor_count <= 0:
+            raise ValueError("sensor_count must be a positive integer")
+        specs = tuple(self.output_specs)
+        if specs:
+            return specs
+        raise UnsupportedCapabilityError(
+            f"{type(self).__name__} cannot describe output shapes before materialize"
+        )
 
     def get_tactile_capabilities(self) -> TactileSensorCapabilities:
         """Return the immutable input, output, and lifecycle declaration."""
@@ -249,9 +376,24 @@ class TactileSensor(abc.ABC):
         observations or advance temporal history.
         """
 
+    def update_contact_data(
+        self, contacts: Any, env_ids: Sequence[int] | Any | None = None
+    ) -> None:
+        """Cache public contact data for contact-dependent outputs.
+
+        For selected ``env_ids``, implementations may accept either a full
+        ``num_envs`` batch or a compact batch with one row per selected ID in
+        the same order. Sensors without contact-dependent outputs keep this
+        fail-closed default.
+        """
+        del contacts, env_ids
+        raise UnsupportedCapabilityError(
+            f"{type(self).__name__} does not declare contact input support"
+        )
+
     @abc.abstractmethod
-    def advance(self) -> None:
-        """Compute one tactile observation and advance model history once."""
+    def advance(self, env_ids: Sequence[int] | Any | None = None) -> None:
+        """Compute outputs and advance history for the selected environments."""
 
     @abc.abstractmethod
     def read(self) -> Mapping[str, Any]:
@@ -287,13 +429,52 @@ class TactileSensor(abc.ABC):
             )
         raise NotImplementedError("sensor declares geometry rebuild but does not implement it")
 
+    def sync_geometry(self, scene: TactileSceneDescription) -> None:
+        """Update geometry in place without advancing or clearing model history.
+
+        Implementations that declare this capability must preserve temporal
+        state and output rows while replacing the backend-owned geometry
+        snapshot. Callers should use it at reset boundaries, not as a separate
+        sensor update schedule.
+        """
+        if not self._tactile_capabilities.supports_geometry_sync:
+            raise UnsupportedCapabilityError(
+                f"{type(self).__name__} does not support in-place geometry sync "
+                "(get_tactile_capabilities().supports_geometry_sync is False)"
+            )
+        raise NotImplementedError("sensor declares geometry sync but does not implement it")
+
     @abc.abstractmethod
     def close(self) -> None:
         """Release device buffers and other resources; idempotent."""
 
     def _resolve_selected_rows(self, env_ids: Sequence[int] | Any | None) -> Any:
         """Validate an environment selection against the fixed sensor batch."""
-        return selected_state_rows(env_ids, self.num_envs)
+        if env_ids is None:
+            return selected_state_rows(None, self.num_envs)
+        selector = getattr(env_ids, "mask", env_ids)
+        if hasattr(selector, "detach") and callable(selector.detach):
+            tensor = selector.detach()
+            if tensor.ndim != 1:
+                raise ValueError("environment selector must be one-dimensional")
+            if str(tensor.dtype) == "torch.bool":
+                if tensor.shape[0] != self.num_envs:
+                    raise ValueError(
+                        f"boolean environment mask must have length {self.num_envs}"
+                    )
+                selector = tensor.nonzero(as_tuple=False).flatten().cpu().numpy()
+            else:
+                selector = tensor.cpu().numpy()
+        import numpy as np
+
+        values = np.asarray(selector)
+        if values.ndim != 1:
+            raise ValueError("environment IDs must be one-dimensional")
+        if values.dtype.kind == "b":
+            if values.shape != (self.num_envs,):
+                raise ValueError(f"boolean environment mask must have length {self.num_envs}")
+            values = np.flatnonzero(values)
+        return selected_state_rows(values, self.num_envs)
 
     def __enter__(self) -> TactileSensor:
         return self
@@ -303,6 +484,7 @@ class TactileSensor(abc.ABC):
 
 
 __all__ = [
+    "TactileContactBatch",
     "TactileFieldSpec",
     "TactileSceneDescription",
     "TactileSensor",

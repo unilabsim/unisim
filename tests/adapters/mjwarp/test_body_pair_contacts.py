@@ -110,12 +110,14 @@ def _cpu_oracle(model_file: Path, qpos: np.ndarray) -> tuple[np.ndarray, np.ndar
             body1 = int(model.geom_bodyid[contact.geom1])
             body2 = int(model.geom_bodyid[contact.geom2])
             if (body1, body2) == (box_id, world_id):
-                force_on_box += world_force
+                # MuJoCo reports the solver force along the first-to-second
+                # contact normal; the force on the first body is opposite.
+                force_on_box -= world_force
                 # Keep a common surface midpoint for oracle parity; MJWarp's
                 # engine-native contact record also stores this midpoint.
                 expected_position[box_id].append(np.asarray(contact.pos).copy())
             elif (body1, body2) == (world_id, box_id):
-                force_on_box -= world_force
+                force_on_box += world_force
                 # Keep a common surface midpoint for oracle parity; MJWarp's
                 # engine-native contact record also stores this midpoint.
                 expected_position[box_id].append(np.asarray(contact.pos).copy())

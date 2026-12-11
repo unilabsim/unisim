@@ -6745,6 +6745,52 @@ class MotrixBackend(SimBackend):
 
         return sensor_view(self, name, device)
 
+    def resolve_body_pair_contact_sensor_names(
+        self, body_pairs: Sequence[tuple[str, str]]
+    ) -> tuple[str, ...]:
+        """Resolve ordered pairs to authored full-record Motrix contact sensors."""
+        if self._closed:
+            raise RuntimeError("Motrix body-pair contact resolution requires an open backend")
+        pairs = self._normalize_body_pair_contact_pairs(body_pairs)
+        if not pairs:
+            return ()
+        scene_world = self._scene_world
+        if scene_world is None:
+            raise RuntimeError(
+                "Motrix body-pair contact resolution requires a materialized backend"
+            )
+        candidates: dict[tuple[str, str], list[str]] = {}
+        for sensor in scene_world.sensors.contact:
+            if not sensor.name:
+                continue
+            if (
+                str(sensor.match_.variant) != "link_pair"
+                or sensor.reduce != mtx.msd.ContactSensorReduce.None_
+                or not sensor.report.found
+                or not sensor.report.force
+                or sensor.report.torque
+                or not sensor.report.dist
+                or not sensor.report.pos
+                or not sensor.report.normal
+                or not sensor.report.tangent
+                or int(sensor.max_num) <= 0
+            ):
+                continue
+            body_pair = tuple(str(name) for name in sensor.match_.value)
+            if len(body_pair) == 2:
+                candidates.setdefault(body_pair, []).append(str(sensor.name))
+        resolved: list[str] = []
+        for pair in pairs:
+            matches = candidates.get(pair, [])
+            if len(matches) != 1:
+                raise ValueError(
+                    f"Motrix ordered body pair {pair!r} must have exactly one authored "
+                    "link-pair contact sensor with full contact records and reduce='none'; "
+                    f"found {matches}"
+                )
+            resolved.append(matches[0])
+        return tuple(resolved)
+
     def bind_body_pair_contact_views(
         self, names: Sequence[str], device: Any | None = None
     ) -> BodyPairContactBatch:

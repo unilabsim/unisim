@@ -97,6 +97,7 @@ from .ray_query import (
 )
 from .scene_layout import CompiledSceneLayout, EntityLayout, JointLayout
 from .tactile import (
+    TactileContactBatch,
     TactileFieldSpec,
     TactileSceneDescription,
     TactileSensor,
@@ -216,6 +217,7 @@ __all__ = [
     "require_ray_trace_outputs",
     "require_ray_trace_query",
     "TactileFieldSpec",
+    "TactileContactBatch",
     "TactileSceneDescription",
     "TactileSensor",
     "TactileSensorCapabilities",
