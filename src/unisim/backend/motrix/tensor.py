@@ -172,14 +172,14 @@ def _validate_reset_rows(rows: np.ndarray, num_envs: int, owner: str) -> None:
 class _ResolvedSensorNames:
     """Split native sensors, aggregate sensors and public body-state sensor aliases."""
 
-    physical: tuple[str, ...]
     physical_widths: dict[str, int]
     body_names: tuple[str, ...]
     body_ids: np.ndarray
     body_slots: dict[str, tuple[int, str]]
-    # ``<jointactuatorfrc>`` aggregates keep their public names and widths in
-    # ``physical``. Their native source sensors join the one batched read, whose
-    # order is ``read_order``: public native sensors, then source sensors.
+    # ``<jointactuatorfrc>`` aggregates keep their public names and widths among
+    # the physical sensors. Their native source sensors join the one batched
+    # read, whose order is ``read_order``: public native sensors, then source
+    # sensors.
     aggregate_sources: dict[str, tuple[_MotrixJointActuatorForceSource, ...]] = field(
         default_factory=dict
     )
@@ -257,7 +257,6 @@ def _resolve_sensor_names(
         for name in internal_names
     }
     return _ResolvedSensorNames(
-        physical=tuple(physical),
         physical_widths=physical_widths,
         body_names=tuple(body_names),
         body_ids=body_ids,

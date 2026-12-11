@@ -417,7 +417,6 @@ class MjcfSubprocessBackend(SimBackend):
                 )
 
         self._entity_scene: PreparedWorkerScene | None = None
-        self._entity_source_scene = scene
         if scene.entity_assets:
             self._entity_scene = prepare_worker_scene(scene, int(num_envs), float(sim_dt))
             self._resolve_worker_entity_gravity(self._entity_scene)

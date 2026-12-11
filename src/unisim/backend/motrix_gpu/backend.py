@@ -157,14 +157,6 @@ def _collect_sensor_declarations(
     return tuple(names), contacts, tuple(frame_quats)
 
 
-def _collect_sensor_names(
-    model_file: str,
-    fragment_files: Sequence[str] = (),
-) -> tuple[str, ...]:
-    """Collect only the named ``<sensor>`` declarations in document order."""
-    return _collect_sensor_declarations(model_file, fragment_files)[0]
-
-
 def _interval_value_to_numpy(value: Any) -> np.ndarray:
     """Convert a torch-first interval payload value to a host NumPy array."""
     import torch

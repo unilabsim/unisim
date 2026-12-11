@@ -135,8 +135,6 @@ class InitProgress:
 
 SLOT_NAMES = tuple(_SLOT_DTYPES)
 
-# Shared scene schema is separate from the M1 configuration-report schema.
-SCENE_SCHEMA_VERSION = 1
 _SCENE_SLOT_DTYPES: Dict[str, str] = {
     "qpos": "float32",
     "qvel": "float32",

@@ -4240,27 +4240,6 @@ class GenesisBackend(SimBackend):
                     mass[row_index, int(public_body_id)] = metadata.body_mass[source_id]
         return mass
 
-    def _portable_default_dof_values(self, field: str, rows: np.ndarray) -> np.ndarray:
-        """Build variant-assigned public DOF defaults for selected rows."""
-
-        assert self._variant_assignment is not None
-        values = np.full((rows.size, self._metadata.nv), np.nan, dtype=np.float32)
-        mapped = np.zeros(self._metadata.nv, dtype=bool)
-        row_indices = np.arange(rows.size, dtype=np.intp)
-        for runtime in self._entity_runtimes.values():
-            if runtime.is_visual_mirror:
-                continue
-            variants = (
-                self._variant_assignment[rows]
-                if len(runtime.source_metadata) > 1
-                else np.zeros(rows.size, dtype=np.int32)
-            )
-            values[np.ix_(row_indices, runtime.qvel_indices)] = getattr(runtime, field)[variants]
-            mapped[runtime.qvel_indices] = True
-        if not mapped.all() or not np.isfinite(values).all():
-            raise RuntimeError("portable genesis public DOF property binding is incomplete")
-        return values
-
     _interval_term_handler_cache: dict[str, Callable[[IntervalTermOp], None]] | None = None
 
     def apply_interval_randomization(self, plan: IntervalRandomizationPlan) -> None:

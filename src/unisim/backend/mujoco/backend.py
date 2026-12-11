@@ -691,7 +691,6 @@ class MuJoCoBackend(SimBackend):
     _fixed_variant_build: _FixedVariantBuild | None = None
     _floating_root_servos: dict[str, FloatingRootServo] = {}
     _native_floating_root_servos: dict[str, mjbatch.FloatingRootServo] = {}
-    _servo_body_ipos: np.ndarray | None = None
 
     def __init__(
         self,
@@ -784,7 +783,6 @@ class MuJoCoBackend(SimBackend):
         require_scene_composition_support(scene, "mujoco")
         self._floating_root_servos: dict[str, FloatingRootServo] = {}
         self._native_floating_root_servos: dict[str, mjbatch.FloatingRootServo] = {}
-        self._servo_body_ipos: np.ndarray | None = None
         if not isinstance(refresh_pre_step_body_state, bool):
             raise TypeError("refresh_pre_step_body_state must be bool")
         if tracked_body_names is not None and (
@@ -920,8 +918,6 @@ class MuJoCoBackend(SimBackend):
         )
 
         assert self._composed_scene is not None
-        self._entity_source_declarations = scene.entity_assets
-        self._entity_default_keyframe_name = scene.default_keyframe_name
         # ``self._model`` is the collision-visual-discarded runtime model.  The
         # public schema freezes source geometry, including collision-disabled
         # rows, so compare against the composed source model that owns it.
@@ -1656,7 +1652,6 @@ class MuJoCoBackend(SimBackend):
             plan.close()
         # Native servo handles keep their batch alive; drop them first.
         self._native_floating_root_servos.clear()
-        self._servo_body_ipos = None
         self._pool = None
         self._entity_closed = True
         self.cleanup_scene_assets()
@@ -1672,8 +1667,6 @@ class MuJoCoBackend(SimBackend):
         once the canonical storage is re-pointed at the batch's bound views.
         """
         num_envs = self._num_envs
-        self._dof_pos_view = self._qpos_view[:, self._root_qpos_dim : self.nq]
-        self._dof_vel_view = self._qvel_view[:, self._root_qvel_dim : self.nv]
         if self._root_qpos_dim == 7:
             self._base_pos_view = self._qpos_view[:, 0:3]
             self._base_quat_view = self._qpos_view[:, 3:7]
@@ -1799,7 +1792,7 @@ class MuJoCoBackend(SimBackend):
         if self._floating_root_servos:
             # Keep body_ipos expanded per simulation so the native servos move
             # their torque from the root origin to each simulation's own COM.
-            self._servo_body_ipos = batch.expand("body_ipos")
+            batch.expand("body_ipos")
             for servo in self._floating_root_servos.values():
                 self._declare_native_floating_root_servo(batch, servo)
         self._warm_view = batch.bind("qacc_warmstart")
@@ -2988,7 +2981,9 @@ class MuJoCoBackend(SimBackend):
             dtype=self._np_dtype,
         )
         if self._pool is not None:
-            self._servo_body_ipos = self._pool.expand("body_ipos")
+            # Kept expanded for the native servo for the same reason as at
+            # construction; the expanded view itself is not read here.
+            self._pool.expand("body_ipos")
             self._declare_native_floating_root_servo(self._pool, servo)
         self._floating_root_servos[config.body_name] = servo
 

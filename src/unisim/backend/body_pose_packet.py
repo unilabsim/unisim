@@ -24,10 +24,6 @@ class BodyPosePacketBlock:
     offsets: Mapping[str, int]
     row_width: int
 
-    @property
-    def view_names(self) -> tuple[str, ...]:
-        return tuple(_BODY_FIELD_PACKET_NAMES[field] for field in self.body_fields)
-
 
 def compile_body_pose_packet_block(spec: TensorIOSpec, *, owner: str) -> BodyPosePacketBlock | None:
     """Resolve the request order/widths, failing closed before hot-path work."""

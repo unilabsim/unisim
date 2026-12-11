@@ -228,7 +228,6 @@ class _MjwarpBodyPairContactIndex:
     stride: int
     plan_names: tuple[str, ...]
     body_a: Any
-    body_b: Any
     keys: Any
     groups: Any
     group_a: Any
@@ -3563,7 +3562,6 @@ class MjwarpBackend(SimBackend):
             stride=stride,
             plan_names=names,
             body_a=body_a,
-            body_b=body_b,
             keys=keys,
             groups=groups,
             group_a=group_a,

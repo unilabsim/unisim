@@ -772,8 +772,6 @@ def _portable_plan(
             tuple(links),
             tuple(dof_counts),
             tuple(cleanups),
-            body_actor_indices,
-            flattened_body_links,
         )
 
     def spawn_first(native_scene: Any) -> tuple[Any, Callable[[], None]]:
@@ -1389,7 +1387,6 @@ def _sensors(
                     body_id=source_body,
                     native_link_index=geom_links[source],
                     other_actor_name=geom_names[other] if other_body == 0 else None,
-                    other_body_id=other_body,
                     source_actor_index=source_actor,
                     source_link_index=source_link,
                     other_actor_index=other_actor,

@@ -438,9 +438,6 @@ class _MotrixPortableRuntime:
     binding: _MotrixPortableBinding
     default_controls: np.ndarray
     found_contact_geom_pairs: dict[str, tuple[int, int]] = field(default_factory=dict)
-    default_qpos: np.ndarray | None = None
-    default_qvel: np.ndarray | None = None
-    default_roots: np.ndarray | None = None
     mesh_variant_geoms: tuple[Any, ...] = ()
     world: Any = None
     joint_actuator_force_sensors: Mapping[str, tuple[Any, ...]] = field(default_factory=dict)
@@ -1680,16 +1677,9 @@ class MotrixBackend(SimBackend):
             self._model.forward_kinematic(self._data)
         self._refresh_link_pose_cache()
         if portable_mode:
-            for runtime in self._portable_runtimes:
-                runtime.default_qpos = self._motrix_qpos_to_mujoco(
-                    np.asarray(runtime.data.dof_pos, dtype=self._np_dtype)
-                ).copy()
-                runtime.default_qvel = np.asarray(runtime.data.dof_vel, dtype=self._np_dtype).copy()
             self._portable_default_qpos = self._portable_state_qpos()
             self._portable_default_qvel = self._portable_state_qvel()
             self._portable_default_roots = self._portable_entity_roots().copy()
-            for runtime in self._portable_runtimes:
-                runtime.default_roots = self._portable_default_roots[runtime.rows].copy()
             assert self._entity_layout is not None
             layout = self._entity_layout
             assignment = self._portable_variant_assignment
@@ -1790,9 +1780,6 @@ class MotrixBackend(SimBackend):
                 (self._num_envs, int(self._model.num_links), 4), dtype=np.float32
             )
             for runtime in cast(Any, self._whole_model_runtimes):
-                state = self._whole_model_runtime_state(runtime, ("qpos", "qvel"))
-                runtime.default_public_qpos = state["qpos"]
-                runtime.default_public_qvel = state["qvel"]
                 runtime.default_native_qpos = self._motrix_qpos_to_mujoco(
                     np.asarray(runtime.data.dof_pos, dtype=self._np_dtype)
                 )[0].copy()
@@ -6052,15 +6039,6 @@ class MotrixBackend(SimBackend):
             return self._body_floatingbase.get_global_angular_velocity(self._data)  # type: ignore[no-any-return]
         return self._body_link.get_angular_velocity(self._data)  # type: ignore[no-any-return]
 
-    def _host_get_base_qvel_ang_vel(self) -> np.ndarray:
-        """Return generalized free-root angular velocity in the body frame."""
-        if self._whole_model_variant_mode:
-            return self._whole_model_state(("qvel",))["qvel"][:, 3:6]
-        if self._body_floatingbase is not None:
-            indices = self._body_floatingbase.dof_vel_indices[3:6]
-            return np.asarray(self._data.dof_vel[:, indices], dtype=self._np_dtype)
-        return np.zeros((self._num_envs, 3), dtype=self._np_dtype)
-
     # ------------------------------------------------------------------ #
     # DOF state                                                          #
     # ------------------------------------------------------------------ #
@@ -6786,9 +6764,6 @@ class MotrixBackend(SimBackend):
     # MotrixSim-specific                                                 #
     # ------------------------------------------------------------------ #
 
-    def _get_body_names(self, body_ids: np.ndarray) -> list[str]:
-        return [self._body_id_to_name[int(bid)] for bid in self._as_body_ids(body_ids)]
-
     def _get_link_poses_w(self, body_ids: np.ndarray) -> np.ndarray:
         ids = self._as_body_ids(body_ids)
         return np.ascontiguousarray(self._ensure_link_pose_cache()[:, ids, :])
@@ -6800,27 +6775,6 @@ class MotrixBackend(SimBackend):
     def _get_link_ang_vel_w(self, body_ids: np.ndarray) -> np.ndarray:
         ids = self._as_body_ids(body_ids)
         return np.ascontiguousarray(self._ensure_link_velocity_cache()[:, ids, 3:])
-
-    def _get_body_sensor_values(self, body_ids: np.ndarray, prefix: str) -> np.ndarray:
-        if self._whole_model_variant_mode:
-            self._require_portable_healthy("get body sensor values")
-            names = self._get_body_names(body_ids)
-            return np.stack(
-                [self._whole_model_sensor_value(f"{prefix}_{name}") for name in names],
-                axis=1,
-            )
-        if self._portable_mode:
-            self._require_portable_healthy("get body sensor values")
-            names = self._get_body_names(body_ids)
-            return np.stack(
-                [self._portable_sensor_value(f"{prefix}_{name}") for name in names],
-                axis=1,
-            )
-        names = self._get_body_names(body_ids)
-        return np.stack(
-            [self._model.get_sensor_value(f"{prefix}_{name}", self._data) for name in names],
-            axis=1,
-        )
 
     def _xyzw_to_wxyz(self, q: np.ndarray) -> np.ndarray:
         """motrix xyzw → wxyz"""

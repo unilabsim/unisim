@@ -29,7 +29,6 @@ class MotrixWholeModelRuntime:
     model: Any
     data: Any
     sensor_names: tuple[str, ...]
-    sensor_signatures: tuple[tuple[str, str, str], ...]
     sensor_categories: Mapping[str, str] | None
     frame_quat_sensor_names: frozenset[str]
     found_contact_geom_pairs: dict[str, tuple[int, int]]
@@ -38,8 +37,6 @@ class MotrixWholeModelRuntime:
     position_actuators: tuple[Any, ...]
     world: Any = None
     joint_actuator_force_sensors: Mapping[str, tuple[Any, ...]] = field(default_factory=dict)
-    default_public_qpos: np.ndarray | None = None
-    default_public_qvel: np.ndarray | None = None
     default_native_qpos: np.ndarray | None = None
     default_body_mass: np.ndarray | None = None
     default_body_ipos: np.ndarray | None = None
@@ -296,7 +293,6 @@ def materialize_whole_model_variants(
                 model=model,
                 data=data,
                 sensor_names=inventory.names,
-                sensor_signatures=inventory.signatures,
                 sensor_categories=dict(inventory.categories or {}),
                 frame_quat_sensor_names=frozenset(
                     identity.name
