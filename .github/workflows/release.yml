@@ -72,7 +72,7 @@ jobs:
           assert not banned, f"wheel contains non-runtime content: {banned}"
           metadata = next(n for n in names if n.endswith(".dist-info/METADATA"))
           text = zipfile.ZipFile(wheel).read(metadata).decode()
-          assert re.search(r"^Requires-Python: >=3\.10, ?<3\.14$", text, re.M), text
+          assert re.search(r"^Requires-Python: >=3\.11, ?<3\.14$", text, re.M), text
           requires = [
               line
               for line in text.splitlines()
