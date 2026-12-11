@@ -11,16 +11,14 @@ from typing import Any
 
 import numpy as np
 
-from .batch_render import BatchRenderer, CameraSpec, RenderGeomType, RenderSceneDescription
+from .batch_render import BatchRenderer, CameraSpec, RenderSceneDescription
 from .contract import BackendCapability, SimBackend
+from .descriptors import GeomType, MeshDescription, PoseTensorView
 from .dr.types import RESET_TERM_SPECS, TensorResetRandomizationPayload
 from .errors import BackendError, UnsupportedCapabilityError
 from .floating_root_servo import FloatingRootServoConfig, FloatingRootServoGainRandomization
 from .ray_query import (
     RayCaster,
-    RayGeomType,
-    RayMeshDescription,
-    RayPoseTensorView,
     RaySceneDescription,
     RayTraceFilter,
     RayTraceOutputs,
@@ -47,7 +45,7 @@ def assert_ray_caster_conformance(caster: RayCaster) -> None:
     assert caster.num_envs > 0 and caster.num_rays > 0
     scene = RaySceneDescription(
         num_bodies=1,
-        geom_types=(RayGeomType.PLANE,),
+        geom_types=(GeomType.PLANE,),
         geom_sizes=np.zeros((1, 3), dtype=np.float64),
         geom_local_pos=np.zeros((1, 3), dtype=np.float64),
         geom_local_quat=np.array([[1.0, 0.0, 0.0, 0.0]]),
@@ -214,7 +212,7 @@ def assert_ray_caster_conformance(caster: RayCaster) -> None:
             tensor_device = None
             caster.bind_pose_layout(tuple(scene.body_names))
             for candidate in candidates:
-                pose = RayPoseTensorView(
+                pose = PoseTensorView(
                     body_names=tuple(scene.body_names),
                     pos_w=torch.zeros(
                         (caster.num_envs, scene.num_bodies, 3),
@@ -319,7 +317,7 @@ def _render_conformance_scene(
 ) -> RenderSceneDescription:
     return RenderSceneDescription(
         body_names=("slab",),
-        geom_types=(RenderGeomType.PLANE, RenderGeomType.BOX),
+        geom_types=(GeomType.PLANE, GeomType.BOX),
         geom_sizes=np.array(
             [[0.0, 0.0, 0.0], [_CONFORMANCE_SLAB_HALF_EXTENT, _CONFORMANCE_SLAB_HALF_EXTENT,
                               _CONFORMANCE_SLAB_HALF_HEIGHT]]
@@ -336,7 +334,7 @@ def _render_conformance_scene(
 def _render_conformance_mesh_scene() -> RenderSceneDescription:
     return RenderSceneDescription(
         body_names=("slab",),
-        geom_types=(RenderGeomType.MESH,),
+        geom_types=(GeomType.MESH,),
         geom_sizes=np.zeros((1, 3), dtype=np.float64),
         geom_local_pos=np.zeros((1, 3), dtype=np.float64),
         geom_local_quat=np.array([[1.0, 0.0, 0.0, 0.0]]),
@@ -344,7 +342,7 @@ def _render_conformance_mesh_scene() -> RenderSceneDescription:
         geom_colors=np.array([_CONFORMANCE_SLAB_COLOR], dtype=np.float32),
         geom_names=("slab",),
         meshes=(
-            RayMeshDescription(
+            MeshDescription(
                 "mesh:triangle",
                 np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32),
                 np.array([0, 1, 2], dtype=np.int32),
@@ -494,12 +492,12 @@ def assert_batch_renderer_conformance(
             ):
                 candidates.append(torch.device("cuda", index=torch.cuda.current_device()))
 
-            def pose_at(height: float, device: Any) -> RayPoseTensorView:
+            def pose_at(height: float, device: Any) -> PoseTensorView:
                 pos_w = torch.zeros((num_envs, 1, 3), dtype=torch.float32, device=device)
                 quat_w = torch.zeros((num_envs, 1, 4), dtype=torch.float32, device=device)
                 pos_w[..., 2] = height
                 quat_w[..., 0] = 1.0
-                return RayPoseTensorView(body_names=("slab",), pos_w=pos_w, quat_w=quat_w)
+                return PoseTensorView(body_names=("slab",), pos_w=pos_w, quat_w=quat_w)
 
             renderer.bind_pose_layout(tuple(slab.body_names))
             tensor_device = None

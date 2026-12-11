@@ -7,7 +7,10 @@ fixed-shape batched FP16 RGB-D render operation, fine-grained capability
 declarations, and fail-closed scene and camera negotiation helpers. The
 contract is deliberately array-only and single-scene: ``mujoco.MjModel``,
 Warp kernels or arrays, CUDA pointers, streams, light-field assets, and every
-other plugin-private type must never cross this boundary.
+other plugin-private type must never cross this boundary. Geometry kinds,
+mesh assets, site frames, and pose tensor views are the shared descriptors of
+:mod:`unisim.descriptors`; the plugin manifest and dispatch are shared with
+the ray-query contract through :mod:`unisim.plugin_dispatch`.
 """
 
 from __future__ import annotations
@@ -20,28 +23,26 @@ from typing import Any, ClassVar
 
 import numpy as np
 
+from .descriptors import (
+    GeomType,
+    MeshDescription,
+    PoseTensorView,
+    SiteFrameDescription,
+    body_ancestry,
+    float_table,
+    geom_identities,
+    geom_kinds,
+    geom_mesh_table,
+    geom_tags,
+    index_table,
+    mesh_assets,
+    unique_names,
+    unit_quat_table,
+)
 from .entity_state import selected_state_rows
 from .errors import UnsupportedCapabilityError
-from .ray_query import RayMeshDescription, RayPoseTensorView, RaySiteFrameDescription
-
-
-class RenderGeomType(str, Enum):
-    """Visual geometry kinds addressable by the batch-render contract.
-
-    Sizes follow the MuJoCo-style primitive conventions of the ray-query
-    scene: sphere ``(radius, 0, 0)``; box half extents ``(x, y, z)``;
-    cylinder and capsule ``(radius, half_length, 0)`` along the local ``+z``
-    axis; ellipsoid semi-axes ``(x, y, z)``. A plane is the infinite local
-    ``z = 0`` plane with normal ``+z``.
-    """
-
-    PLANE = "plane"
-    SPHERE = "sphere"
-    BOX = "box"
-    CYLINDER = "cylinder"
-    CAPSULE = "capsule"
-    ELLIPSOID = "ellipsoid"
-    MESH = "mesh"
+from .plugin_dispatch import PluginSpec, find_plugin_spec
+from .tensor_profile import require_plugin_tensor_profile
 
 
 @dataclass(frozen=True)
@@ -53,15 +54,18 @@ class RenderSceneDescription:
     environment-local frame and a renderer bakes it into its background. Every
     other geom is attached to the dynamic body it names and expressed in that
     body's frame; a renderer groups those geoms per body into its dynamic
-    registry and poses them from the public pose source. Quaternions are unit
-    ``wxyz``. ``geom_colors`` are resolved display-referred sRGB RGBA values in
-    ``[0, 1]``. ``approximations`` lists the opaque source-qualified labels of
-    cold-path conversions that are not faithful to the native renderer. All
-    arrays are detached and write-protected on construction.
+    registry and poses them from the public pose source. Geometry kinds, mesh
+    assets, and every per-geom and per-body table follow the shared
+    :mod:`unisim.descriptors` conventions and arrive normalized. Quaternions
+    are unit ``wxyz``. ``geom_colors`` are resolved display-referred sRGB RGBA
+    values in ``[0, 1]``. ``approximations`` lists the opaque
+    source-qualified labels of cold-path conversions that are not faithful to
+    the native renderer. All arrays are detached and write-protected on
+    construction.
     """
 
     body_names: tuple[str, ...]
-    geom_types: tuple[RenderGeomType | str, ...]
+    geom_types: tuple[GeomType, ...]
     geom_sizes: np.ndarray
     geom_local_pos: np.ndarray
     geom_local_quat: np.ndarray
@@ -69,172 +73,69 @@ class RenderSceneDescription:
     geom_colors: np.ndarray
     geom_names: tuple[str, ...] = ()
     geom_tags: tuple[tuple[str, ...], ...] = ()
-    meshes: tuple[RayMeshDescription, ...] = ()
+    meshes: tuple[MeshDescription, ...] = ()
     geom_mesh_ids: np.ndarray | None = None
     body_parent_ids: np.ndarray | None = None
     approximations: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if isinstance(self.body_names, (str, bytes)) or not isinstance(self.body_names, Sequence):
-            raise TypeError("render scene body_names must be a sequence of strings")
-        body_names = tuple(self.body_names)
-        if any(not isinstance(name, str) or not name for name in body_names):
-            raise TypeError("render scene body_names must contain non-empty strings")
-        if len(set(body_names)) != len(body_names):
-            raise ValueError(f"render scene body_names must be unique: {body_names}")
-        object.__setattr__(self, "body_names", body_names)
-        num_bodies = len(body_names)
-
-        if isinstance(self.geom_types, (str, bytes)) or not isinstance(self.geom_types, Sequence):
-            raise TypeError("render scene geom_types must be a sequence of geom type names")
-        try:
-            geom_types = tuple(RenderGeomType(value) for value in self.geom_types)
-        except ValueError as error:
-            raise ValueError(f"unknown render scene geom type: {error}") from None
+        subject = "render scene"
+        object.__setattr__(self, "body_names", unique_names(self.body_names, subject, "body_names"))
+        num_bodies = len(self.body_names)
+        geom_types = geom_kinds(self.geom_types, subject)
         object.__setattr__(self, "geom_types", geom_types)
         count = len(geom_types)
         if count == 0:
             raise ValueError("render scene must contain at least one geom")
-
-        for name in ("geom_sizes", "geom_local_pos"):
-            array = self._float_array(name, getattr(self, name), (count, 3))
-            object.__setattr__(self, name, array)
+        object.__setattr__(
+            self, "geom_sizes", float_table(subject, "geom_sizes", self.geom_sizes, (count, 3))
+        )
         if np.any(self.geom_sizes < 0.0):
             raise ValueError("render scene geom_sizes must be non-negative")
-        quat = self._float_array("geom_local_quat", self.geom_local_quat, (count, 4))
-        if not np.allclose(np.linalg.norm(quat, axis=1), 1.0, rtol=1e-5, atol=1e-6):
-            raise ValueError("render scene geom_local_quat requires unit wxyz quaternions")
-        object.__setattr__(self, "geom_local_quat", quat)
-        colors = self._float_array("geom_colors", self.geom_colors, (count, 4), np.float32)
+        object.__setattr__(
+            self,
+            "geom_local_pos",
+            float_table(subject, "geom_local_pos", self.geom_local_pos, (count, 3)),
+        )
+        object.__setattr__(
+            self,
+            "geom_local_quat",
+            unit_quat_table(subject, "geom_local_quat", self.geom_local_quat, (count, 4)),
+        )
+        colors = float_table(subject, "geom_colors", self.geom_colors, (count, 4), np.float32)
         if np.any(colors < 0.0) or np.any(colors > 1.0):
             raise ValueError("render scene geom_colors must lie in [0, 1]")
         object.__setattr__(self, "geom_colors", colors)
-
-        body_ids = np.array(self.geom_body_ids, copy=True)
-        if body_ids.ndim != 1 or body_ids.shape[0] != count or body_ids.dtype.kind not in "iu":
-            raise ValueError(
-                f"render scene geom_body_ids must be an integer array of shape ({count},)"
-            )
-        if np.any(body_ids < -1) or np.any(body_ids >= num_bodies):
-            raise ValueError("render scene geom_body_ids are outside [-1, num_bodies)")
-        body_ids = body_ids.astype(np.intp)
-        body_ids.setflags(write=False)
-        object.__setattr__(self, "geom_body_ids", body_ids)
-
-        if self.geom_names:
-            if len(self.geom_names) != count:
-                raise ValueError(
-                    f"render scene geom_names must match num_geoms exactly; "
-                    f"expected {count}, got {len(self.geom_names)}"
-                )
-            if len(set(self.geom_names)) != count:
-                raise ValueError(f"render scene geom_names must be unique: {self.geom_names}")
-            names = tuple(self.geom_names)
-        else:
-            names = tuple(f"geom_{index}" for index in range(count))
-        if any(not isinstance(name, str) or not name for name in names):
-            raise TypeError("render scene geom_names must contain non-empty strings")
-        object.__setattr__(self, "geom_names", names)
-
-        if self.geom_tags:
-            if len(self.geom_tags) != count:
-                raise ValueError(
-                    f"render scene geom_tags must match num_geoms exactly; "
-                    f"expected {count}, got {len(self.geom_tags)}"
-                )
-            normalized_tags = []
-            for tags in self.geom_tags:
-                if isinstance(tags, (str, bytes)) or not isinstance(tags, Sequence):
-                    raise TypeError("render scene geom_tags must be a sequence of tag sequences")
-                values = tuple(tags)
-                if any(not isinstance(tag, str) or not tag for tag in values):
-                    raise TypeError("render scene geom_tags must be non-empty strings")
-                if len(set(values)) != len(values):
-                    raise ValueError(f"render scene geom_tags must be unique: {values}")
-                normalized_tags.append(tuple(sorted(values)))
-            object.__setattr__(self, "geom_tags", tuple(normalized_tags))
-        else:
-            object.__setattr__(self, "geom_tags", tuple(() for _ in range(count)))
-
-        meshes = tuple(self.meshes)
-        if any(not isinstance(mesh, RayMeshDescription) for mesh in meshes):
-            raise TypeError("render scene meshes must contain RayMeshDescription values")
-        asset_ids = tuple(mesh.asset_id for mesh in meshes)
-        if len(set(asset_ids)) != len(asset_ids):
-            raise ValueError(f"render mesh asset identities must be unique: {asset_ids}")
+        object.__setattr__(
+            self,
+            "geom_body_ids",
+            index_table(
+                subject,
+                "geom_body_ids",
+                self.geom_body_ids,
+                count,
+                "[-1, num_bodies)",
+                -1,
+                num_bodies,
+            ),
+        )
+        object.__setattr__(self, "geom_names", geom_identities(self.geom_names, count, subject))
+        object.__setattr__(self, "geom_tags", geom_tags(self.geom_tags, count, subject))
+        meshes = mesh_assets(self.meshes, subject)
         object.__setattr__(self, "meshes", meshes)
-
-        if self.geom_mesh_ids is None:
-            mesh_ids = np.full(count, -1, dtype=np.intp)
-        else:
-            mesh_ids = np.array(self.geom_mesh_ids, copy=True)
-            if mesh_ids.ndim != 1 or mesh_ids.shape[0] != count or mesh_ids.dtype.kind not in "iu":
-                raise ValueError(
-                    f"render scene geom_mesh_ids must be an integer array of shape ({count},)"
-                )
-            mesh_ids = mesh_ids.astype(np.intp)
-        if np.any(mesh_ids < -1) or np.any(mesh_ids >= len(meshes)):
-            raise ValueError("render scene geom_mesh_ids are outside [-1, num_meshes)")
-        for geom_index, geom_type in enumerate(geom_types):
-            is_mesh = mesh_ids[geom_index] >= 0
-            if (geom_type == RenderGeomType.MESH) != is_mesh:
-                raise ValueError(
-                    "render scene mesh geoms must reference a mesh and non-mesh geoms must use -1"
-                )
-        mesh_ids.setflags(write=False)
-        object.__setattr__(self, "geom_mesh_ids", mesh_ids)
-
-        if self.body_parent_ids is None:
-            body_parents = None
-        else:
-            body_parents = np.array(self.body_parent_ids, copy=True)
-            if (
-                body_parents.ndim != 1
-                or body_parents.shape[0] != num_bodies
-                or body_parents.dtype.kind not in "iu"
-            ):
-                raise ValueError(
-                    f"render scene body_parent_ids must be an integer array of shape "
-                    f"({num_bodies},)"
-                )
-            body_parents = body_parents.astype(np.intp)
-            if body_parents.size and (
-                body_parents.min() < -1 or body_parents.max() >= num_bodies
-            ):
-                raise ValueError("render scene body_parent_ids are outside [-1, num_bodies)")
-            for body_index in range(body_parents.shape[0]):
-                cursor = body_index
-                visited: set[int] = set()
-                while cursor >= 0:
-                    if cursor in visited:
-                        raise ValueError("render scene body_parent_ids must be acyclic")
-                    visited.add(cursor)
-                    cursor = int(body_parents[cursor])
-            body_parents.setflags(write=False)
-        object.__setattr__(self, "body_parent_ids", body_parents)
-
-        if isinstance(self.approximations, (str, bytes)) or not isinstance(
-            self.approximations, Sequence
-        ):
-            raise TypeError("render scene approximations must be a sequence of strings")
-        approximations = tuple(self.approximations)
-        if any(not isinstance(label, str) or not label for label in approximations):
-            raise TypeError("render scene approximations must contain non-empty strings")
-        if len(set(approximations)) != len(approximations):
-            raise ValueError(f"render scene approximations must be unique: {approximations}")
-        object.__setattr__(self, "approximations", tuple(sorted(approximations)))
-
-    @staticmethod
-    def _float_array(
-        name: str, value: np.ndarray, shape: tuple[int, int], dtype: Any = np.float64
-    ) -> np.ndarray:
-        array = np.array(value, dtype=dtype, copy=True)
-        if array.shape != shape:
-            raise ValueError(f"render scene {name} must have shape {shape}, got {array.shape}")
-        if not np.isfinite(array).all():
-            raise ValueError(f"render scene {name} must be finite")
-        array.setflags(write=False)
-        return array
+        object.__setattr__(
+            self,
+            "geom_mesh_ids",
+            geom_mesh_table(self.geom_mesh_ids, geom_types, len(meshes), subject),
+        )
+        object.__setattr__(
+            self, "body_parent_ids", body_ancestry(self.body_parent_ids, num_bodies, subject)
+        )
+        object.__setattr__(
+            self,
+            "approximations",
+            tuple(sorted(unique_names(self.approximations, subject, "approximations"))),
+        )
 
     @property
     def num_bodies(self) -> int:
@@ -259,20 +160,19 @@ class RenderSceneDescription:
     @property
     def has_plane(self) -> bool:
         """Whether the scene contains an infinite plane."""
-        return RenderGeomType.PLANE in self.geom_types
+        return GeomType.PLANE in self.geom_types
 
     @property
     def has_primitives(self) -> bool:
         """Whether the scene contains a primitive other than a plane."""
         return any(
-            geom_type not in (RenderGeomType.PLANE, RenderGeomType.MESH)
-            for geom_type in self.geom_types
+            geom_type not in (GeomType.PLANE, GeomType.MESH) for geom_type in self.geom_types
         )
 
     @property
     def has_meshes(self) -> bool:
         """Whether the scene contains a mesh geom."""
-        return RenderGeomType.MESH in self.geom_types
+        return GeomType.MESH in self.geom_types
 
     @property
     def has_transparency(self) -> bool:
@@ -299,6 +199,14 @@ _CAMERA_AXES: dict[CameraAxes, tuple[tuple[float, ...], tuple[float, ...], tuple
 }
 
 
+def _camera_convention(axes: CameraAxes | str) -> CameraAxes:
+    """Return ``axes`` as a :class:`CameraAxes` member or fail on an unknown name."""
+    try:
+        return CameraAxes(axes)
+    except ValueError:
+        raise ValueError(f"unknown camera axes convention: {axes!r}") from None
+
+
 def camera_axes_vectors(axes: CameraAxes | str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the unit ``(forward, right, up)`` axes of one camera convention.
 
@@ -306,11 +214,7 @@ def camera_axes_vectors(axes: CameraAxes | str) -> tuple[np.ndarray, np.ndarray,
     with ``+Z`` up. In both conventions ``right`` is image-right and ``up`` is
     image-up.
     """
-    try:
-        key = CameraAxes(axes)
-    except ValueError:
-        raise ValueError(f"unknown camera axes convention: {axes!r}") from None
-    forward, right, up = _CAMERA_AXES[key]
+    forward, right, up = _CAMERA_AXES[_camera_convention(axes)]
     return (
         np.asarray(forward, dtype=np.float64),
         np.asarray(right, dtype=np.float64),
@@ -367,9 +271,9 @@ class CameraSpec:
     fov_y: float
     offset_pos: np.ndarray
     offset_quat: np.ndarray
-    axes: CameraAxes | str = CameraAxes.OPENGL
+    axes: CameraAxes = CameraAxes.OPENGL
     mount_body: str | None = None
-    mount_site: RaySiteFrameDescription | None = None
+    mount_site: SiteFrameDescription | None = None
     far: float = 50.0
     hidden_body_names: tuple[str, ...] = ()
     hidden_geom_names: tuple[str, ...] = ()
@@ -389,17 +293,14 @@ class CameraSpec:
         if not np.isfinite(fov_y) or not 0.0 < fov_y < 180.0:
             raise ValueError(f"camera fov_y must lie in (0, 180) degrees, got {self.fov_y!r}")
         object.__setattr__(self, "fov_y", fov_y)
-        try:
-            object.__setattr__(self, "axes", CameraAxes(self.axes))
-        except ValueError:
-            raise ValueError(f"unknown camera axes convention: {self.axes!r}") from None
+        object.__setattr__(self, "axes", _camera_convention(self.axes))
         if self.mount_body is not None and (
             not isinstance(self.mount_body, str) or not self.mount_body
         ):
             raise TypeError("camera mount_body must be a non-empty string or None")
         if self.mount_site is not None:
-            if not isinstance(self.mount_site, RaySiteFrameDescription):
-                raise TypeError("camera mount_site must be a RaySiteFrameDescription or None")
+            if not isinstance(self.mount_site, SiteFrameDescription):
+                raise TypeError("camera mount_site must be a SiteFrameDescription or None")
             if self.mount_body != self.mount_site.body_name:
                 raise ValueError(
                     "camera mount_site must belong to mount_body "
@@ -454,8 +355,9 @@ class RendererCapabilities:
     :meth:`BatchRenderer.render_tensor`; ``torch_devices`` enumerates accepted
     Torch device families or exact CUDA indices using the same spelling as
     the backend tensor contract, and ``stream_event_ownership`` names the
-    ordering policy, which is ``caller`` only. ``supports_cuda_graph`` declares
-    that both tensor operations can be captured and replayed.
+    ordering policy, which is ``caller`` only. The tensor profile follows the
+    shared rules of :mod:`unisim.tensor_profile`. ``supports_cuda_graph``
+    declares that both tensor operations can be captured and replayed.
 
     ``camera_axes`` enumerates the axis conventions the renderer honors,
     ``camera_chunking`` is ``none``, ``fixed`` (bounded scratch with a chunk
@@ -484,7 +386,7 @@ class RendererCapabilities:
     torch_devices: tuple[str, ...] = ()
     stream_event_ownership: str | None = None
     supports_cuda_graph: bool = False
-    camera_axes: tuple[str, ...] = ()
+    camera_axes: tuple[CameraAxes, ...] = ()
     camera_chunking: str = "none"
     min_depth: float = 0.0
 
@@ -499,42 +401,23 @@ class RendererCapabilities:
                 "supports_dynamic_geometry is reserved: the batch-render contract has no "
                 "runtime geometry transport; topology changes go through rebuild"
             )
-        if self.supports_tensor_pose_sync and not self.supports_pose_sync:
-            raise ValueError(
-                "supports_tensor_pose_sync requires supports_pose_sync; tensor "
-                "pose sync is a transport profile of the same pose lifecycle"
-            )
-        if self.supports_device_output and not (
-            self.supports_tensor_pose_sync and self.supports_tensor_render
-        ):
-            raise ValueError("supports_device_output requires the complete tensor render profile")
-        if bool(self.torch_devices) != self.supports_device_output:
-            raise ValueError(
-                "torch_devices must be declared if and only if device output is declared"
-            )
-        if self.stream_event_ownership not in (None, "caller"):
-            raise ValueError("renderer stream_event_ownership must be 'caller' or None")
-        if self.supports_device_output and self.stream_event_ownership is None:
-            raise ValueError("device output requires caller stream_event_ownership")
-        if self.supports_cuda_graph and not self.supports_device_output:
-            raise ValueError("supports_cuda_graph requires supports_device_output")
-        if len(set(self.torch_devices)) != len(self.torch_devices):
-            raise ValueError(f"batch renderer Torch devices must be unique: {self.torch_devices}")
-        for device in self.torch_devices:
-            family, separator, index = device.partition(":")
-            if family not in {"cpu", "cuda"} or (separator and not index.isdigit()):
-                raise ValueError(f"invalid batch renderer Torch device declaration: {device!r}")
+        require_plugin_tensor_profile(
+            "batch renderer",
+            pose_sync=self.supports_pose_sync,
+            tensor_pose_sync=self.supports_tensor_pose_sync,
+            operation_flag=self.supports_tensor_render,
+            profile="render",
+            device_output=self.supports_device_output,
+            torch_devices=self.torch_devices,
+            stream_event_ownership=self.stream_event_ownership,
+            cuda_graph=self.supports_cuda_graph,
+        )
         if isinstance(self.camera_axes, (str, bytes)) or not isinstance(self.camera_axes, Sequence):
             raise TypeError("renderer camera_axes must be a sequence of axis conventions")
-        axes: list[str] = []
-        for value in self.camera_axes:
-            try:
-                axes.append(CameraAxes(value).value)
-            except ValueError:
-                raise ValueError(f"unknown camera axes convention: {value!r}") from None
+        axes = tuple(_camera_convention(value) for value in self.camera_axes)
         if len(set(axes)) != len(axes):
             raise ValueError(f"renderer camera_axes must be unique: {self.camera_axes}")
-        object.__setattr__(self, "camera_axes", tuple(axes))
+        object.__setattr__(self, "camera_axes", axes)
         if self.camera_chunking not in ("none", "fixed", "adaptive"):
             raise ValueError(
                 "renderer camera_chunking must be 'none', 'fixed', or 'adaptive', "
@@ -578,11 +461,11 @@ def require_camera_support(
 ) -> None:
     """Fail closed when a camera uses an undeclared axis convention or filter."""
     for camera in cameras:
-        axes = CameraAxes(camera.axes).value
-        if axes not in capabilities.camera_axes:
+        if camera.axes not in capabilities.camera_axes:
             raise UnsupportedCapabilityError(
-                f"camera '{camera.name}' uses the {axes!r} axis convention, "
-                f"which is not declared by this renderer ({capabilities.camera_axes}); use "
+                f"camera '{camera.name}' uses the {camera.axes.value!r} axis convention, "
+                f"which is not declared by this renderer "
+                f"({tuple(axes.value for axes in capabilities.camera_axes)}); use "
                 "a renderer plugin that honors the convention"
             )
         if camera.has_filter and not capabilities.supports_camera_filter:
@@ -772,7 +655,7 @@ class BatchRenderer(abc.ABC):
             "renderer plugin with the tensor render profile"
         )
 
-    def update_pose_tensor(self, pose: RayPoseTensorView) -> None:
+    def update_pose_tensor(self, pose: PoseTensorView) -> None:
         """Alias one full-batch caller-owned Torch pose view without copying.
 
         The view must exactly match the layout bound by ``bind_pose_layout``,
@@ -903,41 +786,27 @@ class BatchRenderer(abc.ABC):
         return np.array(origins[rows], dtype=np.float64, copy=True)
 
 
-@dataclass(frozen=True, slots=True)
-class BatchRendererSpec:
-    """Declared package identity of one batch renderer plugin."""
-
-    name: str
-    package: str
-    status: str
-
-
 # ``spatialrt`` is the declared identity of the SpatialRT-backed renderer, a
 # separately distributed plugin package exposing
 # ``create_batch_renderer(num_envs=..., num_cameras=..., width=..., height=...,
 # **kwargs) -> BatchRenderer``. Its status is ``planned`` until that package is
 # released; the factory then dispatches it lazily and fails closed with an
 # actionable dependency diagnostic when the package or entry point is missing.
-BATCH_RENDERER_SPECS: tuple[BatchRendererSpec, ...] = (
-    BatchRendererSpec("spatialrt", "spatialrt", "planned"),
+BATCH_RENDERER_SPECS: tuple[PluginSpec, ...] = (
+    PluginSpec("spatialrt", "spatialrt", "planned"),
 )
 
 
-def batch_renderer_spec(name: str) -> BatchRendererSpec:
+def batch_renderer_spec(name: str) -> PluginSpec:
     """Return one declared batch renderer identity or raise a stable ``KeyError``."""
-    for spec in BATCH_RENDERER_SPECS:
-        if spec.name == name:
-            return spec
-    raise KeyError(f"unknown UniSim batch renderer: {name!r}")
+    return find_plugin_spec(BATCH_RENDERER_SPECS, "batch renderer", name)
 
 
 __all__ = [
     "BATCH_RENDERER_SPECS",
     "BatchRenderer",
-    "BatchRendererSpec",
     "CameraAxes",
     "CameraSpec",
-    "RenderGeomType",
     "RenderOutputSpec",
     "RenderResult",
     "RenderSceneDescription",

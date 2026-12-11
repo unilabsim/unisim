@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import fields
 
 import numpy as np
@@ -9,15 +10,16 @@ import pytest
 
 from unisim import (
     BackendError,
+    BatchRenderer,
     CameraAxes,
     CameraSpec,
     FakeBatchRenderer,
-    RayMeshDescription,
-    RaySiteFrameDescription,
+    GeomType,
+    MeshDescription,
     RendererCapabilities,
-    RenderGeomType,
     RenderResult,
     RenderSceneDescription,
+    SiteFrameDescription,
     UnsupportedCapabilityError,
     assert_batch_renderer_conformance,
     camera_axes_vectors,
@@ -42,7 +44,7 @@ def _slab_scene(
     """A wide thin slab, owned by one dynamic body, over an infinite blue ground."""
     return RenderSceneDescription(
         body_names=("slab",),
-        geom_types=(RenderGeomType.PLANE, RenderGeomType.BOX),
+        geom_types=(GeomType.PLANE, GeomType.BOX),
         geom_sizes=np.array([[0.0, 0.0, 0.0], [5.0, 5.0, 0.1]]),
         geom_local_pos=np.zeros((2, 3)),
         geom_local_quat=np.tile(IDENTITY, (2, 1)),
@@ -60,7 +62,7 @@ def _robot_scene() -> RenderSceneDescription:
     """
     return RenderSceneDescription(
         body_names=("robot", "lid"),
-        geom_types=(RenderGeomType.PLANE, RenderGeomType.BOX, RenderGeomType.BOX),
+        geom_types=(GeomType.PLANE, GeomType.BOX, GeomType.BOX),
         geom_sizes=np.array([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5], [0.5, 0.5, 0.1]]),
         geom_local_pos=np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.5], [0.0, 0.0, 1.1]]),
         geom_local_quat=np.tile(IDENTITY, (3, 1)),
@@ -77,7 +79,7 @@ def _mesh_scene() -> RenderSceneDescription:
     """A dynamic body carrying one horizontal unit square at ``z = 0.5``."""
     return RenderSceneDescription(
         body_names=("square",),
-        geom_types=(RenderGeomType.MESH,),
+        geom_types=(GeomType.MESH,),
         geom_sizes=np.zeros((1, 3)),
         geom_local_pos=np.zeros((1, 3)),
         geom_local_quat=np.array([IDENTITY]),
@@ -85,7 +87,7 @@ def _mesh_scene() -> RenderSceneDescription:
         geom_colors=np.array([(1.0, 0.0, 0.0, 1.0)], dtype=np.float32),
         geom_names=("square",),
         meshes=(
-            RayMeshDescription(
+            MeshDescription(
                 "mesh:square",
                 np.array(
                     [[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [-0.5, 0.5, 0.5], [0.5, 0.5, 0.5]],
@@ -103,7 +105,7 @@ def _static_scene() -> RenderSceneDescription:
     """A static box whose top is at ``z = 0.6`` over an infinite ground."""
     return RenderSceneDescription(
         body_names=(),
-        geom_types=(RenderGeomType.PLANE, RenderGeomType.BOX),
+        geom_types=(GeomType.PLANE, GeomType.BOX),
         geom_sizes=np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 0.1]]),
         geom_local_pos=np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.5]]),
         geom_local_quat=np.tile(IDENTITY, (2, 1)),
@@ -159,15 +161,58 @@ def _identity_quats(rows: int, bodies: int) -> np.ndarray:
     return np.tile(IDENTITY, (rows, bodies, 1))
 
 
-class _StaticRenderer(FakeBatchRenderer):
-    """The reference renderer restricted to a static primitive scene."""
+class _RestrictedRenderer(BatchRenderer):
+    """A minimal contract renderer that declares a static primitive scene only.
+
+    It implements the abstract lifecycle and nothing else, so every optional
+    operation it is asked for is the fail-closed default of the contract.
+    """
+
+    renderer_type = "restricted"
 
     _render_capabilities = RendererCapabilities(
         supports_host_readback=True,
         supports_primitives=True,
         supports_plane=True,
-        camera_axes=("opengl",),
+        camera_axes=(CameraAxes.OPENGL,),
     )
+
+    def __init__(self, num_envs: int = 2, num_cameras: int = 1) -> None:
+        self._shape = (num_envs, num_cameras, SIZE, SIZE)
+        self._cameras: tuple[CameraSpec, ...] | None = None
+
+    @property
+    def num_envs(self) -> int:
+        return self._shape[0]
+
+    @property
+    def num_cameras(self) -> int:
+        return self._shape[1]
+
+    @property
+    def width(self) -> int:
+        return SIZE
+
+    @property
+    def height(self) -> int:
+        return SIZE
+
+    def materialize(self, scene: RenderSceneDescription) -> None:
+        self._require_scene_support(scene)
+
+    def bind_cameras(self, cameras: Sequence[CameraSpec]) -> None:
+        self._cameras = self._check_camera_binding(cameras)
+
+    def render(
+        self,
+        env_ids: Sequence[int] | np.ndarray | None = None,
+        env_origins: np.ndarray | None = None,
+    ) -> RenderResult:
+        rows = self._resolve_selected_rows(env_ids).size
+        return RenderResult(rgbd=np.zeros((rows, self.num_cameras, SIZE, SIZE, 4), np.float32))
+
+    def close(self) -> None:
+        self._cameras = None
 
 
 class TestRenderSceneDescription:
@@ -183,7 +228,7 @@ class TestRenderSceneDescription:
             geom_colors=np.array([[1.0, 0.5, 0.0, 1.0]], dtype=np.float64),
         )
         assert scene.num_bodies == 1 and scene.num_geoms == 1 and scene.num_meshes == 0
-        assert scene.geom_types == (RenderGeomType.SPHERE,)
+        assert scene.geom_types == (GeomType.SPHERE,)
         assert scene.geom_names == ("geom_0",)
         assert scene.geom_tags == ((),)
         assert scene.geom_mesh_ids.tolist() == [-1]
@@ -342,11 +387,11 @@ class TestCameraSpec:
             _camera(**overrides)
 
     def test_site_mount_must_belong_to_the_mount_body(self) -> None:
-        site = RaySiteFrameDescription("cam_site", "torso", [0.0, 0.0, 0.1], IDENTITY)
+        site = SiteFrameDescription("cam_site", "torso", [0.0, 0.0, 0.1], IDENTITY)
         assert _camera(mount_body="torso", mount_site=site).mount_site is site
         with pytest.raises(ValueError, match="must belong to mount_body"):
             _camera(mount_body="head", mount_site=site)
-        with pytest.raises(TypeError, match="RaySiteFrameDescription"):
+        with pytest.raises(TypeError, match="SiteFrameDescription"):
             _camera(mount_body="torso", mount_site="cam_site")
 
     @pytest.mark.parametrize(
@@ -548,7 +593,7 @@ class TestFakeBatchRenderer:
         )
 
     def test_site_mount_composes_into_the_body_frame(self) -> None:
-        site = RaySiteFrameDescription("cam_site", "robot", [0.0, -3.0, 0.5], IDENTITY)
+        site = SiteFrameDescription("cam_site", "robot", [0.0, -3.0, 0.5], IDENTITY)
         via_site = _camera(
             "site",
             offset_pos=[0.0, 0.0, 0.0],
@@ -672,8 +717,8 @@ class TestFakeBatchRenderer:
         renderer.bind_cameras((_camera(),))
         np.testing.assert_allclose(renderer.render().depth, 1.9, atol=1e-9)
 
-    def test_restricted_renderer_fails_closed_on_every_undeclared_request(self) -> None:
-        renderer = _StaticRenderer(2, 1, SIZE, SIZE)
+    def test_contract_defaults_fail_closed_on_every_undeclared_request(self) -> None:
+        renderer = _RestrictedRenderer(2, 1)
         capabilities = renderer.get_render_capabilities()
         assert not capabilities.supports_dynamic_bodies and not capabilities.supports_rebuild
         with pytest.raises(UnsupportedCapabilityError, match="dynamic bodies"):
@@ -682,7 +727,7 @@ class TestFakeBatchRenderer:
             renderer.materialize(_mesh_scene())
         renderer.materialize(_static_scene())
         with pytest.raises(UnsupportedCapabilityError, match="supports_pose_sync"):
-            renderer.update_pose(np.zeros((2, 1, 3)), _identity_quats(2, 1))
+            renderer.update_pose(np.zeros((2, 0, 3)), _identity_quats(2, 0))
         with pytest.raises(UnsupportedCapabilityError, match="supports_tensor_pose_sync"):
             renderer.bind_pose_layout(())
         with pytest.raises(UnsupportedCapabilityError, match="tensor rendering"):
@@ -691,6 +736,14 @@ class TestFakeBatchRenderer:
             renderer.rebuild(_static_scene())
         with pytest.raises(UnsupportedCapabilityError, match="per-camera filters"):
             renderer.bind_cameras((_camera(hidden_geom_names=("box",)),))
+        with pytest.raises(UnsupportedCapabilityError, match="axis convention"):
+            renderer.bind_cameras((_camera(axes="ros"),))
+        renderer.bind_cameras((_camera(),))
+        assert renderer.render().rgbd.shape == (2, 1, SIZE, SIZE, 4)
+
+    def test_reference_renderer_needs_no_pose_sync_for_a_static_scene(self) -> None:
+        renderer = FakeBatchRenderer(1, 1, SIZE, SIZE)
+        renderer.materialize(_static_scene())
         renderer.bind_cameras((_camera(),))
         depth = renderer.render().depth[0, 0]
         np.testing.assert_allclose(depth[1:-1, 1:-1], 1.4, atol=1e-9)

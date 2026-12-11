@@ -15,8 +15,8 @@ from unisim import (  # noqa: E402
     BackendError,
     CameraSpec,
     FakeBatchRenderer,
-    RayPoseTensorView,
-    RenderGeomType,
+    GeomType,
+    PoseTensorView,
     RenderSceneDescription,
     assert_batch_renderer_conformance,
 )
@@ -30,7 +30,7 @@ def _scene() -> RenderSceneDescription:
     """A slab, a post standing off-center on the slab's body, and a ground."""
     return RenderSceneDescription(
         body_names=("slab", "post"),
-        geom_types=(RenderGeomType.PLANE, RenderGeomType.BOX, RenderGeomType.BOX),
+        geom_types=(GeomType.PLANE, GeomType.BOX, GeomType.BOX),
         geom_sizes=np.array([[0.0, 0.0, 0.0], [5.0, 5.0, 0.1], [0.1, 0.1, 0.5]]),
         geom_local_pos=np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.5]]),
         geom_local_quat=np.tile(IDENTITY, (3, 1)),
@@ -56,14 +56,14 @@ def _camera(name: str = "cam", **overrides: object) -> CameraSpec:
     return CameraSpec(**values)  # type: ignore[arg-type]
 
 
-def _pose(heights: np.ndarray) -> RayPoseTensorView:
+def _pose(heights: np.ndarray) -> PoseTensorView:
     """A pose view with every body translated along z by ``heights`` per row."""
     num_envs = len(heights)
     pos_w = torch.zeros((num_envs, 2, 3), dtype=torch.float32)
     quat_w = torch.zeros((num_envs, 2, 4), dtype=torch.float32)
     pos_w[..., 2] = torch.as_tensor(heights, dtype=torch.float32)[:, None]
     quat_w[..., 0] = 1.0
-    return RayPoseTensorView(body_names=("slab", "post"), pos_w=pos_w, quat_w=quat_w)
+    return PoseTensorView(body_names=("slab", "post"), pos_w=pos_w, quat_w=quat_w)
 
 
 def _center_depth(result: object) -> np.ndarray:
@@ -119,7 +119,7 @@ def test_tensor_output_is_persistent_float16_and_matches_the_host_path() -> None
 def test_env_origins_and_pose_views_are_validated() -> None:
     renderer = _bound(2, 1)
     origins = torch.tensor([[4.0, 0.0, 0.0], [-2.0, 1.0, 0.0]])
-    with pytest.raises(TypeError, match="torch.Tensor or None"):
+    with pytest.raises(TypeError, match="env_origins must be a torch.Tensor"):
         renderer.render_tensor(origins.numpy())
     with pytest.raises(TypeError, match="dtype float32"):
         renderer.render_tensor(origins.double())
@@ -127,7 +127,7 @@ def test_env_origins_and_pose_views_are_validated() -> None:
         renderer.render_tensor(origins.t().contiguous().t())
     with pytest.raises(ValueError, match=r"must have shape \(2, 3\)"):
         renderer.render_tensor(origins[:1])
-    with pytest.raises(TypeError, match="torch.Tensor or None"):
+    with pytest.raises(TypeError, match="env_ids must be a torch.Tensor"):
         renderer.render_tensor(env_ids=np.array([0]))
     with pytest.raises(TypeError, match="1-D int64"):
         renderer.render_tensor(env_ids=torch.tensor([0.0]))
@@ -139,26 +139,26 @@ def test_env_origins_and_pose_views_are_validated() -> None:
     )
 
     pose = _pose(np.array([0.0, 0.0]))
-    with pytest.raises(TypeError, match="RayPoseTensorView"):
+    with pytest.raises(TypeError, match="PoseTensorView"):
         renderer.update_pose_tensor(pose.pos_w)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="does not match bound layout"):
-        renderer.update_pose_tensor(RayPoseTensorView(("post", "slab"), pose.pos_w, pose.quat_w))
-    with pytest.raises(TypeError, match="render pos_w must have dtype float32"):
+        renderer.update_pose_tensor(PoseTensorView(("post", "slab"), pose.pos_w, pose.quat_w))
+    with pytest.raises(TypeError, match="pos_w must have dtype float32"):
         renderer.update_pose_tensor(
-            RayPoseTensorView(("slab", "post"), pose.pos_w.double(), pose.quat_w)
+            PoseTensorView(("slab", "post"), pose.pos_w.double(), pose.quat_w)
         )
     with pytest.raises(ValueError, match=r"must have shape \(2, 2, 3\)"):
         renderer.update_pose_tensor(
-            RayPoseTensorView(("slab", "post"), pose.pos_w[:1], pose.quat_w[:1])
+            PoseTensorView(("slab", "post"), pose.pos_w[:1], pose.quat_w[:1])
         )
     with pytest.raises(ValueError, match="innermost stride 1"):
         strided_pos = torch.zeros((2, 2, 6), dtype=torch.float32)[:, :, ::2]
         renderer.update_pose_tensor(
-            RayPoseTensorView(("slab", "post"), strided_pos, pose.quat_w)
+            PoseTensorView(("slab", "post"), strided_pos, pose.quat_w)
         )
     with pytest.raises(ValueError, match="positive strides"):
         expanded = pose.pos_w[:, :1].expand(-1, 2, -1)
-        renderer.update_pose_tensor(RayPoseTensorView(("slab", "post"), expanded, pose.quat_w))
+        renderer.update_pose_tensor(PoseTensorView(("slab", "post"), expanded, pose.quat_w))
 
 
 def test_packed_column_pose_views_are_accepted_without_materialization() -> None:
@@ -170,17 +170,24 @@ def test_packed_column_pose_views_are_accepted_without_materialization() -> None
     pos_w = packet[:, 0:6].reshape(2, 2, 3)
     quat_w = packet[:, 6:14].reshape(2, 2, 4)
     assert pos_w.data_ptr() == packet.data_ptr() and not pos_w.is_contiguous()
-    view = RayPoseTensorView(("slab", "post"), pos_w, quat_w)
+    view = PoseTensorView(("slab", "post"), pos_w, quat_w)
     renderer.update_pose_tensor(view)
+    assert renderer._tensor_pos is pos_w and renderer._tensor_quat is quat_w
     np.testing.assert_allclose(
         _center_depth(renderer.render_tensor())[:, 0], [1.9, 1.9], atol=2e-3
     )
-    # New poses written into the caller's packet are picked up by the next update.
+    # The bound view stays the pose source until the next tensor update or
+    # close: an in-place write into the caller's packet needs no second
+    # update, and the host and tensor read paths see the same poses.
     packet[1, 2] = 1.0
-    renderer.update_pose_tensor(view)
     np.testing.assert_allclose(
         _center_depth(renderer.render_tensor())[:, 0], [1.9, 0.9], atol=2e-3
     )
+    np.testing.assert_allclose(
+        renderer.render().depth[..., CENTER[0], CENTER[1]], [[1.9], [0.9]], atol=2e-3
+    )
+    renderer.close()
+    assert renderer._tensor_pos is None and renderer._tensor_quat is None
 
 
 def test_layout_binding_and_rebuild_invalidate_tensor_state() -> None:

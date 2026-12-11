@@ -17,7 +17,6 @@ from mjbatch._bindings import Batch as _RawMjBatch
 from mjbatch.variants import VariantPack
 
 from unisim.backend.model_index import CompiledModelIndex
-from unisim.batch_render import CameraSpec, RenderSceneDescription
 from unisim.capabilities import CapabilityReport, SupportLevel
 from unisim.dr._host import interval_payload_to_host, reset_payload_to_host_dict
 from unisim.dr.types import (
@@ -117,11 +116,9 @@ from ..ray_scene import (
     ray_site_frames_from_mujoco_model,
 )
 from ..render_scene import (
-    pin_render_sizes,
-    render_cameras_from_mujoco_model,
-    render_scene_from_mujoco_model,
+    RenderProjection,
+    require_canonical_render_scene,
     require_pinned_render_sizes,
-    resizable_render_geoms,
 )
 from ..reset_impact import bind_reset_impacts
 from ..root_servo import resolve_floating_root_servo_layout
@@ -679,7 +676,7 @@ def _build_mujoco_scene_context(scene: SceneCfg) -> _MuJoCoSceneContext:
     )
 
 
-class MuJoCoBackend(SimBackend):
+class MuJoCoBackend(RenderProjection, SimBackend):
     """MuJoCo backend implementation.
 
     The native batch executor is ``mjbatch.Batch`` (unilabsim fork). Canonical
@@ -697,9 +694,6 @@ class MuJoCoBackend(SimBackend):
     """
 
     _fixed_variant_build: _FixedVariantBuild | None = None
-    # ``(name, physics geom id, authored size)`` of the rendered geoms whose
-    # physics size a projected render scene has pinned.
-    _render_pinned_sizes: tuple[tuple[str, int, np.ndarray], ...] | None = None
     _floating_root_servos: dict[str, FloatingRootServo] = {}
     _native_floating_root_servos: dict[str, mjbatch.FloatingRootServo] = {}
 
@@ -1449,73 +1443,25 @@ class MuJoCoBackend(SimBackend):
         self._require_entity_healthy()
         return ray_site_frames_from_mujoco_model(self._model, site_names)
 
-    def _require_canonical_render_scene(self) -> None:
-        """Fail closed when one scene cannot describe every environment."""
-        if self._fixed_variant_build is not None:
-            raise NotImplementedError(
-                "render projection does not support per-environment fixed variants; the "
-                "canonical render scene is one scene shared by every environment"
-            )
-        if self.terrain_origins is not None:
-            raise NotImplementedError(
-                "render projection does not support generated terrain; environments sit on "
-                "different sub-terrains of one heightfield"
-            )
-
-    def get_render_scene_description(
-        self,
-        *,
-        visual_groups: Sequence[int] = (0, 1, 2),
-        textures: str = "reject",
-    ) -> RenderSceneDescription:
-        """Return the detached canonical visual scene of the playback model."""
+    def _require_render_projection(self) -> None:
         self._require_entity_healthy()
-        self._require_canonical_render_scene()
-        scene = render_scene_from_mujoco_model(
-            self.get_playback_model(),
-            physics_model=self._model,
-            visual_groups=visual_groups,
-            textures=textures,
+        require_canonical_render_scene(
+            fixed_variants=self._fixed_variant_build is not None,
+            generated_terrain=self.terrain_origins is not None,
         )
-        self._pin_render_geom_sizes(scene)
-        return scene
 
-    def _pin_render_geom_sizes(self, scene: RenderSceneDescription) -> None:
-        """Freeze the sizes of the rendered geoms that physics can resize.
+    def _visual_model(self):
+        """Return the playback model, which carries the visual geometry."""
+        return self.get_playback_model()
 
-        A projected scene is static. Resizing a geom that is both rendered and
-        simulated would change physics without changing the render, so the
-        ``geom_size`` reset term is withdrawn while this backend renders. A size
-        that reset randomization changed before the projection fails closed.
-        """
-        names, sizes = resizable_render_geoms(self.get_playback_model(), scene)
+    def _physics_model(self):
+        return self._model
+
+    def _current_geom_sizes(self) -> np.ndarray:
         pool = self._pool
-        current = (
-            np.asarray(pool.expand("geom_size"), dtype=np.float64)
-            if pool is not None
-            else np.asarray(self._model.geom_size, dtype=np.float64)[None]
-        )
-        self._render_pinned_sizes = pin_render_sizes(self._model, current, names, sizes)
-
-    def get_render_cameras(
-        self,
-        camera_names: Sequence[str],
-        *,
-        width: int,
-        height: int,
-        far: float = 50.0,
-    ) -> tuple[CameraSpec, ...]:
-        """Return detached public specs for named fixed playback cameras."""
-        self._require_entity_healthy()
-        self._require_canonical_render_scene()
-        return render_cameras_from_mujoco_model(
-            self.get_playback_model(),
-            camera_names,
-            width=width,
-            height=height,
-            far=far,
-            physics_model=self._model,
-        )
+        if pool is not None:
+            return np.asarray(pool.expand("geom_size"), dtype=np.float64)
+        return np.asarray(self._model.geom_size, dtype=np.float64)[None]
 
     def get_entity_names(self) -> tuple[str, ...]:
         return tuple(entity.name for entity in self.get_scene_layout().entities)

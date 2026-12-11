@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .contract import BackendError
+from .errors import BackendError
 
 
 class OptionalDependencyError(BackendError, ImportError):

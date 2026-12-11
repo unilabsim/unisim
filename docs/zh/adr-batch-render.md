@@ -20,7 +20,15 @@ ray-query 插件契约已经确立了这项工作所需的生命周期：固定�
 
 MuJoCo family 后端在冷路径从 playback model 投影场景，并在一个场景无法描述所有环境时 fail closed，因此逐环境 fixed variant 与生成地形会被拒绝。视觉 domain randomization 不受支持，并在它会影响像素之处予以强制执行：`geom_size` 是唯一会改变渲染几何的 reset term，因此后端固定同时被渲染并被仿真的 geom 的原始尺寸，而纯碰撞 geom 仍可随机化。
 
-mesh asset 复用 `RayMeshDescription`，而不引入第二种 mesh 类型。对带 ray 前缀的位姿与 mesh 类型的中立重命名推迟到 UniLab 消费切片，由它迁移现有消费者。
+mesh asset 就是共享的 `MeshDescription`；本契约不引入第二种 mesh 类型。
+
+### 共享核心与中立命名，直接切换、不留别名
+
+batch-render 契约建立在 ray-query 契约之上，而不是复制它。两条契约共同消费的 descriptor——几何类型、mesh asset、pose tensor view 与 site 坐标系——以中立名称（`GeomType`、`geom_type`、`MeshDescription`、`PoseTensorView`、`SiteFrameDescription`）位于 `unisim.descriptors`；两个场景描述的表校验是同一份实现；tensor profile 规则与 Torch 设备标签文法是 `unisim.tensor_profile` 中的同一份实现；插件清单记录与分发是 `unisim.plugin_dispatch` 中的同一份实现；两个参考实现在 `unisim.fake_tensor` 中共享同一个位姿来源；两个 MuJoCo family 投影通过 `unisim.backend.mujoco_projection` 读取 model。
+
+这次重命名是不留别名的直接切换，正如移除策略在发布边界所允许的那样：别名会让一个类型拥有两个名称，并把迁移分散到每个消费者方便的时候，而不是收敛到一次发布。UniLab 在采纳本版本的发布中迁移这两个被重命名类型的消费者。
+
+复制 MuJoCo 投影有过切实的代价：ray-collision 投影用扁平区间去切编译后的面表，无法投影含多个 mesh asset 的 model，而 render 投影读取同一张表是正确的。一份读取器消除了这一类分歧。
 
 ### 相机在冷路径绑定
 
@@ -40,7 +48,7 @@ tensor profile 沿用 ray tensor 生命周期。`update_pose_tensor()` alias 一
 
 消费者无需引擎 model 即可基于公开 descriptor 绑定批量渲染器，插件作者则获得一项以解析真值比较深度与表面身份的一致性检查。单一 canonical 场景使首个阶段保持诚实：任何逐环境的内容都会 fail closed，而不是渲染原始几何。
 
-这份契约刻意保持狭窄。带纹理的基于物理的材质、超出 alpha 通道的透明度、形变、逐环境 variant 以及运行时几何传输仍不在范围内。参考渲染器运行在 CPU 上，其 RGB 着色仅作示意，因此性能、CUDA Graph capture 与视觉保真度是 SpatialRT 插件的验收项，而不是本契约的验收项。UniLab 拥有 read-plan 与 observation 消费者，以及带 ray 前缀类型名称的迁移。
+这份契约刻意保持狭窄。带纹理的基于物理的材质、超出 alpha 通道的透明度、形变、逐环境 variant 以及运行时几何传输仍不在范围内。参考渲染器运行在 CPU 上，其 RGB 着色仅作示意，因此性能、CUDA Graph capture 与视觉保真度是 SpatialRT 插件的验收项，而不是本契约的验收项。UniLab 拥有 read-plan 与 observation 消费者。
 
 ## 相关决策
 

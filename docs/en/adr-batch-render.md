@@ -20,7 +20,15 @@ The ray-query plugin contract already established the lifecycle this work needs:
 
 MuJoCo-family backends project the scene from the playback model on the cold path and fail closed when one scene cannot describe every environment, so per-environment fixed variants and generated terrain are rejected. Visual domain randomization is unsupported and enforced where it changes a pixel: `geom_size` is the only reset term that changes rendered geometry, so the backend pins the authored sizes of the geoms that are both rendered and simulated and leaves collision-only geoms randomizable.
 
-Mesh assets reuse `RayMeshDescription` instead of introducing a second mesh type. The neutral rename of the ray-prefixed pose and mesh types is deferred to the UniLab consumer slice, which migrates the existing consumers.
+Mesh assets are the shared `MeshDescription`; the contract introduces no second mesh type.
+
+### Shared cores and neutral names, cut without aliases
+
+The batch-render contract is built on the ray-query contract instead of copying it. The descriptors both contracts consume — the geometry kinds, the mesh asset, the pose tensor view, and the site frame — live in `unisim.descriptors` under neutral names (`GeomType`, `geom_type`, `MeshDescription`, `PoseTensorView`, `SiteFrameDescription`), the table validation of both scene descriptions is one implementation, the tensor-profile rules and the Torch device-label grammar are one implementation in `unisim.tensor_profile`, the plugin manifest record and dispatch are one implementation in `unisim.plugin_dispatch`, both reference implementations share one pose source in `unisim.fake_tensor`, and both MuJoCo-family projections read a model through `unisim.backend.mujoco_projection`.
+
+The rename is a hard cut without aliases, as the removal policy allows at a release boundary: an alias would leave two names for one type and move the migration to every consumer's convenience instead of one release. UniLab migrates its consumers of the two renamed types in the release that adopts this version.
+
+Duplicating the MuJoCo projection had a concrete cost. The ray-collision projection sliced the compiled face table with a flat range and could not project a model with more than one mesh asset, while the render projection read the same table correctly. One reader removes that class of divergence.
 
 ### Cameras are bound on the cold path
 
@@ -40,7 +48,7 @@ The tensor profile follows the ray tensor lifecycle. `update_pose_tensor()` alia
 
 Consumers can bind a batch renderer from public descriptors without an engine model, and plugin authors get a conformance check that compares depth and surface identity against analytic ground truth. A single canonical scene keeps the first revision honest: anything per-environment fails closed instead of rendering authored geometry.
 
-The contract is deliberately narrow. Textured and physically based materials, transparency beyond an alpha channel, deformation, per-environment variants, and runtime geometry transport remain out of scope. The reference renderer runs on the CPU and its RGB shading is illustrative only, so performance, CUDA Graph capture, and visual fidelity are acceptance items of the SpatialRT plugin and not of this contract. UniLab owns the read-plan and observation consumer and the migration of the ray-prefixed type names.
+The contract is deliberately narrow. Textured and physically based materials, transparency beyond an alpha channel, deformation, per-environment variants, and runtime geometry transport remain out of scope. The reference renderer runs on the CPU and its RGB shading is illustrative only, so performance, CUDA Graph capture, and visual fidelity are acceptance items of the SpatialRT plugin and not of this contract. UniLab owns the read-plan and observation consumer.
 
 ## Related decisions
 

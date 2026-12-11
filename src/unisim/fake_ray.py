@@ -14,14 +14,14 @@ from typing import Any
 
 import numpy as np
 
+from .descriptors import GeomType
 from .entity_state import inverse_rotate_vector, rotate_vector
 from .errors import BackendError, UnsupportedCapabilityError
+from .fake_tensor import FakePoseSource, tensor_rows, validated_cpu_tensor
 from .ray_query import (
     RayCaster,
     RayCasterCapabilities,
     RayCollisionDescription,
-    RayGeomType,
-    RayPoseTensorView,
     RaySceneDescription,
     RayTraceFilter,
     RayTraceOutputs,
@@ -33,11 +33,11 @@ _EPS = 1e-12
 _TensorResultKey = tuple[int, bool, bool, bool, bool]
 
 _POSITIVE_SIZE_DIMS = {
-    RayGeomType.SPHERE: (0,),
-    RayGeomType.BOX: (0, 1, 2),
-    RayGeomType.CYLINDER: (0, 1),
-    RayGeomType.CAPSULE: (0, 1),
-    RayGeomType.ELLIPSOID: (0, 1, 2),
+    GeomType.SPHERE: (0,),
+    GeomType.BOX: (0, 1, 2),
+    GeomType.CYLINDER: (0, 1),
+    GeomType.CAPSULE: (0, 1),
+    GeomType.ELLIPSOID: (0, 1, 2),
 }
 
 
@@ -259,114 +259,24 @@ def _intersect_mesh(
 
 
 _INTERSECT_FNS = {
-    RayGeomType.PLANE: _intersect_plane,
-    RayGeomType.SPHERE: _intersect_sphere,
-    RayGeomType.BOX: _intersect_box,
-    RayGeomType.CYLINDER: _intersect_cylinder,
-    RayGeomType.CAPSULE: _intersect_capsule,
-    RayGeomType.ELLIPSOID: _intersect_ellipsoid,
+    GeomType.PLANE: _intersect_plane,
+    GeomType.SPHERE: _intersect_sphere,
+    GeomType.BOX: _intersect_box,
+    GeomType.CYLINDER: _intersect_cylinder,
+    GeomType.CAPSULE: _intersect_capsule,
+    GeomType.ELLIPSOID: _intersect_ellipsoid,
 }
 
 
-def _validated_cpu_tensor(
-    value: Any,
-    name: str,
-    torch: Any,
-    *,
-    expected_shape: tuple[int, ...],
-    allow_packed_strides: bool = False,
-    label: str = "ray tensor",
-) -> Any:
-    """Validate the type, device, dtype, shape, and storage of one CPU input tensor."""
-    if not isinstance(value, torch.Tensor):
-        raise TypeError(f"{label} {name} must be a torch.Tensor")
-    if value.device.type != "cpu":
-        raise ValueError(f"{label} {name} must live on cpu, got {value.device}")
-    if value.dtype != torch.float32:
-        raise TypeError(f"{label} {name} must have dtype float32")
-    if not allow_packed_strides and not bool(value.is_contiguous()):
-        raise ValueError(
-            f"{label} {name} must be contiguous; caller materialization required"
-        )
-    if tuple(value.shape) != expected_shape:
-        raise ValueError(
-            f"{label} {name} must have shape {expected_shape}, got {tuple(value.shape)}"
-        )
-    return value
-
-
-def _validate_pose_storage(value: Any, name: str, label: str) -> None:
-    """Accept packed-strided columns while rejecting unsafe/unsupported storage."""
-
-    strides = tuple(int(stride) for stride in value.stride())
-    shape = tuple(int(size) for size in value.shape)
-    if (
-        not strides
-        or min(strides) != 1
-        or strides[-1] != 1
-        or any(stride < 0 for stride in strides)
-    ):
-        raise ValueError(
-            f"{label} {name} must have positive strides with innermost stride 1; "
-            f"got {strides}"
-        )
-
-    # Positive strides do not imply non-overlap. A strided view is safe when
-    # each axis owns a disjoint interval; sorted strides give a simple,
-    # conservative test that accepts packet-column reshapes and rejects
-    # transposes/expansions without materializing a copy.
-    intervals = sorted(
-        (stride, stride * extent)
-        for extent, stride in zip(shape, strides)
-        if extent > 1 and stride > 0
-    )
-    previous_start = -1
-    previous_stop = 1
-    for start, stop in intervals:
-        if start == previous_start:
-            raise ValueError(
-                f"{label} {name} has unsupported overlapping strides "
-                f"{strides} for shape {shape}"
-            )
-        if start < previous_stop:
-            raise ValueError(
-                f"{label} {name} has unsupported overlapping strides "
-                f"{strides} for shape {shape}"
-            )
-        previous_start = start
-        previous_stop = stop
-
-
-def _validated_pose_tensor(
-    value: Any,
-    name: str,
-    torch: Any,
-    *,
-    expected_shape: tuple[int, ...],
-    label: str = "ray tensor",
-) -> Any:
-    """Validate one pose source while allowing packed-strided packet views."""
-
-    value = _validated_cpu_tensor(
-        value,
-        name,
-        torch,
-        expected_shape=expected_shape,
-        allow_packed_strides=True,
-        label=label,
-    )
-    _validate_pose_storage(value, name, f"{label} pose")
-    return value
-
-
-class FakeRayCaster(RayCaster):
+class FakeRayCaster(FakePoseSource, RayCaster):
     """A dependency-free analytic ray caster with deterministic results.
 
     Distances, hit flags, and the optional outputs are exact analytic
     intersections computed in float64. The caster declares host readback,
     pose sync, per-environment rays, static filtering, minimum distance, CPU
     tensor transport, and every optional output on both profiles. Mesh geoms
-    require a public :class:`RayCollisionDescription` companion.
+    require a public :class:`RayCollisionDescription` companion. Body poses
+    come from the shared :class:`~unisim.fake_tensor.FakePoseSource`.
     """
 
     caster_type = "fake"
@@ -406,12 +316,11 @@ class FakeRayCaster(RayCaster):
         self._scene: RaySceneDescription | None = None
         self._collision: RayCollisionDescription | None = collision
         self._filter_masks: dict[RayTraceFilter, np.ndarray] = {}
-        self._tensor_layout: tuple[str, ...] | None = None
-        self._tensor_pos: Any | None = None
-        self._tensor_quat: Any | None = None
         self._tensor_results: dict[_TensorResultKey, RayTraceTensorResult] = {}
-        self._body_pos = np.zeros((0, 0, 3), dtype=np.float64)
-        self._body_quat = np.zeros((0, 0, 4), dtype=np.float64)
+        self._pose_body_names: tuple[str, ...] = ()
+        self._body_pos = np.zeros((num_envs, 0, 3), dtype=np.float64)
+        self._body_quat = np.zeros((num_envs, 0, 4), dtype=np.float64)
+        self._release_pose_source()
         self._closed = False
 
     @property
@@ -428,7 +337,7 @@ class FakeRayCaster(RayCaster):
             raise BackendError("fake ray caster is already materialized")
         if not isinstance(scene, RaySceneDescription):
             raise TypeError("scene must be a RaySceneDescription")
-        if RayGeomType.MESH in scene.geom_types:
+        if GeomType.MESH in scene.geom_types:
             if self._collision is None:
                 raise UnsupportedCapabilityError(
                     "fake ray caster mesh support requires a RayCollisionDescription"
@@ -443,8 +352,7 @@ class FakeRayCaster(RayCaster):
                 "ray collision descriptor does not match the bound scene; "
                 "materialize collision.scene"
             )
-        for raw_type, size in zip(scene.geom_types, scene.geom_sizes):
-            geom_type = RayGeomType(raw_type)
+        for geom_type, size in zip(scene.geom_types, scene.geom_sizes, strict=True):
             required = _POSITIVE_SIZE_DIMS.get(geom_type, ())
             if any(float(size[dim]) <= 0.0 for dim in required):
                 raise ValueError(
@@ -454,69 +362,7 @@ class FakeRayCaster(RayCaster):
         self._scene = scene
         if self._collision is None:
             self._collision = RayCollisionDescription(scene=scene)
-        self._body_pos = np.zeros((self._num_envs, scene.num_bodies, 3), dtype=np.float64)
-        self._body_quat = np.zeros((self._num_envs, scene.num_bodies, 4), dtype=np.float64)
-        self._body_quat[..., 0] = 1.0
-
-    def update_pose(
-        self,
-        body_pos: np.ndarray,
-        body_quat: np.ndarray,
-        env_ids: Sequence[int] | np.ndarray | None = None,
-    ) -> None:
-        self._require_open()
-        scene = self._require_materialized()
-        rows = self._resolve_selected_rows(env_ids)
-        pos = np.asarray(body_pos, dtype=np.float64)
-        quat = np.asarray(body_quat, dtype=np.float64)
-        for name, value in (("body_pos", pos), ("body_quat", quat)):
-            expected = (rows.size, scene.num_bodies, 3 if name == "body_pos" else 4)
-            if value.shape != expected:
-                raise ValueError(f"{name} must have shape {expected}, got {value.shape}")
-            if not np.isfinite(value).all():
-                raise ValueError(f"{name} must be finite")
-        if not np.allclose(np.linalg.norm(quat, axis=-1), 1.0, rtol=1e-5, atol=1e-6):
-            raise ValueError("body_quat requires unit wxyz quaternions")
-        self._body_pos[rows] = pos
-        self._body_quat[rows] = quat
-
-    def bind_pose_layout(self, body_names: Sequence[str]) -> None:
-        self._require_open()
-        scene = self._require_materialized()
-        if self._tensor_layout is not None:
-            raise BackendError("fake ray caster tensor pose layout is already bound")
-        if isinstance(body_names, (str, bytes)) or not isinstance(body_names, Sequence):
-            raise TypeError("ray tensor body_names must be a sequence of strings")
-        names = tuple(body_names)
-        if not names or any(not isinstance(name, str) or not name for name in names):
-            raise TypeError("ray tensor body names must be non-empty strings")
-        if len(set(names)) != len(names):
-            raise ValueError(f"ray tensor body names must be unique: {names}")
-        if names != scene.body_names:
-            raise ValueError(
-                f"ray tensor body_names must equal the scene body layout "
-                f"{scene.body_names}, got {names}"
-            )
-        self._tensor_layout = names
-
-    def update_pose_tensor(self, pose: RayPoseTensorView) -> None:
-        import torch
-
-        self._require_open()
-        self._require_materialized()
-        layout = self._require_tensor_layout()
-        if not isinstance(pose, RayPoseTensorView):
-            raise TypeError("pose must be a RayPoseTensorView")
-        if pose.body_names != layout:
-            raise ValueError(
-                f"ray tensor pose body order {pose.body_names} does not match bound layout {layout}"
-            )
-        self._tensor_pos = _validated_pose_tensor(
-            pose.pos_w, "pos_w", torch, expected_shape=(self._num_envs, len(layout), 3)
-        )
-        self._tensor_quat = _validated_pose_tensor(
-            pose.quat_w, "quat_w", torch, expected_shape=(self._num_envs, len(layout), 4)
-        )
+        self._bind_pose_source(scene.body_names)
 
     def trace_tensor(
         self,
@@ -549,15 +395,15 @@ class FakeRayCaster(RayCaster):
             row_count=origin_rows,
             expected_shape=tuple(origins.shape),
         )
-        rows = self._resolve_tensor_rows(env_ids, torch)
-        if origins.ndim == 3 and tuple(origins.shape)[0] != rows.shape[0]:
+        rows = tensor_rows(env_ids, self._num_envs, torch)
+        if origins.ndim == 3 and tuple(origins.shape)[0] != rows.size:
             raise ValueError(
-                f"per-environment ray batches must have {rows.shape[0]} rows, "
+                f"per-environment ray batches must have {rows.size} rows, "
                 f"got {tuple(origins.shape)[0]}"
             )
 
         key: _TensorResultKey = (
-            int(rows.shape[0]),
+            int(rows.size),
             request.hit_point,
             request.normal,
             request.geom_id,
@@ -567,7 +413,7 @@ class FakeRayCaster(RayCaster):
         if result is None:
             device = origins.device
             distance = torch.empty(
-                (rows.shape[0], self._num_rays), dtype=torch.float32, device=device
+                (rows.size, self._num_rays), dtype=torch.float32, device=device
             )
             hit = torch.empty(distance.shape, dtype=torch.bool, device=device)
             result = RayTraceTensorResult(
@@ -598,15 +444,11 @@ class FakeRayCaster(RayCaster):
 
         # The CPU reference evaluates analytically through NumPy without any
         # host-device crossing; all public inputs/results remain Torch tensors.
-        selected = rows.detach().cpu().numpy()
-        if self._tensor_pos is not None and self._tensor_quat is not None:
-            self._body_pos[selected] = self._tensor_pos.detach().cpu().numpy()[selected]
-            self._body_quat[selected] = self._tensor_quat.detach().cpu().numpy()[selected]
         host = self.trace(
             origins.detach().cpu().numpy(),
             directions.detach().cpu().numpy(),
             limit,
-            env_ids=selected,
+            env_ids=rows,
             outputs=RayTraceOutputs(
                 hit_point=request.hit_point,
                 normal=request.normal,
@@ -641,6 +483,7 @@ class FakeRayCaster(RayCaster):
     ) -> RayTraceResult:
         self._require_open()
         scene = self._require_materialized()
+        self._adopt_pose_views()
         request = self._check_trace_outputs(outputs)
         rows = self._resolve_selected_rows(env_ids)
         limit = self._resolve_max_distance(max_distance)
@@ -712,10 +555,9 @@ class FakeRayCaster(RayCaster):
         caller suppresses the expected floating-point warnings.
         """
         count = rows.size
-        for geom_index, raw_type in enumerate(scene.geom_types):
+        for geom_index, geom_type in enumerate(scene.geom_types):
             if not geom_mask[geom_index]:
                 continue
-            geom_type = RayGeomType(raw_type)
             body_id = int(scene.geom_body_ids[geom_index])
             body_quat = self._body_quat[rows, body_id]
             geom_quat = _quat_multiply(body_quat, scene.geom_local_quat[geom_index])
@@ -725,7 +567,7 @@ class FakeRayCaster(RayCaster):
             quat = np.broadcast_to(geom_quat[:, None, :], (count, self._num_rays, 4))
             local_origin = inverse_rotate_vector(quat, origins - geom_pos[:, None, :])
             local_direction = inverse_rotate_vector(quat, directions)
-            if geom_type == RayGeomType.MESH:
+            if geom_type == GeomType.MESH:
                 collision = self._collision
                 assert collision is not None
                 assert collision.geom_mesh_ids is not None
@@ -752,11 +594,7 @@ class FakeRayCaster(RayCaster):
     def close(self) -> None:
         self._closed = True
         self._filter_masks.clear()
-        self._tensor_layout = None
-        self._tensor_pos = None
-        self._tensor_pos_wp = None
-        self._tensor_quat = None
-        self._tensor_quat_wp = None
+        self._release_pose_source()
         self._tensor_results.clear()
 
     def _require_open(self) -> None:
@@ -779,10 +617,9 @@ class FakeRayCaster(RayCaster):
             self._filter_masks[ray_filter] = mask
         return mask
 
-    def _require_tensor_layout(self) -> tuple[str, ...]:
-        if self._tensor_layout is None:
-            raise BackendError("fake ray caster requires bind_pose_layout before tensor queries")
-        return self._tensor_layout
+    def _require_pose_source(self) -> None:
+        self._require_open()
+        self._require_materialized()
 
     def _validated_tensor(
         self,
@@ -795,16 +632,9 @@ class FakeRayCaster(RayCaster):
         expected_shape: tuple[int, ...] | None = None,
         allow_packed_strides: bool = False,
     ) -> Any:
-        if not isinstance(value, torch.Tensor):
-            raise TypeError(f"ray tensor {name} must be a torch.Tensor")
-        if value.device.type != "cpu":
-            raise ValueError(f"fake ray tensor {name} must live on cpu, got {value.device}")
-        if value.dtype != torch.float32:
-            raise TypeError(f"ray tensor {name} must have dtype float32")
-        if not allow_packed_strides and not bool(value.is_contiguous()):
-            raise ValueError(
-                f"ray tensor {name} must be contiguous; caller materialization required"
-            )
+        value = validated_cpu_tensor(
+            value, name, torch, allow_packed_strides=allow_packed_strides
+        )
         shape = tuple(value.shape)
         allowed: tuple[tuple[int, ...], ...]
         if rays:
@@ -817,16 +647,6 @@ class FakeRayCaster(RayCaster):
         if shape not in allowed:
             raise ValueError(f"ray tensor {name} must have one of shapes {allowed}, got {shape}")
         return value
-
-    def _resolve_tensor_rows(self, env_ids: Any, torch: Any) -> Any:
-        if env_ids is None:
-            return torch.arange(self._num_envs, dtype=torch.int64)
-        if not isinstance(env_ids, torch.Tensor):
-            raise TypeError("ray tensor env_ids must be a torch.Tensor or None")
-        if env_ids.dtype != torch.int64 or env_ids.ndim != 1 or not bool(env_ids.is_contiguous()):
-            raise TypeError("ray tensor env_ids must be a contiguous 1-D int64 tensor")
-        selected = self._resolve_selected_rows(env_ids.detach().cpu().numpy())
-        return torch.as_tensor(selected, dtype=torch.int64, device=env_ids.device)
 
 
 __all__ = ["FakeRayCaster"]

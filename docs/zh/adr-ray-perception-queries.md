@@ -12,7 +12,7 @@
 
 ## 决策
 
-保留 `RaySceneDescription` 作为紧凑的 structure-of-arrays pose/geom contract，并新增 detached `RayCollisionDescription` companion。该 companion 携带稳定 geom instance name、opaque semantic tag、去重后的 `RayMeshDescription` asset、geom-to-mesh mapping，以及可选无环 body ancestry。Geom instance identity 与 mesh asset identity 分离。两者仅在同一个 descriptor/materialization 生命周期内稳定；rebuild 会产生新 descriptor 并使旧 identity 失效。Public type 中不出现 native model、native mesh、Warp array、pointer、stream、event 或 USD prim。
+保留 `RaySceneDescription` 作为紧凑的 structure-of-arrays pose/geom contract，并新增 detached `RayCollisionDescription` companion。该 companion 携带稳定 geom instance name、opaque semantic tag、去重后的 `MeshDescription` asset、geom-to-mesh mapping，以及可选无环 body ancestry。Geom instance identity 与 mesh asset identity 分离。两者仅在同一个 descriptor/materialization 生命周期内稳定；rebuild 会产生新 descriptor 并使旧 identity 失效。Public type 中不出现 native model、native mesh、Warp array、pointer、stream、event 或 USD prim。
 
 Tag 是 opaque string，没有 universal vocabulary。Adapter 可以输出 source-qualified tag（MuJoCo-family adapter 输出 `mujoco:geom_group:<n>`），但 contract 不定义 universal tag 集合，caller 通过 public descriptor 发现 tag。`RayTraceFilter` 消费 public geom index、tag、direct owning-body ID 与 ancestor body ID。约束在单次调用内不可变、对所有 row/ray 相同，并采用 AND 语义。`excluded_body_ids` 表示直接拥有 geom 的 body；`excluded_ancestor_body_ids` 表示 owning body 或任意已选 ancestor。Parent ID 描述选中 public body 轴内的 ancestry；被省略的 native ancestor 成为该轴 root。缺失 ancestry、未知 identity、未知 tag 均 fail closed。
 

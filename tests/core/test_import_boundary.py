@@ -170,12 +170,12 @@ class NoOptionalRuntime(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, NoOptionalRuntime())
 import numpy as np
 import unisim
-from unisim import BackendError, BatchRendererSpec, OptionalDependencyError
+from unisim import BackendError, PluginSpec, OptionalDependencyError
 from unisim.backend import render_scene
 import unisim.factory
 scene = unisim.RenderSceneDescription(
     body_names=('slab',),
-    geom_types=(unisim.RenderGeomType.PLANE, unisim.RenderGeomType.BOX),
+    geom_types=(unisim.GeomType.PLANE, unisim.GeomType.BOX),
     geom_sizes=np.array([[0.0, 0.0, 0.0], [5.0, 5.0, 0.1]]),
     geom_local_pos=np.zeros((2, 3)),
     geom_local_quat=np.tile([1.0, 0.0, 0.0, 0.0], (2, 1)),
@@ -202,7 +202,9 @@ except BackendError:
 else:
     raise AssertionError('a planned renderer must not be created')
 # Dispatched as released, the lazy plugin import still fails closed.
-unisim.factory.batch_renderer_spec = lambda name: BatchRendererSpec(name, name, 'available')
+unisim.batch_render.BATCH_RENDERER_SPECS = (
+    PluginSpec('spatialrt', 'spatialrt', 'available'),
+)
 try:
     unisim.create_batch_renderer('spatialrt', num_envs=1, num_cameras=1, width=8, height=8)
 except OptionalDependencyError:

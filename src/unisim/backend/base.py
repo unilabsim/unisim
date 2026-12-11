@@ -1,6 +1,5 @@
 import abc
 import math
-import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -11,6 +10,7 @@ import numpy as np
 
 from unisim.batch_render import CameraSpec, RenderSceneDescription
 from unisim.capabilities import CapabilityReport, backend_capabilities
+from unisim.descriptors import SiteFrameDescription
 from unisim.dr.types import (
     DomainRandomizationCapabilities,
     IntervalRandomizationPlan,
@@ -25,13 +25,9 @@ from unisim.floating_root_servo import (
     FloatingRootServoWrench,
 )
 from unisim.inspection import ImportReport
-from unisim.ray_query import (
-    RayCollisionDescription,
-    RayGeometryState,
-    RaySceneDescription,
-    RaySiteFrameDescription,
-)
+from unisim.ray_query import RayCollisionDescription, RayGeometryState, RaySceneDescription
 from unisim.scene_layout import CompiledSceneLayout
+from unisim.tensor_profile import require_device_declarations, tensor_device_parts
 
 
 @dataclass
@@ -196,7 +192,7 @@ __all__ = [
     "PublicStateWidths",
     "RaySceneDescription",
     "RayGeometryState",
-    "RaySiteFrameDescription",
+    "SiteFrameDescription",
     "RenderClosedError",
     "RootStateLayout",
     "SceneResetRequest",
@@ -226,25 +222,6 @@ __all__ = [
 ]
 
 
-_TENSOR_DEVICE_LABEL = re.compile(r"^(cpu|cuda)(?::([0-9]+))?$")
-
-
-def _tensor_device_parts(label: str, *, context: str) -> tuple[str, int | None]:
-    if not isinstance(label, str):
-        raise ValueError(f"{context} Torch device label must be a string, got {label!r}")
-    match = _TENSOR_DEVICE_LABEL.fullmatch(label.strip())
-    if match is None:
-        raise ValueError(
-            f"{context} Torch device label must be 'cpu', 'cuda', or 'cuda:<index>'; got {label!r}"
-        )
-    family, raw_index = match.groups()
-    if family == "cpu" and raw_index is not None:
-        raise ValueError(
-            f"{context} Torch device label must be 'cpu', 'cuda', or 'cuda:<index>'; got {label!r}"
-        )
-    return family, int(raw_index) if raw_index is not None else None
-
-
 def torch_device_matches(
     accepted_devices: Sequence[str],
     requested_device: Any,
@@ -262,9 +239,7 @@ def torch_device_matches(
     """
 
     try:
-        requested_family, requested_index = _tensor_device_parts(
-            str(requested_device), context="requested"
-        )
+        requested_family, requested_index = tensor_device_parts(str(requested_device))
     except ValueError:
         return False
     if current_device is not None and current_device < 0:
@@ -272,7 +247,7 @@ def torch_device_matches(
 
     resolved_index = requested_index if requested_index is not None else current_device
     for accepted in accepted_devices:
-        accepted_family, accepted_index = _tensor_device_parts(accepted, context="accepted")
+        accepted_family, accepted_index = tensor_device_parts(accepted)
         if accepted_family != requested_family:
             continue
         if accepted_index is None or accepted_index == resolved_index:
@@ -536,10 +511,7 @@ class TensorLifecycleCapabilities:
             raise ValueError(
                 "packed host bridge requires in-process HOST_BRIDGE with a HOST_BRIDGE data plane"
             )
-        for device in self.torch_devices:
-            _tensor_device_parts(device, context="declared")
-        if len(set(self.torch_devices)) != len(self.torch_devices):
-            raise ValueError("tensor Torch devices must be unique")
+        require_device_declarations("tensor", self.torch_devices)
 
 
 @dataclass(frozen=True)
@@ -1533,7 +1505,7 @@ class SimBackend(abc.ABC):
         """Return current per-row geometry aligned to the ray collision axis."""
         raise NotImplementedError(f"{self.backend_type} does not expose dynamic ray geometry state")
 
-    def get_ray_site_frames(self, site_names: Sequence[str]) -> tuple[RaySiteFrameDescription, ...]:
+    def get_ray_site_frames(self, site_names: Sequence[str]) -> tuple[SiteFrameDescription, ...]:
         """Return detached site-to-body transforms for ray sensor frames."""
         raise NotImplementedError(f"{self.backend_type} does not expose ray site frames")
 

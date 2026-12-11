@@ -10,10 +10,10 @@ import pytest
 from unisim import (
     BackendError,
     FakeRayCaster,
+    GeomType,
+    PoseTensorView,
     RayCaster,
     RayCasterCapabilities,
-    RayGeomType,
-    RayPoseTensorView,
     RaySceneDescription,
     RayTraceFilter,
     RayTraceOutputs,
@@ -21,7 +21,7 @@ from unisim import (
     RayTraceTensorResult,
     UnsupportedCapabilityError,
     assert_ray_caster_conformance,
-    ray_geom_type,
+    geom_type,
     require_ray_trace_outputs,
     require_ray_trace_query,
 )
@@ -33,7 +33,7 @@ UP = np.array([[0.0, 0.0, 1.0]])
 def _plane_scene(num_bodies: int = 1) -> RaySceneDescription:
     return RaySceneDescription(
         num_bodies=num_bodies,
-        geom_types=(RayGeomType.PLANE,),
+        geom_types=(GeomType.PLANE,),
         geom_sizes=np.zeros((1, 3)),
         geom_local_pos=np.zeros((1, 3)),
         geom_local_quat=np.array([[1.0, 0.0, 0.0, 0.0]]),
@@ -68,7 +68,7 @@ class TestRaySceneDescription:
             geom_body_ids=np.zeros(1, dtype=np.int64),
         )
         assert scene.num_geoms == 1
-        assert scene.geom_types == (RayGeomType.PLANE,)
+        assert scene.geom_types == (GeomType.PLANE,)
         sizes[0, 0] = 1.0
         assert scene.geom_sizes[0, 0] == 0.0
         with pytest.raises(ValueError):
@@ -109,7 +109,7 @@ class TestRaySceneDescription:
 
     def test_rejects_hfield_native_code(self) -> None:
         with pytest.raises(ValueError, match="hfield"):
-            ray_geom_type(1)
+            geom_type(1)
 
     def test_rejects_wrong_array_shape(self) -> None:
         with pytest.raises(ValueError, match="geom_sizes must have shape"):
@@ -336,7 +336,7 @@ class TestCapabilityBoundaries:
         caster = FakeRayCaster()
         scene = RaySceneDescription(
             num_bodies=1,
-            geom_types=(RayGeomType.MESH,),
+            geom_types=(GeomType.MESH,),
             geom_sizes=np.zeros((1, 3)),
             geom_local_pos=np.zeros((1, 3)),
             geom_local_quat=np.array([[1.0, 0.0, 0.0, 0.0]]),
@@ -349,7 +349,7 @@ class TestCapabilityBoundaries:
         caster = FakeRayCaster()
         scene = RaySceneDescription(
             num_bodies=1,
-            geom_types=(RayGeomType.SPHERE,),
+            geom_types=(GeomType.SPHERE,),
             geom_sizes=np.zeros((1, 3)),
             geom_local_pos=np.zeros((1, 3)),
             geom_local_quat=np.array([[1.0, 0.0, 0.0, 0.0]]),
@@ -604,11 +604,11 @@ class TestFakeRayTensorProfile:
         caster.bind_pose_layout(("body_0",))
         return caster
 
-    def _pose(self, num_envs: int) -> RayPoseTensorView:
+    def _pose(self, num_envs: int) -> PoseTensorView:
         pos = torch.zeros((num_envs, 1, 3), dtype=torch.float32)
         quat = torch.zeros((num_envs, 1, 4), dtype=torch.float32)
         quat[..., 0] = 1.0
-        return RayPoseTensorView(body_names=("body_0",), pos_w=pos, quat_w=quat)
+        return PoseTensorView(body_names=("body_0",), pos_w=pos, quat_w=quat)
 
     def test_tensor_trace_parity_and_persistent_views(self) -> None:
         caster = self._tensor_caster()
@@ -665,9 +665,7 @@ class TestFakeRayTensorProfile:
         caster.close()
 
         assert caster._tensor_pos is None
-        assert caster._tensor_pos_wp is None
         assert caster._tensor_quat is None
-        assert caster._tensor_quat_wp is None
         assert caster._tensor_layout is None
         assert caster._tensor_results == {}
 
@@ -706,7 +704,7 @@ class TestFakeRayTensorProfile:
         packet[:, 4:8] = torch.tensor(
             [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=torch.float32
         )
-        packed_pose = RayPoseTensorView(
+        packed_pose = PoseTensorView(
             body_names=("body_0",),
             pos_w=packet[:, 0:3].reshape(2, 1, 3),
             quat_w=packet[:, 4:8].reshape(2, 1, 4),
@@ -748,7 +746,7 @@ class TestFakeRayTensorProfile:
             for label, pos in invalid_cases:
                 with pytest.raises(ValueError, match=label):
                     caster.update_pose_tensor(
-                        RayPoseTensorView(
+                        PoseTensorView(
                             body_names=("body_0", "body_1"),
                             pos_w=pos,
                             quat_w=original_pose.quat_w,
@@ -759,11 +757,11 @@ class TestFakeRayTensorProfile:
         assert contiguous_calls == 0
         assert caster._tensor_pos is original
 
-    def _two_body_pose(self) -> RayPoseTensorView:
+    def _two_body_pose(self) -> PoseTensorView:
         pos = torch.zeros((2, 2, 3), dtype=torch.float32)
         quat = torch.zeros((2, 2, 4), dtype=torch.float32)
         quat[..., 0] = 1.0
-        return RayPoseTensorView(body_names=("body_0", "body_1"), pos_w=pos, quat_w=quat)
+        return PoseTensorView(body_names=("body_0", "body_1"), pos_w=pos, quat_w=quat)
 
     def test_tensor_layout_and_input_validation_fail_closed(self) -> None:
         caster = self._tensor_caster()
@@ -775,7 +773,7 @@ class TestFakeRayTensorProfile:
 
         with pytest.raises(ValueError, match="does not match bound layout"):
             caster.update_pose_tensor(
-                RayPoseTensorView(
+                PoseTensorView(
                     body_names=("other",),
                     pos_w=torch.zeros((2, 1, 3)),
                     quat_w=torch.zeros((2, 1, 4)),
@@ -784,7 +782,7 @@ class TestFakeRayTensorProfile:
         with pytest.raises(TypeError, match="float32"):
             pose = self._pose(2)
             caster.update_pose_tensor(
-                RayPoseTensorView(
+                PoseTensorView(
                     body_names=pose.body_names,
                     pos_w=pose.pos_w.double(),
                     quat_w=pose.quat_w,
@@ -836,7 +834,7 @@ class TestFakeRayTensorProfile:
         caster.bind_pose_layout(("body_0",))
         pose = self._pose(2)
         if torch.cuda.is_available():
-            cuda_pose = RayPoseTensorView(
+            cuda_pose = PoseTensorView(
                 body_names=pose.body_names,
                 pos_w=pose.pos_w.cuda(),
                 quat_w=pose.quat_w.cuda(),

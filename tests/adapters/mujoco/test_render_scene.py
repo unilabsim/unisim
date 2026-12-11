@@ -21,6 +21,7 @@ requires_variant_executor = pytest.mark.skipif(
 )
 
 from unisim import CameraAxes, FakeBatchRenderer, MuJoCoBackend  # noqa: E402
+from unisim.backend.ray_scene import ray_collision_from_mujoco_model  # noqa: E402
 from unisim.backend.render_scene import (  # noqa: E402
     render_cameras_from_mujoco_model,
     render_scene_from_mujoco_model,
@@ -174,6 +175,62 @@ def test_projection_selects_declared_visual_geometry() -> None:
         atol=1e-6,
     )
     assert scene.approximations == () and not scene.has_transparency
+
+
+# A heightfield and two mesh assets that both projections carry.
+SHARED_ASSETS_XML = """<mujoco model='shared-assets'>
+  <asset>
+    <hfield name='terrain' nrow='3' ncol='4' size='1 0.8 0.1 0.2'
+            elevation='0.2 0.4 0.3 0.1 0 0.5 0.6 0.2 0.1 0.3 0.9 0.7'/>
+    <mesh name='rock' vertex='0 0 0 0.1 0 0 0 0.1 0 0 0 0.1'
+          face='0 2 1 0 1 3 0 3 2 1 2 3'/>
+    <mesh name='crate' vertex='0 0 0 0.2 0 0 0 0.2 0 0 0 0.2'
+          face='0 2 1 0 1 3 0 3 2 1 2 3'/>
+  </asset>
+  <worldbody>
+    <geom name='ground' type='hfield' hfield='terrain'/>
+    <geom name='rock' type='mesh' mesh='rock' pos='-1 0 0.1'/>
+    <geom name='crate' type='mesh' mesh='crate' pos='1 0 0.2'/>
+    <body name='ball' pos='0 1 0.5'>
+      <freejoint/>
+      <geom name='ball' type='sphere' size='0.1'/>
+    </body>
+  </worldbody>
+</mujoco>"""
+
+
+def test_render_and_ray_projections_read_one_model_through_the_same_assets() -> None:
+    model = mujoco.MjModel.from_xml_string(SHARED_ASSETS_XML)
+    scene = render_scene_from_mujoco_model(model)
+    collision = ray_collision_from_mujoco_model(model)
+
+    # One asset reader behind both projections: the same identities, mesh
+    # triangles, and tags, each mesh read from its own compiled asset.
+    asset_ids = ["mujoco:hfield:terrain", "mujoco:mesh:rock", "mujoco:mesh:crate"]
+    assert [mesh.asset_id for mesh in scene.meshes] == asset_ids
+    assert [mesh.asset_id for mesh in collision.meshes] == asset_ids
+    for rendered, collided in zip(scene.meshes, collision.meshes, strict=True):
+        assert rendered is not collided
+        if rendered.asset_id.startswith("mujoco:mesh:"):
+            np.testing.assert_array_equal(rendered.points, collided.points)
+            np.testing.assert_array_equal(rendered.indices, collided.indices)
+            data_id = int(model.mesh(rendered.asset_id.removeprefix("mujoco:mesh:")).id)
+            address = int(model.mesh_faceadr[data_id])
+            count = int(model.mesh_facenum[data_id])
+            np.testing.assert_array_equal(
+                collided.indices.reshape(-1, 3), model.mesh_face[address : address + count]
+            )
+    rendered_tags = dict(zip(scene.geom_names, scene.geom_tags, strict=True))
+    collision_tags = dict(zip(collision.geom_names, collision.geom_tags, strict=True))
+    # Every rendered geom of this model is also a collision geom.
+    assert {name: rendered_tags[name] for name in collision.geom_names} == collision_tags
+
+    # The heightfield differs in form only: an image shows the surface and a
+    # ray intersects the closed solid built on that same surface.
+    surface, solid = scene.meshes[0], collision.meshes[0]
+    assert solid.indices.size > surface.indices.size
+    np.testing.assert_allclose(solid.points[: surface.points.shape[0]], surface.points, atol=0.0)
+    assert solid.points[:, 2].min() < 0.0 < surface.points[:, 2].max()
 
 
 def test_backend_projects_the_playback_model_without_collision_ghosts(tmp_path: Path) -> None:

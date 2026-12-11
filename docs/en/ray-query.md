@@ -6,17 +6,17 @@ UniSim defines a backend-neutral ray-query plugin contract so ray caster impleme
 
 ## Public surface
 
-All names are exported lazily-safe from the `unisim` package root and live in `unisim.ray_query`:
+All names are exported lazily-safe from the `unisim` package root. The lifecycle lives in `unisim.ray_query`; the geometry kinds, the mesh asset, the pose view, and the site frame are the descriptors shared with the batch-render contract and live in `unisim.descriptors`:
 
 - `RayCaster` — the abstract plugin lifecycle: `materialize(scene)` → pose update → trace → `close()`.
 - `RaySceneDescription` — the backend-neutral structure-of-arrays scene consumed on the cold path.
-- `RayCollisionDescription` / `RayMeshDescription` — the detached collision companion carrying mesh topology, geom/mesh identity, semantic tags, and body ancestry.
+- `RayCollisionDescription` / `MeshDescription` — the detached collision companion carrying mesh topology, geom/mesh identity, semantic tags, and body ancestry.
 - `RayCasterCapabilities` — the fine-grained capability declaration.
 - `RayTraceOutputs` / `RayTraceResult` — the per-call output request and result containers.
 - `RayTraceFilter` — the immutable static geom/body/tag filter request.
-- `RayPoseTensorView` / `RayTraceTensorResult` — caller-owned Torch pose inputs and caster-owned reusable Torch result views.
-- `RayGeomType` — the primitive geometry kinds (`plane`, `sphere`, `box`, `cylinder`, `capsule`, `ellipsoid`, plus reserved `mesh`).
-- `ray_geom_type(...)` — the fail-closed native MuJoCo geom-code/name mapping helper.
+- `PoseTensorView` / `RayTraceTensorResult` — caller-owned Torch pose inputs and caster-owned reusable Torch result views.
+- `GeomType` — the primitive geometry kinds (`plane`, `sphere`, `box`, `cylinder`, `capsule`, `ellipsoid`, plus reserved `mesh`).
+- `geom_type(...)` — the fail-closed native MuJoCo geom-code/name mapping helper.
 - `require_ray_trace_outputs(...)` — the fail-closed output negotiation helper.
 - `require_ray_trace_query(...)` — the fail-closed static-filter and minimum-distance negotiation helper.
 - `RAY_CASTER_SPECS` / `ray_caster_spec(...)` — the declared plugin manifest.
@@ -32,13 +32,13 @@ The host profile is NumPy-only; the training profile accepts Torch tensors witho
 
 `RaySceneDescription` carries one structure-of-arrays record per geom: `geom_types`, `geom_sizes` `(n, 3)`, `geom_local_pos` `(n, 3)`, `geom_local_quat` `(n, 4)` unit `wxyz`, and `geom_body_ids` `(n,)`, plus the explicit `num_bodies`. `body_names` is the public body axis; anonymous MuJoCo-family bodies receive stable `body_<i>` aliases. Optional body-name selection chooses and reorders that axis and remaps geom body IDs; missing, duplicate, or empty names fail closed. Geoms are expressed in their owning body's local frame. Sizes follow MuJoCo-style primitive conventions: sphere `(radius, 0, 0)`; box half extents `(x, y, z)`; cylinder and capsule `(radius, half_length, 0)` along local `+z`; ellipsoid semi-axes `(x, y, z)`; the plane is the infinite local `z = 0` plane with normal `+z` and ignores its sizes. All arrays are validated, detached, and write-protected at construction; invalid input fails closed.
 
-MuJoCo-family backends expose this projection through `SimBackend.get_ray_scene_description(body_names=None)` and map MuJoCo geom codes through `ray_geom_type`. Only geoms with non-zero `contype` or `conaffinity` are projected; visual-only geoms with both masks set to zero are excluded. The call is cold-path metadata; a ray hot path never parses a model or refreshes the descriptor. The Motrix projection is limited to an audited source whose compiled geometry exactly matches the native runtime; generated hfield terrain, attached fragments, per-row mesh variants, and heterogeneous fixed-variant sources fail closed rather than silently omitting or misrepresenting runtime geometry.
+MuJoCo-family backends expose this projection through `SimBackend.get_ray_scene_description(body_names=None)` and map MuJoCo geom codes through `geom_type`. The ray projections and the render projection read a model through the same readers in `unisim.backend.mujoco_projection`, so a mesh or heightfield asset is identical in both descriptors of one model. Only geoms with non-zero `contype` or `conaffinity` are projected; visual-only geoms with both masks set to zero are excluded. The call is cold-path metadata; a ray hot path never parses a model or refreshes the descriptor. The Motrix projection is limited to an audited source whose compiled geometry exactly matches the native runtime; generated hfield terrain, attached fragments, per-row mesh variants, and heterogeneous fixed-variant sources fail closed rather than silently omitting or misrepresenting runtime geometry.
 
 The companion covers collision geometry and ray queries only. Public materialized terrain projection, hfield grid metadata, and subterrain identity are tracked separately in #474.
 
 Motrix collision descriptors are primitive-only in this phase: source hfield/mesh geometry fails closed because MotrixSim normalization and native mesh introspection differ from the detached MuJoCo source projection.
 
-`SimBackend.get_ray_collision_description(body_names=None)` returns the companion `RayCollisionDescription`. It carries `geom_names`, opaque source-qualified `geom_tags`, deduplicated `RayMeshDescription` assets, `geom_mesh_ids`, and optional acyclic `body_parent_ids`. Parent IDs describe ancestry within the selected public body axis; an omitted native ancestor becomes a selected-axis root, so callers that need complete ancestor exclusion should select the relevant ancestor chain. A geom instance identity is its public index and name; a mesh asset identity is separate and is shared when multiple geoms reference one asset. Both are stable only within one descriptor/materialization lifecycle. A rebuild produces a new descriptor and invalidates the previous identities. Tags have no universal vocabulary: the MuJoCo-family adapter currently emits `mujoco:geom_group:<n>` as an opaque, source-qualified tag, while callers select tags through the public descriptor rather than through native fields. All arrays are detached and write-protected; native models, native meshes, Warp arrays, pointers, and USD prims never cross the boundary.
+`SimBackend.get_ray_collision_description(body_names=None)` returns the companion `RayCollisionDescription`. It carries `geom_names`, opaque source-qualified `geom_tags`, deduplicated `MeshDescription` assets, `geom_mesh_ids`, and optional acyclic `body_parent_ids`. Parent IDs describe ancestry within the selected public body axis; an omitted native ancestor becomes a selected-axis root, so callers that need complete ancestor exclusion should select the relevant ancestor chain. A geom instance identity is its public index and name; a mesh asset identity is separate and is shared when multiple geoms reference one asset. Both are stable only within one descriptor/materialization lifecycle. A rebuild produces a new descriptor and invalidates the previous identities. Tags have no universal vocabulary: the MuJoCo-family adapter currently emits `mujoco:geom_group:<n>` as an opaque, source-qualified tag, while callers select tags through the public descriptor rather than through native fields. All arrays are detached and write-protected; native models, native meshes, Warp arrays, pointers, and USD prims never cross the boundary.
 
 Portable mesh/hfield callers pass this companion to the caster factory as `collision=...` and materialize `collision.scene`; no backend-specific builder is required.
 
@@ -53,7 +53,7 @@ Portable mesh/hfield callers pass this companion to the caster factory as `colli
 The tensor profile inserts an explicit pose layout bind:
 
 1. `bind_pose_layout(body_names)` resolves the immutable body order exactly once and must match `scene.body_names`.
-2. `update_pose_tensor(RayPoseTensorView)` passes caller-owned float32 Torch `(E, B, 3)` positions and `(E, B, 4)` `wxyz` quaternions on a declared device. Pose sources may be packed-strided views (for example columns of a host-bridge packet) when their innermost stride is one and their strides are positive and non-overlapping; unsupported layouts fail closed.
+2. `update_pose_tensor(PoseTensorView)` passes caller-owned float32 Torch `(E, B, 3)` positions and `(E, B, 4)` `wxyz` quaternions on a declared device. Pose sources may be packed-strided views (for example columns of a host-bridge packet) when their innermost stride is one and their strides are positive and non-overlapping; unsupported layouts fail closed.
 3. `trace_tensor(ray_origins, ray_directions, max_distance, env_ids=None, outputs=None, min_distance=0.0, ray_filter=None)` returns persistent Torch views.
 
 The caster aliases pose storage rather than copying it, keeps public quaternion storage in `wxyz` and performs any component reorder inside its kernel, and replaces the alias at the next tensor pose update. Scene replacement is a rebuild, not a mutation: close, materialize a new descriptor, and bind again.
@@ -107,8 +107,8 @@ Capability construction is internally cross-validated: tensor pose sync implies 
 
 ## Reference implementation and conformance
 
-`FakeRayCaster` implements analytic ray-vs-primitive and triangle-mesh intersection in NumPy and exposes a CPU Torch transport profile. Mesh geoms require the public `RayCollisionDescription` companion. It runs the core contract tests without MuJoCo, Warp, or any engine SDK. `assert_ray_caster_conformance(caster)` exercises lifecycle ordering, a canonical ground-plane scene with known analytic distances, capability-declared outputs, rich queries when declared, both ray profiles, selected rows, and fail-closed rejection — plugin authors should run it against their implementation.
+`FakeRayCaster` implements analytic ray-vs-primitive and triangle-mesh intersection in NumPy and exposes a CPU Torch transport profile. Its body poses and CPU tensor input validation are shared with `FakeBatchRenderer` through `unisim.fake_tensor`. Mesh geoms require the public `RayCollisionDescription` companion. It runs the core contract tests without MuJoCo, Warp, or any engine SDK. `assert_ray_caster_conformance(caster)` exercises lifecycle ordering, a canonical ground-plane scene with known analytic distances, capability-declared outputs, rich queries when declared, both ray profiles, selected rows, and fail-closed rejection — plugin authors should run it against their implementation.
 
 ## Plugin discovery
 
-`RAY_CASTER_SPECS` declares plugin identities (`uniray` today). A plugin package must expose `create_ray_caster(num_envs=..., num_rays=..., **kwargs) -> RayCaster` at its top level; the UniSim factory imports it lazily, validates the returned object is a `RayCaster`, and reports an actionable `OptionalDependencyError` when the package or entry point is missing. Unknown caster names raise `ValueError`.
+`RAY_CASTER_SPECS` declares plugin identities as `PluginSpec` records (`uniray` today), and `create_ray_caster()` runs on the same dispatch as `create_batch_renderer()`; only the declared family differs. A plugin package must expose `create_ray_caster(num_envs=..., num_rays=..., **kwargs) -> RayCaster` at its top level; the UniSim factory imports it lazily, validates the returned object is a `RayCaster`, and reports an actionable `OptionalDependencyError` when the package or entry point is missing. Unknown caster names raise `ValueError`.

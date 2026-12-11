@@ -7,7 +7,10 @@ fail-closed output negotiation helper. The contract is deliberately array-only:
 ``mujoco.MjModel``/``mujoco.MjData``, Warp kernels or arrays, CUDA pointers,
 and every other backend-private type must never cross this boundary. Real
 adapters translate their native scene and pose state into these NumPy
-containers on their own side of the boundary.
+containers on their own side of the boundary. Geometry kinds, mesh assets,
+site frames, and pose tensor views are the shared descriptors of
+:mod:`unisim.descriptors`; the plugin manifest and dispatch are shared with
+the batch-render contract through :mod:`unisim.plugin_dispatch`.
 """
 
 from __future__ import annotations
@@ -15,52 +18,29 @@ from __future__ import annotations
 import abc
 from collections.abc import Sequence
 from dataclasses import dataclass
-from enum import Enum
 from typing import Any
 
 import numpy as np
 
+from .descriptors import (
+    GeomType,
+    MeshDescription,
+    PoseTensorView,
+    body_ancestry,
+    float_table,
+    geom_identities,
+    geom_kinds,
+    geom_mesh_table,
+    geom_tags,
+    index_table,
+    mesh_assets,
+    unique_names,
+    unit_quat_table,
+)
 from .entity_state import selected_state_rows
 from .errors import UnsupportedCapabilityError
-
-
-class RayGeomType(str, Enum):
-    """Primitive geometry kinds addressable by the ray-query contract.
-
-    ``MESH`` is reserved for mesh-acceleration plugins; the reference
-    implementation rejects it fail closed.
-    """
-
-    PLANE = "plane"
-    SPHERE = "sphere"
-    BOX = "box"
-    CYLINDER = "cylinder"
-    CAPSULE = "capsule"
-    ELLIPSOID = "ellipsoid"
-    MESH = "mesh"
-
-
-def ray_geom_type(native_type: int | str) -> RayGeomType:
-    """Map a public MuJoCo-style geom code or contract name fail closed."""
-
-    try:
-        return RayGeomType(native_type)
-    except ValueError:
-        pass
-    mujoco_types = {
-        0: RayGeomType.PLANE,
-        2: RayGeomType.SPHERE,
-        3: RayGeomType.CAPSULE,
-        4: RayGeomType.ELLIPSOID,
-        5: RayGeomType.CYLINDER,
-        6: RayGeomType.BOX,
-        7: RayGeomType.MESH,
-    }
-    if native_type == 1:
-        raise ValueError("MuJoCo hfield geoms (native type 1) are unsupported by ray_geom_type")
-    if native_type not in mujoco_types:
-        raise ValueError(f"unknown ray geom type: {native_type!r}")
-    return mujoco_types[native_type]
+from .plugin_dispatch import PluginSpec, find_plugin_spec
+from .tensor_profile import require_plugin_tensor_profile
 
 
 @dataclass(frozen=True)
@@ -77,7 +57,7 @@ class RaySceneDescription:
     """
 
     num_bodies: int
-    geom_types: tuple[RayGeomType | str, ...]
+    geom_types: tuple[GeomType, ...]
     geom_sizes: np.ndarray
     geom_local_pos: np.ndarray
     geom_local_quat: np.ndarray
@@ -85,6 +65,7 @@ class RaySceneDescription:
     body_names: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        subject = "ray scene"
         if isinstance(self.num_bodies, bool) or not isinstance(self.num_bodies, int):
             raise TypeError("ray scene num_bodies must be an integer")
         if self.num_bodies <= 0:
@@ -95,100 +76,48 @@ class RaySceneDescription:
                     "ray scene body_names must match num_bodies exactly; "
                     f"expected {self.num_bodies}, got {len(self.body_names)}"
                 )
-            if len(set(self.body_names)) != len(self.body_names):
-                raise ValueError(f"ray scene body_names must be unique: {self.body_names}")
+            object.__setattr__(
+                self, "body_names", unique_names(self.body_names, subject, "body_names")
+            )
         else:
             object.__setattr__(
                 self, "body_names", tuple(f"body_{index}" for index in range(self.num_bodies))
             )
-        if any(not isinstance(name, str) or not name for name in self.body_names):
-            raise TypeError("ray scene body_names must contain non-empty strings")
-        if isinstance(self.geom_types, (str, bytes)) or not isinstance(self.geom_types, Sequence):
-            raise TypeError("ray scene geom_types must be a sequence of geom type names")
-        try:
-            geom_types = tuple(ray_geom_type(value) for value in self.geom_types)
-        except ValueError as error:
-            raise ValueError(f"unknown ray scene geom type: {error}") from None
+        geom_types = geom_kinds(self.geom_types, subject)
         object.__setattr__(self, "geom_types", geom_types)
         count = len(geom_types)
-        sizes = self._float_array("geom_sizes", self.geom_sizes, (count, 3))
+        sizes = float_table(subject, "geom_sizes", self.geom_sizes, (count, 3))
         if np.any(sizes < 0.0):
-            raise ValueError("ray scene geom_sizes must be non-negative")
+            raise ValueError(f"{subject} geom_sizes must be non-negative")
         object.__setattr__(self, "geom_sizes", sizes)
         object.__setattr__(
             self,
             "geom_local_pos",
-            self._float_array("geom_local_pos", self.geom_local_pos, (count, 3)),
+            float_table(subject, "geom_local_pos", self.geom_local_pos, (count, 3)),
         )
-        quat = self._float_array("geom_local_quat", self.geom_local_quat, (count, 4))
-        if not np.allclose(np.linalg.norm(quat, axis=1), 1.0, rtol=1e-5, atol=1e-6):
-            raise ValueError("ray scene geom_local_quat requires unit wxyz quaternions")
-        object.__setattr__(self, "geom_local_quat", quat)
-        body_ids = np.array(self.geom_body_ids, copy=True)
-        if body_ids.ndim != 1 or body_ids.shape[0] != count or body_ids.dtype.kind not in "iu":
-            raise ValueError(
-                f"ray scene geom_body_ids must be an integer array of shape ({count},)"
-            )
-        if count and (np.any(body_ids < 0) or np.any(body_ids >= self.num_bodies)):
-            raise ValueError("ray scene geom_body_ids are outside [0, num_bodies)")
-        body_ids = body_ids.astype(np.intp)
-        body_ids.setflags(write=False)
-        object.__setattr__(self, "geom_body_ids", body_ids)
-
-    @staticmethod
-    def _float_array(name: str, value: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
-        array = np.array(value, dtype=np.float64, copy=True)
-        if array.shape != shape:
-            raise ValueError(f"ray scene {name} must have shape {shape}, got {array.shape}")
-        if not np.isfinite(array).all():
-            raise ValueError(f"ray scene {name} must be finite")
-        array.setflags(write=False)
-        return array
+        object.__setattr__(
+            self,
+            "geom_local_quat",
+            unit_quat_table(subject, "geom_local_quat", self.geom_local_quat, (count, 4)),
+        )
+        object.__setattr__(
+            self,
+            "geom_body_ids",
+            index_table(
+                subject,
+                "geom_body_ids",
+                self.geom_body_ids,
+                count,
+                "[0, num_bodies)",
+                0,
+                self.num_bodies,
+            ),
+        )
 
     @property
     def num_geoms(self) -> int:
         """Number of geoms in the scene description."""
         return len(self.geom_types)
-
-
-@dataclass(frozen=True)
-class RayMeshDescription:
-    """One detached, deduplicated triangle-mesh asset in geom-local coordinates.
-
-    ``asset_id`` identifies the mesh asset only. A geom instance is identified by
-    its index and name in :class:`RayCollisionDescription`; multiple geom
-    instances may reference one mesh asset. Identities are stable for the
-    descriptor/materialization lifecycle, not across rebuilds or backends.
-    Triangles must have positive area so face normals and ray hits are defined.
-    """
-
-    asset_id: str
-    points: np.ndarray
-    indices: np.ndarray
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.asset_id, str) or not self.asset_id:
-            raise TypeError("ray mesh asset_id must be a non-empty string")
-        points = np.array(self.points, dtype=np.float32, copy=True)
-        if points.ndim != 2 or points.shape[1] != 3 or points.shape[0] < 3:
-            raise ValueError("ray mesh points must be a finite array of shape (V, 3) with V >= 3")
-        if not np.isfinite(points).all():
-            raise ValueError("ray mesh points must be finite")
-        indices = np.array(self.indices, dtype=np.int32, copy=True)
-        if indices.ndim != 1 or indices.size < 3 or indices.size % 3 != 0:
-            raise ValueError("ray mesh indices must be a flat triangle array of shape (3F,)")
-        if indices.min() < 0 or indices.max() >= points.shape[0]:
-            raise ValueError("ray mesh indices are outside [0, V)")
-        triangles = points[indices.reshape(-1, 3)]
-        edge1 = triangles[:, 1] - triangles[:, 0]
-        edge2 = triangles[:, 2] - triangles[:, 0]
-        areas = np.linalg.norm(np.cross(edge1, edge2), axis=1)
-        if np.any(areas <= 0.0):
-            raise ValueError("ray mesh triangles must have positive area")
-        points.setflags(write=False)
-        indices.setflags(write=False)
-        object.__setattr__(self, "points", points)
-        object.__setattr__(self, "indices", indices)
 
 
 @dataclass(frozen=True)
@@ -207,105 +136,29 @@ class RayCollisionDescription:
     scene: RaySceneDescription
     geom_names: tuple[str, ...] = ()
     geom_tags: tuple[tuple[str, ...], ...] = ()
-    meshes: tuple[RayMeshDescription, ...] = ()
+    meshes: tuple[MeshDescription, ...] = ()
     geom_mesh_ids: np.ndarray | None = None
     body_parent_ids: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.scene, RaySceneDescription):
             raise TypeError("ray collision scene must be a RaySceneDescription")
+        subject = "ray collision"
         count = self.scene.num_geoms
-
-        if self.geom_names:
-            if len(self.geom_names) != count:
-                raise ValueError(
-                    f"ray collision geom_names must match num_geoms exactly; "
-                    f"expected {count}, got {len(self.geom_names)}"
-                )
-            if len(set(self.geom_names)) != count:
-                raise ValueError(f"ray collision geom_names must be unique: {self.geom_names}")
-            names = tuple(self.geom_names)
-        else:
-            names = tuple(f"geom_{index}" for index in range(count))
-        if any(not isinstance(name, str) or not name for name in names):
-            raise TypeError("ray collision geom_names must contain non-empty strings")
-        object.__setattr__(self, "geom_names", names)
-
-        if self.geom_tags:
-            if len(self.geom_tags) != count:
-                raise ValueError(
-                    f"ray collision geom_tags must match num_geoms exactly; "
-                    f"expected {count}, got {len(self.geom_tags)}"
-                )
-            normalized_tags = []
-            for tags in self.geom_tags:
-                if isinstance(tags, (str, bytes)) or not isinstance(tags, Sequence):
-                    raise TypeError("ray collision geom_tags must be a sequence of tag sequences")
-                values = tuple(tags)
-                if any(not isinstance(tag, str) or not tag for tag in values):
-                    raise TypeError("ray collision geom tags must be non-empty strings")
-                if len(set(values)) != len(values):
-                    raise ValueError(f"ray collision geom tags must be unique: {values}")
-                normalized_tags.append(tuple(sorted(values)))
-            object.__setattr__(self, "geom_tags", tuple(normalized_tags))
-        else:
-            object.__setattr__(self, "geom_tags", tuple(() for _ in range(count)))
-
-        meshes = tuple(self.meshes)
-        if any(not isinstance(mesh, RayMeshDescription) for mesh in meshes):
-            raise TypeError("ray collision meshes must contain RayMeshDescription values")
-        asset_ids = tuple(mesh.asset_id for mesh in meshes)
-        if len(set(asset_ids)) != len(asset_ids):
-            raise ValueError(f"ray mesh asset identities must be unique: {asset_ids}")
+        object.__setattr__(self, "geom_names", geom_identities(self.geom_names, count, subject))
+        object.__setattr__(self, "geom_tags", geom_tags(self.geom_tags, count, subject))
+        meshes = mesh_assets(self.meshes, subject)
         object.__setattr__(self, "meshes", meshes)
-
-        if self.geom_mesh_ids is None:
-            mesh_ids = np.full(count, -1, dtype=np.intp)
-        else:
-            mesh_ids = np.array(self.geom_mesh_ids, copy=True)
-            if mesh_ids.ndim != 1 or mesh_ids.shape[0] != count or mesh_ids.dtype.kind not in "iu":
-                raise ValueError(
-                    f"ray collision geom_mesh_ids must be an integer array of shape ({count},)"
-                )
-            mesh_ids = mesh_ids.astype(np.intp)
-        if count and (mesh_ids.min() < -1 or mesh_ids.max() >= len(meshes)):
-            raise ValueError("ray collision geom_mesh_ids are outside [-1, num_meshes)")
-        for geom_index, geom_type in enumerate(self.scene.geom_types):
-            mesh_index = int(mesh_ids[geom_index])
-            if (geom_type == RayGeomType.MESH) != (mesh_index >= 0):
-                raise ValueError(
-                    "ray collision mesh geoms must reference a mesh and non-mesh geoms must use -1"
-                )
-        mesh_ids.setflags(write=False)
-        object.__setattr__(self, "geom_mesh_ids", mesh_ids)
-
-        if self.body_parent_ids is None:
-            body_parents = None
-        else:
-            body_parents = np.array(self.body_parent_ids, copy=True)
-            num_bodies = self.scene.num_bodies
-            if (
-                body_parents.ndim != 1
-                or body_parents.shape[0] != num_bodies
-                or body_parents.dtype.kind not in "iu"
-            ):
-                raise ValueError(
-                    f"ray collision body_parent_ids must be an integer array of shape "
-                    f"({num_bodies},)"
-                )
-            body_parents = body_parents.astype(np.intp)
-            if body_parents.size and (body_parents.min() < -1 or body_parents.max() >= num_bodies):
-                raise ValueError("ray collision body_parent_ids are outside [-1, num_bodies)")
-            for body_index in range(body_parents.shape[0]):
-                cursor = body_index
-                visited: set[int] = set()
-                while cursor >= 0:
-                    if cursor in visited:
-                        raise ValueError("ray collision body_parent_ids must be acyclic")
-                    visited.add(cursor)
-                    cursor = int(body_parents[cursor])
-            body_parents.setflags(write=False)
-        object.__setattr__(self, "body_parent_ids", body_parents)
+        object.__setattr__(
+            self,
+            "geom_mesh_ids",
+            geom_mesh_table(self.geom_mesh_ids, self.scene.geom_types, len(meshes), subject),
+        )
+        object.__setattr__(
+            self,
+            "body_parent_ids",
+            body_ancestry(self.body_parent_ids, self.scene.num_bodies, subject),
+        )
 
     @property
     def num_geoms(self) -> int:
@@ -475,11 +328,6 @@ class RayCasterCapabilities:
     supports_min_distance: bool = False
 
     def __post_init__(self) -> None:
-        if self.supports_tensor_pose_sync and not self.supports_pose_sync:
-            raise ValueError(
-                "supports_tensor_pose_sync requires supports_pose_sync; tensor "
-                "pose sync is a transport profile of the same pose lifecycle"
-            )
         if self.supports_geometry_sync and not self.supports_pose_sync:
             raise ValueError("supports_geometry_sync requires supports_pose_sync")
         if self.supports_tensor_geometry_sync and not (
@@ -499,24 +347,16 @@ class RayCasterCapabilities:
             raise ValueError("supports_host_normal requires supports_host_readback")
         if self.supports_tensor_normal and not self.supports_device_output:
             raise ValueError("supports_tensor_normal requires supports_device_output")
-        if self.supports_device_output and not (
-            self.supports_tensor_pose_sync and self.supports_tensor_rays
-        ):
-            raise ValueError("supports_device_output requires the complete tensor ray profile")
-        if bool(self.torch_devices) != self.supports_device_output:
-            raise ValueError(
-                "torch_devices must be declared if and only if device output is declared"
-            )
-        if self.stream_event_ownership not in (None, "caller"):
-            raise ValueError("ray tensor stream_event_ownership must be 'caller' or None")
-        if self.supports_device_output and self.stream_event_ownership is None:
-            raise ValueError("device output requires caller stream_event_ownership")
-        if len(set(self.torch_devices)) != len(self.torch_devices):
-            raise ValueError(f"ray caster Torch devices must be unique: {self.torch_devices}")
-        for device in self.torch_devices:
-            family, separator, index = device.partition(":")
-            if family not in {"cpu", "cuda"} or (separator and not index.isdigit()):
-                raise ValueError(f"invalid ray caster Torch device declaration: {device!r}")
+        require_plugin_tensor_profile(
+            "ray caster",
+            pose_sync=self.supports_pose_sync,
+            tensor_pose_sync=self.supports_tensor_pose_sync,
+            operation_flag=self.supports_tensor_rays,
+            profile="ray",
+            device_output=self.supports_device_output,
+            torch_devices=self.torch_devices,
+            stream_event_ownership=self.stream_event_ownership,
+        )
 
 
 @dataclass(frozen=True)
@@ -637,68 +477,6 @@ class RayTraceResult:
                 )
             if np.any(array[hit] < 0):
                 raise ValueError(f"ray trace {name} must be non-negative on hit rays")
-
-
-@dataclass(frozen=True)
-class RayPoseTensorView:
-    """Caller-owned Torch pose source bound by name and storage identity.
-
-    ``pos_w`` and ``quat_w`` are the public full-batch views named by
-    ``body_names`` with shapes ``(num_envs, num_bodies, 3)`` and
-    ``(num_envs, num_bodies, 4)`` in ``wxyz`` order. The caster aliases these
-    tensors in place; it never copies, reorders quaternions, or extends their
-    lifetime. They must remain float32 Torch tensors on the bound device with
-    positive non-overlapping strides and innermost stride one (packed packet
-    column blocks need not be globally contiguous) until the next tensor pose
-    update or ``close``.
-    """
-
-    body_names: tuple[str, ...]
-    pos_w: Any
-    quat_w: Any
-
-    def __post_init__(self) -> None:
-        if (
-            isinstance(self.body_names, (str, bytes))
-            or not isinstance(self.body_names, Sequence)
-            or not self.body_names
-        ):
-            raise TypeError("RayPoseTensorView body_names must be a non-empty sequence")
-        names = tuple(self.body_names)
-        if any(not isinstance(name, str) or not name for name in names):
-            raise TypeError("RayPoseTensorView body names must be non-empty strings")
-        if len(set(names)) != len(names):
-            raise ValueError(f"RayPoseTensorView body names must be unique: {names}")
-        object.__setattr__(self, "body_names", names)
-
-
-@dataclass(frozen=True)
-class RaySiteFrameDescription:
-    """Detached named-site-to-body transform."""
-
-    site_name: str
-    body_name: str
-    pos: np.ndarray
-    quat: np.ndarray
-
-    def __post_init__(self) -> None:
-        for name, value in (("site_name", self.site_name), ("body_name", self.body_name)):
-            if not isinstance(value, str) or not value:
-                raise TypeError(f"RaySiteFrameDescription {name} must be non-empty")
-        pos = np.asarray(self.pos, dtype=np.float64)
-        quat = np.asarray(self.quat, dtype=np.float64)
-        if pos.shape != (3,) or quat.shape != (4,):
-            raise ValueError("RaySiteFrameDescription pos/quat must be vectors (3)/(4)")
-        if not np.isfinite(pos).all() or not np.isfinite(quat).all():
-            raise ValueError("RaySiteFrameDescription pos/quat must be finite")
-        if not np.allclose(np.linalg.norm(quat), 1.0, rtol=1e-5, atol=1e-6):
-            raise ValueError("RaySiteFrameDescription quat must be unit wxyz")
-        pos = pos.copy()
-        quat = quat.copy()
-        pos.setflags(write=False)
-        quat.setflags(write=False)
-        object.__setattr__(self, "pos", pos)
-        object.__setattr__(self, "quat", quat)
 
 
 @dataclass(frozen=True)
@@ -860,7 +638,7 @@ class RayCaster(abc.ABC):
             "caster plugin with the tensor ray profile"
         )
 
-    def update_pose_tensor(self, pose: RayPoseTensorView) -> None:
+    def update_pose_tensor(self, pose: PoseTensorView) -> None:
         """Alias one full-batch caller-owned Torch pose view without copying.
 
         The view must exactly match the layout bound by ``bind_pose_layout``,
@@ -1027,50 +805,32 @@ class RayCaster(abc.ABC):
         return minimum
 
 
-@dataclass(frozen=True, slots=True)
-class RayCasterSpec:
-    """Declared package identity of one ray caster plugin."""
-
-    name: str
-    package: str
-    status: str
-
-
-RAY_CASTER_SPECS: tuple[RayCasterSpec, ...] = (
+RAY_CASTER_SPECS: tuple[PluginSpec, ...] = (
     # ``uniray`` is a separately distributed plugin package exposing
     # ``create_ray_caster(num_envs=..., num_rays=..., **kwargs) -> RayCaster``.
     # The factory resolves it lazily and fails closed with an actionable
     # dependency diagnostic when the package is not installed.
-    RayCasterSpec("uniray", "uniray", "available"),
+    PluginSpec("uniray", "uniray", "available"),
 )
 
 
-def ray_caster_spec(name: str) -> RayCasterSpec:
+def ray_caster_spec(name: str) -> PluginSpec:
     """Return one declared ray caster identity or raise a stable ``KeyError``."""
-    for spec in RAY_CASTER_SPECS:
-        if spec.name == name:
-            return spec
-    raise KeyError(f"unknown UniSim ray caster: {name!r}")
+    return find_plugin_spec(RAY_CASTER_SPECS, "ray caster", name)
 
 
 __all__ = [
     "RAY_CASTER_SPECS",
     "RayCaster",
     "RayCasterCapabilities",
-    "RayCasterSpec",
     "RayCollisionDescription",
-    "RayGeomType",
     "RayGeometryState",
     "RayGeometryTensorView",
-    "RayMeshDescription",
-    "RayPoseTensorView",
     "RaySceneDescription",
-    "RaySiteFrameDescription",
     "RayTraceFilter",
     "RayTraceTensorResult",
     "RayTraceOutputs",
     "RayTraceResult",
-    "ray_geom_type",
     "ray_caster_spec",
     "require_ray_trace_outputs",
     "require_ray_trace_query",

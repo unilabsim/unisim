@@ -12,7 +12,9 @@ import numpy as np
 from .adapters import adapter_spec
 from .batch_render import BatchRenderer, batch_renderer_spec
 from .contract import BackendError, SimBackend
-from .optional import OptionalDependencyError
+from .fake_ray import FakeRayCaster
+from .fake_render import FakeBatchRenderer
+from .plugin_dispatch import PluginFamily, create_plugin
 from .ray_query import RayCaster, ray_caster_spec
 from .scene import SceneCfg, require_scene_composition_support
 from .validation import (
@@ -511,6 +513,29 @@ def _create_backend(
     raise ValueError(f"unknown UniSim backend: {backend_type!r}")
 
 
+# Both plugin families are dispatched by one implementation: the manifest
+# lookup, the shape validation ahead of any import, the lazy package import,
+# and the fail-closed diagnostics are shared and only the declared family
+# differs. A batch renderer must also report the shape it was asked for.
+_RAY_CASTER_FAMILY: PluginFamily[RayCaster] = PluginFamily(
+    kind="ray caster",
+    lookup=ray_caster_spec,
+    base_type=RayCaster,
+    entry_point="create_ray_caster",
+    reference=FakeRayCaster,
+    fixed_shape=("num_envs", "num_rays"),
+)
+_BATCH_RENDERER_FAMILY: PluginFamily[BatchRenderer] = PluginFamily(
+    kind="batch renderer",
+    lookup=batch_renderer_spec,
+    base_type=BatchRenderer,
+    entry_point="create_batch_renderer",
+    reference=FakeBatchRenderer,
+    fixed_shape=("num_envs", "num_cameras", "width", "height"),
+    echoed=("num_envs", "num_cameras", "width", "height"),
+)
+
+
 def create_ray_caster(
     caster_type: str,
     *,
@@ -528,44 +553,12 @@ def create_ray_caster(
     with an actionable :class:`OptionalDependencyError`. The fixed batch shape
     ``(num_envs, num_rays)`` is validated before any plugin import.
     """
-    for name, value in (("num_envs", num_envs), ("num_rays", num_rays)):
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise TypeError(f"{name} must be an integer")
-        if value <= 0:
-            raise ValueError(f"{name} must be positive")
-    if caster_type == "fake":
-        from .fake_ray import FakeRayCaster
-
-        return FakeRayCaster(num_envs=num_envs, num_rays=num_rays, **kwargs)
-    try:
-        spec = ray_caster_spec(caster_type)
-    except KeyError:
-        raise ValueError(f"unknown UniSim ray caster: {caster_type!r}") from None
-    if spec.status != "available":
-        raise BackendError(f"ray caster '{caster_type}' is not currently available")
-    import importlib
-
-    try:
-        module = importlib.import_module(spec.package)
-    except ImportError as error:
-        raise OptionalDependencyError(
-            f"ray caster '{caster_type}' requires the optional package "
-            f"'{spec.package}', which is not installed; install it to use this caster"
-        ) from error
-    plugin_factory = getattr(module, "create_ray_caster", None)
-    if not callable(plugin_factory):
-        raise OptionalDependencyError(
-            f"ray caster package '{spec.package}' does not expose a callable "
-            "create_ray_caster entry point; the plugin contract requires "
-            "create_ray_caster(num_envs=..., num_rays=..., **kwargs) -> RayCaster"
-        )
-    caster = plugin_factory(num_envs=num_envs, num_rays=num_rays, **kwargs)
-    if not isinstance(caster, RayCaster):
-        raise BackendError(
-            f"ray caster '{caster_type}' factory returned {type(caster).__name__}, "
-            "which is not a unisim.RayCaster"
-        )
-    return caster
+    return create_plugin(
+        _RAY_CASTER_FAMILY,
+        caster_type,
+        {"num_envs": num_envs, "num_rays": num_rays},
+        kwargs,
+    )
 
 
 def create_batch_renderer(
@@ -591,60 +584,12 @@ def create_batch_renderer(
     plugin import, and a plugin that returns a renderer with another shape
     fails closed as well.
     """
-    shape = {"num_envs": num_envs, "num_cameras": num_cameras, "width": width, "height": height}
-    for name, value in shape.items():
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise TypeError(f"{name} must be an integer")
-        if value <= 0:
-            raise ValueError(f"{name} must be positive")
-    if renderer_type == "fake":
-        from .fake_render import FakeBatchRenderer
-
-        return FakeBatchRenderer(**shape, **kwargs)
-    try:
-        spec = batch_renderer_spec(renderer_type)
-    except KeyError:
-        raise ValueError(f"unknown UniSim batch renderer: {renderer_type!r}") from None
-    if spec.status != "available":
-        raise BackendError(
-            f"batch renderer '{renderer_type}' is declared with status {spec.status!r}; "
-            "its plugin package is not released and the renderer cannot be created"
-        )
-    import importlib
-
-    try:
-        module = importlib.import_module(spec.package)
-    except ImportError as error:
-        raise OptionalDependencyError(
-            f"batch renderer '{renderer_type}' requires the optional package "
-            f"'{spec.package}', which is not installed; install it to use this renderer"
-        ) from error
-    plugin_factory = getattr(module, "create_batch_renderer", None)
-    if not callable(plugin_factory):
-        raise OptionalDependencyError(
-            f"batch renderer package '{spec.package}' does not expose a callable "
-            "create_batch_renderer entry point; the plugin contract requires "
-            "create_batch_renderer(num_envs=..., num_cameras=..., width=..., height=..., "
-            "**kwargs) -> BatchRenderer"
-        )
-    renderer = plugin_factory(**shape, **kwargs)
-    if not isinstance(renderer, BatchRenderer):
-        raise BackendError(
-            f"batch renderer '{renderer_type}' factory returned {type(renderer).__name__}, "
-            "which is not a unisim.BatchRenderer"
-        )
-    actual = {
-        "num_envs": renderer.num_envs,
-        "num_cameras": renderer.num_cameras,
-        "width": renderer.width,
-        "height": renderer.height,
-    }
-    if actual != shape:
-        raise BackendError(
-            f"batch renderer '{renderer_type}' factory returned a renderer with "
-            f"{actual}, which does not match the requested {shape}"
-        )
-    return renderer
+    return create_plugin(
+        _BATCH_RENDERER_FAMILY,
+        renderer_type,
+        {"num_envs": num_envs, "num_cameras": num_cameras, "width": width, "height": height},
+        kwargs,
+    )
 
 
 def _warn_ignored_mujoco_options(

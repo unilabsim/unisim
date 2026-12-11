@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import sys
 import types
 
@@ -10,7 +9,7 @@ import numpy as np
 import pytest
 
 import unisim
-from unisim import FakeBatchRenderer, RenderGeomType, RenderSceneDescription
+from unisim import FakeBatchRenderer, GeomType, RenderSceneDescription
 from unisim.errors import BackendError
 from unisim.optional import OptionalDependencyError
 
@@ -21,9 +20,9 @@ FAKE = {"num_envs": 1, "num_cameras": 1, "width": 8, "height": 8}
 def released_spatialrt(monkeypatch) -> None:
     """Dispatch the declared SpatialRT identity as if its plugin were released."""
     monkeypatch.setattr(
-        importlib.import_module("unisim.factory"),
-        "batch_renderer_spec",
-        lambda name: unisim.BatchRendererSpec(name, name, "available"),
+        unisim.batch_render,
+        "BATCH_RENDERER_SPECS",
+        (unisim.PluginSpec("spatialrt", "spatialrt", "available"),),
     )
 
 
@@ -160,10 +159,10 @@ def test_public_exports_resolve():
     for name in (
         "BATCH_RENDERER_SPECS",
         "BatchRenderer",
-        "BatchRendererSpec",
+        "PluginSpec",
         "CameraAxes",
         "CameraSpec",
-        "RenderGeomType",
+        "GeomType",
         "RenderOutputSpec",
         "RenderResult",
         "RenderSceneDescription",
@@ -183,7 +182,7 @@ def test_public_exports_resolve():
 def test_scene_descriptor_round_trips_through_plain_numpy_containers():
     scene = RenderSceneDescription(
         body_names=(),
-        geom_types=(RenderGeomType.PLANE,),
+        geom_types=(GeomType.PLANE,),
         geom_sizes=np.zeros((1, 3)),
         geom_local_pos=np.zeros((1, 3)),
         geom_local_quat=np.array([[1.0, 0.0, 0.0, 0.0]]),

@@ -7,9 +7,9 @@ import pytest
 
 from unisim import (
     FakeRayCaster,
+    GeomType,
+    MeshDescription,
     RayCollisionDescription,
-    RayGeomType,
-    RayMeshDescription,
     RaySceneDescription,
     RayTraceFilter,
     UnsupportedCapabilityError,
@@ -17,7 +17,7 @@ from unisim import (
 
 
 def _scene(
-    geom_types: tuple[RayGeomType, ...] = (RayGeomType.SPHERE, RayGeomType.BOX),
+    geom_types: tuple[GeomType, ...] = (GeomType.SPHERE, GeomType.BOX),
     geom_body_ids: np.ndarray | None = None,
 ) -> RaySceneDescription:
     count = len(geom_types)
@@ -34,10 +34,10 @@ def _scene(
     )
 
 
-def _mesh() -> RayMeshDescription:
+def _mesh() -> MeshDescription:
     points = np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
     indices = np.array([0, 1, 2], dtype=np.int32)
-    return RayMeshDescription(asset_id="mesh:triangle", points=points, indices=indices)
+    return MeshDescription(asset_id="mesh:triangle", points=points, indices=indices)
 
 
 def test_mesh_descriptor_is_detached_and_validated() -> None:
@@ -45,7 +45,7 @@ def test_mesh_descriptor_is_detached_and_validated() -> None:
     assert mesh.points.dtype == np.float32
     assert mesh.indices.dtype == np.int32
     with pytest.raises(ValueError, match="positive area"):
-        RayMeshDescription(
+        MeshDescription(
             asset_id="degenerate",
             points=np.zeros((3, 3), dtype=np.float32),
             indices=np.array([0, 1, 2], dtype=np.int32),
@@ -71,7 +71,7 @@ def test_collision_descriptor_normalizes_identities_tags_and_mesh_mapping() -> N
 
 
 def test_collision_descriptor_rejects_invalid_identity_and_mesh_mapping() -> None:
-    scene = _scene((RayGeomType.MESH,))
+    scene = _scene((GeomType.MESH,))
     with pytest.raises(ValueError, match="unique"):
         RayCollisionDescription(scene=_scene(), geom_names=("same", "same"))
     with pytest.raises(ValueError, match="mesh geoms"):
@@ -150,7 +150,7 @@ def test_collision_descriptor_rejects_body_ancestry_cycles() -> None:
 
 def test_fake_reference_caster_consumes_public_mesh_descriptor() -> None:
     mesh = _mesh()
-    scene = _scene((RayGeomType.MESH,), np.zeros(1, dtype=np.intp))
+    scene = _scene((GeomType.MESH,), np.zeros(1, dtype=np.intp))
     collision = RayCollisionDescription(
         scene=scene,
         geom_names=("ground",),

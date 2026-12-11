@@ -6,17 +6,17 @@ UniSim 定义了 backend-neutral 的 ray-query 插件契约，使 ray caster 实
 
 ## 公开接口
 
-以下名称均可从 `unisim` 包根安全地惰性导出，实现位于 `unisim.ray_query`：
+以下名称均可从 `unisim` 包根安全地惰性导出。生命周期位于 `unisim.ray_query`；几何类型、mesh asset、位姿 view 与 site 坐标系是与 batch-render 契约共享的 descriptor，位于 `unisim.descriptors`：
 
 - `RayCaster` —— 抽象的插件生命周期：`materialize(scene)` → pose 更新 → trace → `close()`。
 - `RaySceneDescription` —— 冷路径消费的 backend-neutral 结构 of arrays（SoA）场景描述。
-- `RayCollisionDescription` / `RayMeshDescription` —— detached collision companion，携带 mesh topology、geom/mesh identity、semantic tag 与 body ancestry。
+- `RayCollisionDescription` / `MeshDescription` —— detached collision companion，携带 mesh topology、geom/mesh identity、semantic tag 与 body ancestry。
 - `RayCasterCapabilities` —— 细粒度的 capability 声明。
 - `RayTraceOutputs` / `RayTraceResult` —— 单次调用的输出请求与结果容器。
 - `RayTraceFilter` —— 不可变的静态 geom/body/tag filter 请求。
-- `RayPoseTensorView` / `RayTraceTensorResult` —— 调用方持有的 Torch pose 输入，以及 caster 持有、可复用的 Torch 结果 view。
-- `RayGeomType` —— 几何基元类型（`plane`、`sphere`、`box`、`cylinder`、`capsule`、`ellipsoid`，以及预留的 `mesh`）。
-- `ray_geom_type(...)` —— fail-closed 的原生 MuJoCo geom code/名称映射辅助函数。
+- `PoseTensorView` / `RayTraceTensorResult` —— 调用方持有的 Torch pose 输入，以及 caster 持有、可复用的 Torch 结果 view。
+- `GeomType` —— 几何基元类型（`plane`、`sphere`、`box`、`cylinder`、`capsule`、`ellipsoid`，以及预留的 `mesh`）。
+- `geom_type(...)` —— fail-closed 的原生 MuJoCo geom code/名称映射辅助函数。
 - `require_ray_trace_outputs(...)` —— fail-closed 的输出协商辅助函数。
 - `require_ray_trace_query(...)` —— fail-closed 的静态 filter 与最小距离协商辅助函数。
 - `RAY_CASTER_SPECS` / `ray_caster_spec(...)` —— 已声明的插件清单。
@@ -32,13 +32,13 @@ host profile 只接受 NumPy；训练 profile 接受 Torch tensor，但不改变
 
 `RaySceneDescription` 为每个 geom 携带一条 SoA 记录：`geom_types`、`geom_sizes` `(n, 3)`、`geom_local_pos` `(n, 3)`、`geom_local_quat` `(n, 4)`（单位 `wxyz` 四元数）和 `geom_body_ids` `(n,)`，外加显式的 `num_bodies`。`body_names` 是公开 body 轴；MuJoCo family 中的匿名 body 会获得稳定的 `body_<i>` alias。可选 body-name 选择会选取并重排该轴，同时 remap geom body ID；缺失、重复或空名称 fail closed。geom 在其所属 body 的局部坐标系中表达。尺寸遵循 MuJoCo 风格的基元约定：sphere 为 `(radius, 0, 0)`；box 为半尺寸 `(x, y, z)`；cylinder 与 capsule 为 `(radius, half_length, 0)`，轴向为局部 `+z`；ellipsoid 为半轴 `(x, y, z)`；plane 是无限的局部 `z = 0` 平面，法线为 `+z`，忽略其尺寸。所有数组在构造时校验、拷贝并写保护；非法输入 fail closed。
 
-MuJoCo family 后端通过 `SimBackend.get_ray_scene_description(body_names=None)` 提供该投影，并用 `ray_geom_type` 映射 MuJoCo geom code。投影仅保留 `contype` 或 `conaffinity` 非零的 geom；两个掩码均为零的纯视觉 geom 会被排除。该调用是冷路径元数据；ray 热路径不会解析 model 或刷新 descriptor。Motrix 投影仅覆盖编译几何与原生 runtime 完全一致的已审计 source；生成式 hfield 地形、附加 fragment、逐行 mesh variant，以及异构 fixed-variant source 会 fail closed，而不是静默遗漏或错误表示 runtime 几何。
+MuJoCo family 后端通过 `SimBackend.get_ray_scene_description(body_names=None)` 提供该投影，并用 `geom_type` 映射 MuJoCo geom code。ray 投影与 render 投影通过 `unisim.backend.mujoco_projection` 中同一组读取器读取 model，因此同一个 model 的 mesh 或 heightfield asset 在两份 descriptor 中完全一致。投影仅保留 `contype` 或 `conaffinity` 非零的 geom；两个掩码均为零的纯视觉 geom 会被排除。该调用是冷路径元数据；ray 热路径不会解析 model 或刷新 descriptor。Motrix 投影仅覆盖编译几何与原生 runtime 完全一致的已审计 source；生成式 hfield 地形、附加 fragment、逐行 mesh variant，以及异构 fixed-variant source 会 fail closed，而不是静默遗漏或错误表示 runtime 几何。
 
 companion 只覆盖 collision geometry 与 ray query。Public materialized terrain projection、hfield grid metadata 与 subterrain identity 由 #474 单独跟踪。
 
 本阶段 Motrix collision descriptor 仅支持 primitive：source hfield/mesh geometry fail closed，因为 MotrixSim 的归一化与 native mesh introspection 不同于 detached MuJoCo source 投影。
 
-`SimBackend.get_ray_collision_description(body_names=None)` 返回 companion `RayCollisionDescription`。它携带 `geom_names`、opaque 且 source-qualified 的 `geom_tags`、去重后的 `RayMeshDescription` asset、`geom_mesh_ids`，以及可选的无环 `body_parent_ids`。Parent ID 描述选中 public body 轴内的 ancestry；被省略的 native ancestor 会成为该轴的 root，因此需要完整 ancestor exclusion 的 caller 应选中相关 ancestor 链。Geom instance identity 是其 public index/name；mesh asset identity 独立于实例，多个 geom 可引用同一个 asset。两者仅在同一个 descriptor/materialization 生命周期内稳定；rebuild 会生成新 descriptor 并使旧 identity 失效。tag 没有 universal vocabulary：MuJoCo-family adapter 当前输出 `mujoco:geom_group:<n>` 作为 opaque、source-qualified tag，caller 通过 public descriptor 选择 tag，而不是使用 native 字段。所有数组均 detached 且写保护；native model、native mesh、Warp array、pointer 与 USD prims 均不跨过边界。
+`SimBackend.get_ray_collision_description(body_names=None)` 返回 companion `RayCollisionDescription`。它携带 `geom_names`、opaque 且 source-qualified 的 `geom_tags`、去重后的 `MeshDescription` asset、`geom_mesh_ids`，以及可选的无环 `body_parent_ids`。Parent ID 描述选中 public body 轴内的 ancestry；被省略的 native ancestor 会成为该轴的 root，因此需要完整 ancestor exclusion 的 caller 应选中相关 ancestor 链。Geom instance identity 是其 public index/name；mesh asset identity 独立于实例，多个 geom 可引用同一个 asset。两者仅在同一个 descriptor/materialization 生命周期内稳定；rebuild 会生成新 descriptor 并使旧 identity 失效。tag 没有 universal vocabulary：MuJoCo-family adapter 当前输出 `mujoco:geom_group:<n>` 作为 opaque、source-qualified tag，caller 通过 public descriptor 选择 tag，而不是使用 native 字段。所有数组均 detached 且写保护；native model、native mesh、Warp array、pointer 与 USD prims 均不跨过边界。
 
 Portable mesh/hfield caller 通过 `collision=...` 将该 companion 传给 caster factory，并 materialize `collision.scene`；不需要 backend-specific builder。
 
@@ -53,7 +53,7 @@ Portable mesh/hfield caller 通过 `collision=...` 将该 companion 传给 caste
 tensor profile 额外要求显式绑定 pose 布局：
 
 1. `bind_pose_layout(body_names)` 只解析一次不可变 body 顺序，且必须等于 `scene.body_names`。
-2. `update_pose_tensor(RayPoseTensorView)` 传入调用方持有的 float32 Torch `(E, B, 3)` position 与 `(E, B, 4)` `wxyz` quaternion，并位于已声明设备。pose source 可以是 packed-strided view（例如 host-bridge packet 的列块），但最后一维 stride 必须为 1，且所有 stride 为正、不重叠；不支持的布局 fail closed。
+2. `update_pose_tensor(PoseTensorView)` 传入调用方持有的 float32 Torch `(E, B, 3)` position 与 `(E, B, 4)` `wxyz` quaternion，并位于已声明设备。pose source 可以是 packed-strided view（例如 host-bridge packet 的列块），但最后一维 stride 必须为 1，且所有 stride 为正、不重叠；不支持的布局 fail closed。
 3. `trace_tensor(ray_origins, ray_directions, max_distance, env_ids=None, outputs=None, min_distance=0.0, ray_filter=None)` 返回 persistent Torch view。
 
 caster alias pose 存储而不是复制它；公开 quaternion 存储保持 `wxyz`，如需组件重排则在 kernel 内完成，并在下一次 tensor pose update 时替换 alias。场景替换是重建而不是变更：close，materialize 新 descriptor，然后重新 bind。
@@ -107,8 +107,8 @@ capability 构造会做内部交叉校验：tensor pose sync 隐含 pose sync；
 
 ## 参考实现与一致性
 
-`FakeRayCaster` 以 NumPy 对基元与三角形 mesh 做解析求交，并提供 CPU Torch transport profile；mesh geom 要求 public `RayCollisionDescription` companion。它可以在没有 MuJoCo、Warp 或任何引擎 SDK 的环境中运行核心契约测试。`assert_ray_caster_conformance(caster)` 覆盖生命周期顺序、具有已知解析距离的规范地面场景、capability 声明的输出、声明时的富查询、两种 ray profile、选中行以及 fail-closed 拒绝——插件作者应对自己的实现运行该检查。
+`FakeRayCaster` 以 NumPy 对基元与三角形 mesh 做解析求交，并提供 CPU Torch transport profile；其 body 位姿与 CPU tensor 输入校验通过 `unisim.fake_tensor` 与 `FakeBatchRenderer` 共享；mesh geom 要求 public `RayCollisionDescription` companion。它可以在没有 MuJoCo、Warp 或任何引擎 SDK 的环境中运行核心契约测试。`assert_ray_caster_conformance(caster)` 覆盖生命周期顺序、具有已知解析距离的规范地面场景、capability 声明的输出、声明时的富查询、两种 ray profile、选中行以及 fail-closed 拒绝——插件作者应对自己的实现运行该检查。
 
 ## 插件发现
 
-`RAY_CASTER_SPECS` 声明插件身份（当前为 `uniray`）。插件包必须在顶层暴露 `create_ray_caster(num_envs=..., num_rays=..., **kwargs) -> RayCaster`；UniSim 工厂惰性导入它，校验返回值是 `RayCaster`，并在缺少包或入口点时给出可操作的 `OptionalDependencyError`。未知的 caster 名称抛出 `ValueError`。
+`RAY_CASTER_SPECS` 以 `PluginSpec` 记录声明插件身份（当前为 `uniray`），`create_ray_caster()` 运行在与 `create_batch_renderer()` 相同的分发上；只有已声明的插件族不同。插件包必须在顶层暴露 `create_ray_caster(num_envs=..., num_rays=..., **kwargs) -> RayCaster`；UniSim 工厂惰性导入它，校验返回值是 `RayCaster`，并在缺少包或入口点时给出可操作的 `OptionalDependencyError`。未知的 caster 名称抛出 `ValueError`。

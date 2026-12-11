@@ -603,3 +603,48 @@ def test_mujoco_ray_collision_projection_materializes_mesh_and_hfield(
     assert all(mesh.indices.dtype == np.int32 for mesh in collision.meshes)
     np.testing.assert_array_equal(collision.geom_mesh_ids, [0, 1])
     backend.close()
+
+
+def test_mujoco_ray_collision_projection_reads_every_mesh_asset() -> None:
+    # Regression: the projection sliced the 2-D ``mesh_face`` table with a flat
+    # range, so a model with more than one mesh asset could not be projected.
+    xml = """<mujoco model='ray-collision-meshes'>
+      <asset>
+        <mesh name='first' vertex='0 0 0 0.1 0 0 0 0.1 0 0 0 0.1'
+              face='0 2 1 0 1 3 0 3 2 1 2 3'/>
+        <mesh name='second' vertex='0 0 0 0.2 0 0 0 0.2 0 0 0 0.2'
+              face='0 2 1 0 1 3 0 3 2 1 2 3'/>
+        <mesh name='third' vertex='0 0 0 0.3 0 0 0 0.3 0 0 0 0.3'
+              face='0 2 1 0 1 3 0 3 2 1 2 3'/>
+      </asset>
+      <worldbody>
+        <geom name='first_geom' type='mesh' mesh='first'/>
+        <geom name='second_geom' type='mesh' mesh='second'/>
+        <geom name='third_geom' type='mesh' mesh='third'/>
+      </worldbody>
+    </mujoco>"""
+    model = mujoco.MjModel.from_xml_string(xml)
+
+    collision = ray_collision_from_mujoco_model(model)
+
+    assert collision.geom_names == ("first_geom", "second_geom", "third_geom")
+    assert [mesh.asset_id for mesh in collision.meshes] == [
+        "mujoco:mesh:first",
+        "mujoco:mesh:second",
+        "mujoco:mesh:third",
+    ]
+    for mesh in collision.meshes:
+        data_id = int(model.mesh(mesh.asset_id.removeprefix("mujoco:mesh:")).id)
+        vertex_address = int(model.mesh_vertadr[data_id])
+        vertex_count = int(model.mesh_vertnum[data_id])
+        face_address = int(model.mesh_faceadr[data_id])
+        face_count = int(model.mesh_facenum[data_id])
+        # Each asset is its own compiled vertices and faces; MuJoCo may have
+        # recentered the mesh on its center of mass, which the geom pose undoes.
+        np.testing.assert_array_equal(
+            mesh.points,
+            model.mesh_vert[vertex_address : vertex_address + vertex_count],
+        )
+        np.testing.assert_array_equal(
+            mesh.indices.reshape(-1, 3), model.mesh_face[face_address : face_address + face_count]
+        )

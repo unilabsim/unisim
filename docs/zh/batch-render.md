@@ -10,12 +10,13 @@ UniSim 定义了 backend-neutral 的批量相机渲染契约，使渲染器实�
 
 - `BatchRenderer` —— 抽象的插件生命周期：`materialize(scene)` → pose 更新 → `bind_cameras(cameras)` → `render()` / `render_tensor()` → `rebuild(scene)` → `close()`。
 - `RenderSceneDescription` —— 冷路径消费的 detached 视觉场景。
-- `RenderGeomType` —— 视觉几何类型（`plane`、`sphere`、`box`、`cylinder`、`capsule`、`ellipsoid`、`mesh`）。
+- `GeomType` / `geom_type(...)` —— 几何类型（`plane`、`sphere`、`box`、`cylinder`、`capsule`、`ellipsoid`、`mesh`），以及从类型名或 MuJoCo geom code 出发、fail-closed 的映射，与 ray-query 契约共享。
+- `MeshDescription` / `PoseTensorView` / `SiteFrameDescription` —— mesh asset、调用方持有的 Torch 位姿 view 与 site 坐标系，与 ray-query 契约共享。
 - `CameraSpec` / `CameraAxes` / `camera_axes_vectors(...)` —— 单个针孔相机、其坐标轴约定，以及每种约定的单位坐标轴。
 - `RendererCapabilities` —— 细粒度的 capability 声明。
 - `RenderOutputSpec` / `RenderResult` / `RenderTensorResult` —— 固定的输出格式，以及 host 与 Torch 结果容器。
 - `require_render_scene_support(...)` / `require_camera_support(...)` —— fail-closed 的协商辅助函数。
-- `BATCH_RENDERER_SPECS` / `batch_renderer_spec(...)` —— 已声明的插件清单。
+- `BATCH_RENDERER_SPECS` / `batch_renderer_spec(...)` —— 已声明的插件清单，是由 `PluginSpec` 记录组成的 tuple。
 - `create_batch_renderer(...)` —— 惰性工厂分发。
 - `FakeBatchRenderer` —— NumPy 解析参考渲染器。
 - `assert_batch_renderer_conformance(...)` —— 供插件作者复用的一致性检查。
@@ -23,13 +24,13 @@ UniSim 定义了 backend-neutral 的批量相机渲染契约，使渲染器实�
 
 ## 类型边界
 
-host profile 只使用 NumPy：场景、相机、位姿、环境原点与 `render()` 结果都是 NumPy 数组。tensor profile 通过 `update_pose_tensor()` 与 `render_tensor()` 接收并返回 Torch tensor，但不改变包导入行为。引擎原生 model 与 data、Warp 数组、CUDA 指针、stream、event、光场 capsule 以及任何其他渲染器私有类型都不得出现在签名或结果中。导入 `unisim` 不会导入任何引擎 SDK 或 Torch；契约位于 `unisim.batch_render`，参考渲染器位于 `unisim.fake_render`，MuJoCo family 投影位于 `unisim.backend.render_scene`。插件包由 `create_batch_renderer()` 惰性导入，tensor 方法惰性导入 Torch，缺失的包或入口会 fail closed。
+host profile 只使用 NumPy：场景、相机、位姿、环境原点与 `render()` 结果都是 NumPy 数组。tensor profile 通过 `update_pose_tensor()` 与 `render_tensor()` 接收并返回 Torch tensor，但不改变包导入行为。引擎原生 model 与 data、Warp 数组、CUDA 指针、stream、event、光场 capsule 以及任何其他渲染器私有类型都不得出现在签名或结果中。导入 `unisim` 不会导入任何引擎 SDK 或 Torch；契约位于 `unisim.batch_render`，参考渲染器位于 `unisim.fake_render`，MuJoCo family 投影位于 `unisim.backend.render_scene`。与 ray-query 契约共享的 descriptor 与表校验位于 `unisim.descriptors`，tensor profile 规则与 Torch 设备标签文法位于 `unisim.tensor_profile`，插件分发位于 `unisim.plugin_dispatch`；它们同样不导入任何引擎 SDK 或 Torch。插件包由 `create_batch_renderer()` 惰性导入，tensor 方法惰性导入 Torch，缺失的包或入口会 fail closed。
 
 ## 场景描述
 
 `RenderSceneDescription` 是经过校验、detached 且写保护的 SoA 结构，为每个 geom 携带一条记录：`geom_types`、`geom_sizes` `(G, 3)`、`geom_local_pos` `(G, 3)`、`geom_local_quat` `(G, 4)`（单位 `wxyz`）、`geom_body_ids` `(G,)` 与 `geom_colors` `(G, 4)`，外加动态 body 轴 `body_names`。尺寸沿用 ray-query 场景的 MuJoCo 风格基元约定。`geom_body_ids` 为 `-1` 的 geom 是静态的：其位姿已经表达在环境局部坐标系中，渲染器把它烘焙进背景。其余每个 geom 属于它所指名的动态 body，表达在该 body 的坐标系中，渲染器按 body 把这些 geom 归入 dynamic registry，并用公开的位姿来源对其摆位姿。`geom_names` 默认为 `geom_<i>`，`geom_tags` 是 opaque 且 source-qualified 的标签，`body_parent_ids` 是可选的无环动态 body ancestry，`approximations` 列出与原生渲染器不一致的冷路径转换的 opaque 标签。
 
-`geom_colors` 是 `[0, 1]` 内已解析的 display-referred sRGB RGBA 值；小于 1 的 alpha 即透明度，渲染器必须声明该能力。plane 是其 geom 坐标系中法线为 `+z` 的无限 `z = 0` 平面，并忽略自身尺寸。mesh geom 通过 `geom_mesh_ids` 引用一个去重后的 `RayMeshDescription` asset；其 float32 点与扁平三角形索引位于 geom 坐标系中，零面积三角形会被拒绝。这里有意复用 ray-query 契约的 mesh 类型，使消费者为两条感知路径绑定同一份 mesh 表示。
+`geom_colors` 是 `[0, 1]` 内已解析的 display-referred sRGB RGBA 值；小于 1 的 alpha 即透明度，渲染器必须声明该能力。plane 是其 geom 坐标系中法线为 `+z` 的无限 `z = 0` 平面，并忽略自身尺寸。mesh geom 通过 `geom_mesh_ids` 引用一个去重后的 `MeshDescription` asset；其 float32 点与扁平三角形索引位于 geom 坐标系中，零面积三角形会被拒绝。mesh asset 是两条感知契约共享的 descriptor 之一，因此消费者为 ray 路径与 render 路径绑定同一份 mesh 表示，并且两个场景描述用同一套规则校验各自的表。`geom_types` 可以由类型名、`GeomType` 成员或 MuJoCo geom code 构造，并始终以 `GeomType` 成员存储；`axes` 与 `camera_axes` 始终以 `CameraAxes` 成员存储。
 
 ## 相机
 
@@ -42,7 +43,7 @@ host profile 只使用 NumPy：场景、相机、位姿、环境原点与 `rende
 1. `materialize(scene)` 在冷路径绑定视觉场景。场景含有渲染器未声明的特性时 fail closed，重复 materialize 会失败，并且在 pose 更新写入之前，每个动态 body 的位姿都是单位位姿。
 2. `bind_pose_layout(body_names)` 固定 tensor profile 的动态 body 身份轴。名称必须等于场景的 `body_names`，且 layout 只绑定一次。
 3. `bind_cameras(cameras)` 恰好绑定 `num_cameras` 个相机，它们与渲染器分辨率一致、使用已声明的坐标轴约定，并且只指名已 materialize 场景中的 body。挂载与 filter 名称在此一次性解析；渲染从不解析名称。再次绑定会替换之前的相机集合。
-4. `update_pose(body_pos, body_quat, env_ids=None)` 以 `(rows, num_bodies, 3)` 与 `(rows, num_bodies, 4)` 数组写入世界坐标系位姿，或者由 `update_pose_tensor(pose)` 为整个 batch alias 一个调用方持有的 `RayPoseTensorView`。
+4. `update_pose(body_pos, body_quat, env_ids=None)` 以 `(rows, num_bodies, 3)` 与 `(rows, num_bodies, 4)` 数组写入世界坐标系位姿，或者由 `update_pose_tensor(pose)` 为整个 batch alias 一个调用方持有的 `PoseTensorView`。
 5. `render(env_ids=None, env_origins=None)` 返回 detached 的 host 结果，`render_tensor(env_origins=None, env_ids=None)` 返回持久的设备 view。`env_origins` 是环境坐标系原点在世界坐标系中的 `(num_envs, 3)` 数组，`None` 表示零原点；`env_ids` 选取经校验的行子集，结果行遵循该顺序。
 6. `rebuild(scene)` 在冷路径替换场景。拓扑、尺寸与 mesh asset 只能在此改变，替换会使 pose layout、已绑定的相机以及此前返回的每个 view 失效。
 7. `close()` 释放渲染器，可重复调用，并使之后的每次调用都失败。
@@ -82,6 +83,8 @@ renderer.close()
 
 `SimBackend.get_render_scene_description(visual_groups=(0, 1, 2), textures="reject")` 与 `SimBackend.get_render_cameras(camera_names, width=..., height=..., far=...)` 在冷路径投影 canonical 视觉场景。MuJoCo 后端读取其 playback model，即 body 与 ancestry 同物理模型一致的 visual twin；MJWarp 后端以同样的方式编译已校验的 playback 文件。当一个场景无法描述所有环境时，两者都 fail closed：逐环境 fixed variant 与生成地形会被拒绝。
 
+两个后端运行的是同一个 `RenderProjection` 实现，各自只提供彼此不同的四项事实：视觉 model、物理 model、当前的物理 `geom_size` 表，以及各环境是否不同。该投影与 ray-collision 投影通过 `unisim.backend.mujoco_projection` 中同一组读取器读取 model——body 别名、geom 表、geom 名称与标签、mesh asset 以及 heightfield 三角化——因此同一个 model 的两份 descriptor 在 asset 上绝不会不一致。
+
 当 geom 的 group 位于 `visual_groups` 中（MuJoCo 默认可见的 group 为 0 到 2）且解析后的 alpha 为正时，该 geom 被启用，因此纯碰撞 geom 绝不会在渲染中留下残影。静态 body 的 geom 被烘焙进环境局部坐标系，带关节或 mocap 的 body 的 geom 挂接到该 body，焊接在其上的 body 的 geom 并入该 body，因此动态轴只包含物理能够摆位姿的 body。每个被摆位姿的 body 都必须在物理模型中以同名存在、在物理模型中同样带关节或为 mocap，并且相对于其被摆位姿的父级保持相同的偏移；物理无法驱动的被摆位姿 body 会使投影失败，而不是产出永远不会动的几何。
 
 | 源特性 | 本阶段的处理 |
@@ -101,11 +104,11 @@ renderer.close()
 
 ## 参考实现与一致性检查
 
-`FakeBatchRenderer` 是基于 `FakeRayCaster` 构建的 NumPy 解析渲染器。它声明 host readback、pose sync、动态 body、基元、mesh、plane、相机 filter、rebuild、CPU 上完整的 tensor profile、两种坐标轴约定以及固定相机 chunk。它的深度对契约中的解析曲面是精确的；它的 RGB 是对 `geom_colors` 的头灯 Lambert 着色，并不与任何引擎渲染器物理一致，因此一致性检查比较的是深度与表面身份，从不比较 RGB 值。`assert_batch_renderer_conformance(renderer, depth_atol=0.02)` 用一个 canonical 场景（一块无限地面上方悬着一块由单个动态 body 持有的宽大薄板，由位于其上方两米处的相机观察）走完整个生命周期：特性协商、相机绑定、行选择、环境原点、在 `far` 处的裁剪、pose sync、相机 filter、Torch 可用时的 tensor profile、rebuild 与 close。它会修改并关闭渲染器，因此应在专用实例上运行；`depth_atol` 为背景是近似的渲染器放宽深度检查。
+`FakeBatchRenderer` 是基于 `FakeRayCaster` 构建的 NumPy 解析渲染器；两个 fake 的 body 位姿与 CPU tensor 输入校验都取自 `unisim.fake_tensor`，因此它们接受同一套 tensor profile，并给出相同的诊断。它声明 host readback、pose sync、动态 body、基元、mesh、plane、相机 filter、rebuild、CPU 上完整的 tensor profile、两种坐标轴约定以及固定相机 chunk。它的深度对契约中的解析曲面是精确的；它的 RGB 是对 `geom_colors` 的头灯 Lambert 着色，并不与任何引擎渲染器物理一致，因此一致性检查比较的是深度与表面身份，从不比较 RGB 值。`assert_batch_renderer_conformance(renderer, depth_atol=0.02)` 用一个 canonical 场景（一块无限地面上方悬着一块由单个动态 body 持有的宽大薄板，由位于其上方两米处的相机观察）走完整个生命周期：特性协商、相机绑定、行选择、环境原点、在 `far` 处的裁剪、pose sync、相机 filter、Torch 可用时的 tensor profile、rebuild 与 close。它会修改并关闭渲染器，因此应在专用实例上运行；`depth_atol` 为背景是近似的渲染器放宽深度检查。
 
 ## 插件发现
 
-`BATCH_RENDERER_SPECS` 以包名 `spatialrt`、状态 `planned` 声明 `spatialrt`：该包尚未发布，`create_batch_renderer("spatialrt")` 会在任何导入之前以 `BackendError` fail closed。插件需暴露 `create_batch_renderer(num_envs=..., num_cameras=..., width=..., height=..., **kwargs) -> BatchRenderer`。工厂在导入任何内容之前先校验四个形状整数，惰性导入可用的插件，在包或入口缺失时抛出 `OptionalDependencyError`，并在插件返回的不是 `BatchRenderer` 或其形状与请求不符时抛出 `BackendError`。`"fake"` 选择包内的参考渲染器。该状态在接纳此插件的 UniSim 变更中变为 `available`。
+`BATCH_RENDERER_SPECS` 以包名 `spatialrt`、状态 `planned` 声明 `spatialrt`：该包尚未发布，`create_batch_renderer("spatialrt")` 会在任何导入之前以 `BackendError` fail closed。插件需暴露 `create_batch_renderer(num_envs=..., num_cameras=..., width=..., height=..., **kwargs) -> BatchRenderer`。工厂在导入任何内容之前先校验四个形状整数，惰性导入可用的插件，在包或入口缺失时抛出 `OptionalDependencyError`，并在插件返回的不是 `BatchRenderer` 或其形状与请求不符时抛出 `BackendError`。`"fake"` 选择包内的参考渲染器。清单记录是 `PluginSpec`，所用的分发与 `create_ray_caster()` 运行的是同一个；只有已声明的插件族不同。该状态在接纳此插件的 UniSim 变更中变为 `available`。
 
 ## 本阶段的范围
 
