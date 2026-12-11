@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.10.0 - 2026-12-12
 
 - **Breaking (tensor-only ray query):** removed NumPy `update_pose()`, `update_geometry()`, `trace()`, and `RayTraceResult`, together with `supports_pose_sync`, `supports_host_readback`, `supports_host_normal`, and `supports_geometry_sync`. `RayCaster`, `FakeRayCaster`, and `uniray` now expose only the tensor lifecycle. `RayGeometryState` remains solely as a cold-path descriptor; runtime geometry updates use `RayGeometryTensorView` on the caller's device and stream.
 - **Breaking (Python baseline):** raised `requires-python` to `>=3.11,<3.14` (Motphys/UniLab#2722). Python 3.10 reached end of life in October 2026 and is no longer installable; the `Programming Language :: Python :: 3.10` classifier and the `python_version >= '3.11'` markers on the `scene-compiler`, `mujoco`, and `mjwarp` extras are removed, Ruff/mypy/pyright target Python 3.11, `scripts/diagnostics/check_newton_runtime.py` checks for Python >=3.11, and CI tests on Python 3.11.
