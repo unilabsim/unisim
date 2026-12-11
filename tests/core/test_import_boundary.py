@@ -155,7 +155,7 @@ import sys
 # The conformance helper may probe whether Torch exists and the factory has to
 # try the plugin package, so both fail as if they were not installed. Every
 # other optional runtime must not be looked up at all.
-absent = {'torch', 'spatialrt'}
+absent = {'torch', 'uniraster'}
 blocked = {'unilab', 'mujoco', 'mjbatch', 'motrixsim', 'pydrake', 'warp', 'newton', 'genesis',
            'superdex', 'isaacgym', 'isaacsim', 'uniray', 'viser', 'trimesh', 'omni'}
 
@@ -196,21 +196,21 @@ unisim.assert_batch_renderer_conformance(
     unisim.create_batch_renderer('fake', num_envs=1, num_cameras=2, width=8, height=8))
 # The shipped identity is only planned, so it is refused before any import.
 try:
-    unisim.create_batch_renderer('spatialrt', num_envs=1, num_cameras=1, width=8, height=8)
+    unisim.create_batch_renderer('uniraster', num_envs=1, num_cameras=1, width=8, height=8)
 except BackendError:
     pass
 else:
     raise AssertionError('a planned renderer must not be created')
 # Dispatched as released, the lazy plugin import still fails closed.
 unisim.perception.batch_render.BATCH_RENDERER_SPECS = (
-    PluginSpec('spatialrt', 'spatialrt', 'available'),
+    PluginSpec('uniraster', 'uniraster', 'available'),
 )
 try:
-    unisim.create_batch_renderer('spatialrt', num_envs=1, num_cameras=1, width=8, height=8)
+    unisim.create_batch_renderer('uniraster', num_envs=1, num_cameras=1, width=8, height=8)
 except OptionalDependencyError:
     pass
 else:
-    raise AssertionError('spatialrt must fail closed without the plugin')
+    raise AssertionError('uniraster must fail closed without the plugin')
 loaded = (absent | blocked).intersection(sys.modules)
 assert not loaded, loaded
 """

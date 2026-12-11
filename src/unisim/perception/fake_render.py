@@ -113,7 +113,7 @@ class FakeBatchRenderer(FakePoseSource, BatchRenderer):
         supports_device_output=True,
         torch_devices=("cpu",),
         stream_event_ownership="caller",
-        camera_axes=(CameraAxes.OPENGL, CameraAxes.ROS),
+        camera_axes=(CameraAxes.OPENGL,),
         camera_chunking="fixed",
     )
 

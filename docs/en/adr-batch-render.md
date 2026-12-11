@@ -34,21 +34,21 @@ Duplicating the MuJoCo projection had a concrete cost. The ray-collision project
 
 The #614 sketch passed `cameras` to `render_tensor()` on the hot path. `CameraSpec` names a mount body, an optional mount site, and hidden bodies and geoms by name, so resolving it per call would put name resolution on the hot path and break the step- and reset-time invariant. `bind_cameras()` therefore resolves the camera set once and renders use the bound set, while the output shape stays fixed at `(num_envs, num_cameras, height, width, 4)`.
 
-A MuJoCo camera is an OpenGL frame that looks along `-Z` with `+Y` up. The contract names the two conventions it supports, `opengl` and `ros`, rather than a MuJoCo-specific one.
+A MuJoCo camera is an OpenGL frame that looks along `-Z` with `+Y` up. The contract keeps only this `opengl` convention so camera semantics have one canonical definition.
 
 ### Persistent outputs, caller-owned poses and streams
 
-The tensor profile follows the ray tensor lifecycle. `update_pose_tensor()` aliases one caller-owned pose view and never copies, `render_tensor()` launches on the caller's current stream without host readback or implicit synchronization, and its result is a `float16` view into a renderer-owned buffer that the next render with the same row count reuses. A consumer that keeps a result copies it. `supports_variants` and `supports_dynamic_geometry` are reserved and must stay `False`: topology changes go through `rebuild()`, and this revision has no per-environment scene axis.
+The tensor profile follows the ray tensor lifecycle. `update_pose_tensor()` aliases one caller-owned pose view and never copies, `render_tensor()` launches on the caller's current stream without host readback or implicit synchronization, and its result is a `float16` view into a renderer-owned buffer that the next render with the same row count reuses. A consumer that keeps a result copies it. Device-only renderers need not implement NumPy pose writes or host readback; those host capabilities are independent of the tensor profile. `supports_variants` and `supports_dynamic_geometry` are reserved and must stay `False`: topology changes go through `rebuild()`, and this revision has no per-environment scene axis.
 
 ### A declared plugin identity is not a released plugin
 
-`BATCH_RENDERER_SPECS` declares `spatialrt` with the status `planned`. The base package documents and dispatches the plugin boundary, but it does not claim that a renderer exists before its package is released and validated. The status becomes `available` in the UniSim change that accepts the plugin.
+`BATCH_RENDERER_SPECS` declares `uniraster` with the status `planned`. The base package documents and dispatches the plugin boundary, but it does not claim that a renderer exists before its package is released and validated. The status becomes `available` in the UniSim change that accepts the plugin.
 
 ## Consequences
 
 Consumers can bind a batch renderer from public descriptors without an engine model, and plugin authors get a conformance check that compares depth and surface identity against analytic ground truth. A single canonical scene keeps the first revision honest: anything per-environment fails closed instead of rendering authored geometry.
 
-The contract is deliberately narrow. Textured and physically based materials, transparency beyond an alpha channel, deformation, per-environment variants, and runtime geometry transport remain out of scope. The reference renderer runs on the CPU and its RGB shading is illustrative only, so performance, CUDA Graph capture, and visual fidelity are acceptance items of the SpatialRT plugin and not of this contract. UniLab owns the read-plan and observation consumer.
+The contract is deliberately narrow. Textured and physically based materials, transparency beyond an alpha channel, deformation, per-environment variants, and runtime geometry transport remain out of scope. The reference renderer runs on the CPU and its RGB shading is illustrative only, so performance, CUDA Graph capture, and visual fidelity are acceptance items of the UniRaster plugin and not of this contract. UniLab owns the read-plan and observation consumer.
 
 ## Related decisions
 
