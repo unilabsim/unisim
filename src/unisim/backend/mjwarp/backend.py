@@ -59,6 +59,7 @@ from unisim.backend.graph_capture import (
     release_parked,
 )
 from unisim.backend.model_index import CompiledModelIndex
+from unisim.batch_render import CameraSpec, RenderSceneDescription
 from unisim.dr._host import interval_payload_to_host, reset_payload_to_host_dict
 from unisim.dr.types import (
     ACTUATOR_GAIN_MASK_FIELDS,
@@ -129,6 +130,13 @@ from ..ray_scene import (
     ray_collision_from_mujoco_model,
     ray_scene_from_mujoco_model,
     ray_site_frames_from_mujoco_model,
+)
+from ..render_scene import (
+    pin_render_sizes,
+    render_cameras_from_mujoco_model,
+    render_scene_from_mujoco_model,
+    require_pinned_render_sizes,
+    resizable_render_geoms,
 )
 from ..reset_impact import bind_reset_impacts
 from ..root_servo import resolve_floating_root_servo_layout
@@ -367,6 +375,9 @@ class MjwarpBackend(SimBackend):
 
     _fixed_variant_plan: FixedVariantPlan | None = None
     _fixed_variant_realization: FixedVariantRealization | None = None
+    # ``(name, physics geom id, authored size)`` of the rendered geoms whose
+    # physics size a projected render scene has pinned.
+    _render_pinned_sizes: tuple[tuple[str, int, np.ndarray], ...] | None = None
     _fixed_variant_dof_invweight0: Any | None = None
     _fixed_variant_body_invweight0: Any | None = None
     # External-capture state defaults; the constructor overrides them. They are
@@ -1128,6 +1139,73 @@ class MjwarpBackend(SimBackend):
         """Return detached public site-to-body frames."""
         self._require_entity_healthy()
         return ray_site_frames_from_mujoco_model(self._cpu_model, site_names)
+
+    def _canonical_render_model(self) -> Any:
+        """Compile the shared visual twin, failing closed when worlds would differ."""
+        if self._fixed_variant_realization is not None:
+            raise NotImplementedError(
+                "render projection does not support per-environment fixed variants; the "
+                "canonical render scene is one scene shared by every environment"
+            )
+        if self.terrain_origins is not None:
+            raise NotImplementedError(
+                "render projection does not support generated terrain; environments sit "
+                "on different sub-terrains of one heightfield"
+            )
+        return self._mujoco.MjModel.from_xml_path(str(self.get_playback_model()))
+
+    def get_render_scene_description(
+        self,
+        *,
+        visual_groups: Sequence[int] = (0, 1, 2),
+        textures: str = "reject",
+    ) -> RenderSceneDescription:
+        """Return the detached canonical visual scene of the visual twin."""
+        self._require_entity_healthy()
+        visual = self._canonical_render_model()
+        scene = render_scene_from_mujoco_model(
+            visual,
+            physics_model=self._cpu_model,
+            visual_groups=visual_groups,
+            textures=textures,
+        )
+        self._pin_render_geom_sizes(visual, scene)
+        return scene
+
+    def _pin_render_geom_sizes(
+        self, visual: Any, scene: RenderSceneDescription
+    ) -> None:
+        """Freeze the sizes of the rendered geoms that physics can resize.
+
+        A projected scene is static. Resizing a geom that is both rendered and
+        simulated would change physics without changing the render, so the
+        ``geom_size`` reset term is withdrawn while this backend renders. A size
+        that reset randomization changed before the projection fails closed.
+        """
+        names, sizes = resizable_render_geoms(visual, scene)
+        self._require_fresh_dr_mirror("geom_size")
+        self._render_pinned_sizes = pin_render_sizes(
+            self._cpu_model, self._dr_geom_size, names, sizes
+        )
+
+    def get_render_cameras(
+        self,
+        camera_names: Sequence[str],
+        *,
+        width: int,
+        height: int,
+        far: float = 50.0,
+    ) -> tuple[CameraSpec, ...]:
+        """Return detached public specs for named fixed visual-twin cameras."""
+        self._require_entity_healthy()
+        return render_cameras_from_mujoco_model(
+            self._canonical_render_model(),
+            camera_names,
+            width=width,
+            height=height,
+            far=far,
+            physics_model=self._cpu_model,
+        )
 
     def get_entity_names(self) -> tuple[str, ...]:
         return tuple(entity.name for entity in self.get_scene_layout().entities)
@@ -6134,6 +6212,8 @@ class MjwarpBackend(SimBackend):
             with np.errstate(over="ignore", invalid="ignore"):
                 staged["body_ipos"][:, base_id] += offset
         staged.update(self._validate_extended_randomization(rows, host_values))
+        if "geom_size" in staged:
+            require_pinned_render_sizes(self._render_pinned_sizes, staged["geom_size"])
         for name, values in staged.items():
             if not np.isfinite(values).all():
                 raise ValueError(f"computed {name} must be finite")

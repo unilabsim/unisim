@@ -9,6 +9,7 @@ from typing import Any, Literal, TypeAlias
 
 import numpy as np
 
+from unisim.batch_render import CameraSpec, RenderSceneDescription
 from unisim.capabilities import CapabilityReport, backend_capabilities
 from unisim.dr.types import (
     DomainRandomizationCapabilities,
@@ -1535,6 +1536,36 @@ class SimBackend(abc.ABC):
     def get_ray_site_frames(self, site_names: Sequence[str]) -> tuple[RaySiteFrameDescription, ...]:
         """Return detached site-to-body transforms for ray sensor frames."""
         raise NotImplementedError(f"{self.backend_type} does not expose ray site frames")
+
+    def get_render_scene_description(
+        self,
+        *,
+        visual_groups: Sequence[int] = (0, 1, 2),
+        textures: str = "reject",
+    ) -> RenderSceneDescription:
+        """Return the detached canonical visual scene of the backend.
+
+        This is a cold-path projection of the visual geometry that every
+        environment shares. It never returns a native model or a
+        renderer-private asset. ``visual_groups`` selects the geom groups
+        that are visible and ``textures`` is ``"reject"`` or
+        ``"base_color"`` (flatten textures to their material color and record
+        the approximation). The default fails closed; adapters that cannot
+        prove that one scene describes every environment must do the same
+        rather than return a partial or per-environment scene.
+        """
+        raise NotImplementedError(f"{self.backend_type} does not expose a render scene")
+
+    def get_render_cameras(
+        self,
+        camera_names: Sequence[str],
+        *,
+        width: int,
+        height: int,
+        far: float = 50.0,
+    ) -> tuple[CameraSpec, ...]:
+        """Return detached public specs for named fixed cameras."""
+        raise NotImplementedError(f"{self.backend_type} does not expose render cameras")
 
     def get_entity_names(self) -> tuple[str, ...]:
         """Return materialized physical entity names in the frozen public order."""

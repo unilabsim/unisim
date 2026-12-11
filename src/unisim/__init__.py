@@ -5,6 +5,23 @@ The distribution is named ``unisim-core`` while the public Python namespace is
 """
 
 from .adapters import ADAPTER_SPECS, AdapterSpec, adapter_spec
+from .batch_render import (
+    BATCH_RENDERER_SPECS,
+    BatchRenderer,
+    BatchRendererSpec,
+    CameraAxes,
+    CameraSpec,
+    RendererCapabilities,
+    RenderGeomType,
+    RenderOutputSpec,
+    RenderResult,
+    RenderSceneDescription,
+    RenderTensorResult,
+    batch_renderer_spec,
+    camera_axes_vectors,
+    require_camera_support,
+    require_render_scene_support,
+)
 from .benchmark import BenchmarkCase, BenchmarkResult
 from .capabilities import (
     CapabilityCondition,
@@ -17,6 +34,7 @@ from .capabilities import (
 )
 from .conformance import (
     assert_backend_conformance,
+    assert_batch_renderer_conformance,
     assert_floating_root_servo_conformance,
     assert_ray_caster_conformance,
 )
@@ -62,9 +80,10 @@ from .entities import (
     SceneEntitySpec,
     SceneResetRequest,
 )
-from .factory import create_backend, create_ray_caster
+from .factory import create_backend, create_batch_renderer, create_ray_caster
 from .fake import FakeBackend
 from .fake_ray import FakeRayCaster
+from .fake_render import FakeBatchRenderer
 from .floating_root_servo import FloatingRootServoGainRandomization
 from .inspection import (
     ConfigurationField,
@@ -111,6 +130,21 @@ __all__ = [
     "EntityVariantBinding",
     "SceneEntitySpec",
     "SceneResetRequest",
+    "BATCH_RENDERER_SPECS",
+    "BatchRenderer",
+    "BatchRendererSpec",
+    "CameraAxes",
+    "CameraSpec",
+    "RenderGeomType",
+    "RenderOutputSpec",
+    "RenderResult",
+    "RenderSceneDescription",
+    "RenderTensorResult",
+    "RendererCapabilities",
+    "batch_renderer_spec",
+    "camera_axes_vectors",
+    "require_camera_support",
+    "require_render_scene_support",
     "CapabilityCondition",
     "CapabilityDeclaration",
     "CapabilityEvidence",
@@ -180,10 +214,12 @@ __all__ = [
     "UnsupportedCapabilityError",
     "torch_device_matches",
     "assert_backend_conformance",
+    "assert_batch_renderer_conformance",
     "assert_floating_root_servo_conformance",
     "assert_ray_caster_conformance",
     "adapter_spec",
     "create_backend",
+    "create_batch_renderer",
     "create_ray_caster",
     "validate_debug_overlays",
     "validate_torch_device",
@@ -205,6 +241,7 @@ __all__ = [
     "RayTraceResult",
     "ray_geom_type",
     "FakeRayCaster",
+    "FakeBatchRenderer",
     "ray_caster_spec",
     "require_ray_trace_outputs",
     "require_ray_trace_query",

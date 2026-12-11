@@ -268,6 +268,97 @@ _INTERSECT_FNS = {
 }
 
 
+def _validated_cpu_tensor(
+    value: Any,
+    name: str,
+    torch: Any,
+    *,
+    expected_shape: tuple[int, ...],
+    allow_packed_strides: bool = False,
+    label: str = "ray tensor",
+) -> Any:
+    """Validate the type, device, dtype, shape, and storage of one CPU input tensor."""
+    if not isinstance(value, torch.Tensor):
+        raise TypeError(f"{label} {name} must be a torch.Tensor")
+    if value.device.type != "cpu":
+        raise ValueError(f"{label} {name} must live on cpu, got {value.device}")
+    if value.dtype != torch.float32:
+        raise TypeError(f"{label} {name} must have dtype float32")
+    if not allow_packed_strides and not bool(value.is_contiguous()):
+        raise ValueError(
+            f"{label} {name} must be contiguous; caller materialization required"
+        )
+    if tuple(value.shape) != expected_shape:
+        raise ValueError(
+            f"{label} {name} must have shape {expected_shape}, got {tuple(value.shape)}"
+        )
+    return value
+
+
+def _validate_pose_storage(value: Any, name: str, label: str) -> None:
+    """Accept packed-strided columns while rejecting unsafe/unsupported storage."""
+
+    strides = tuple(int(stride) for stride in value.stride())
+    shape = tuple(int(size) for size in value.shape)
+    if (
+        not strides
+        or min(strides) != 1
+        or strides[-1] != 1
+        or any(stride < 0 for stride in strides)
+    ):
+        raise ValueError(
+            f"{label} {name} must have positive strides with innermost stride 1; "
+            f"got {strides}"
+        )
+
+    # Positive strides do not imply non-overlap. A strided view is safe when
+    # each axis owns a disjoint interval; sorted strides give a simple,
+    # conservative test that accepts packet-column reshapes and rejects
+    # transposes/expansions without materializing a copy.
+    intervals = sorted(
+        (stride, stride * extent)
+        for extent, stride in zip(shape, strides)
+        if extent > 1 and stride > 0
+    )
+    previous_start = -1
+    previous_stop = 1
+    for start, stop in intervals:
+        if start == previous_start:
+            raise ValueError(
+                f"{label} {name} has unsupported overlapping strides "
+                f"{strides} for shape {shape}"
+            )
+        if start < previous_stop:
+            raise ValueError(
+                f"{label} {name} has unsupported overlapping strides "
+                f"{strides} for shape {shape}"
+            )
+        previous_start = start
+        previous_stop = stop
+
+
+def _validated_pose_tensor(
+    value: Any,
+    name: str,
+    torch: Any,
+    *,
+    expected_shape: tuple[int, ...],
+    label: str = "ray tensor",
+) -> Any:
+    """Validate one pose source while allowing packed-strided packet views."""
+
+    value = _validated_cpu_tensor(
+        value,
+        name,
+        torch,
+        expected_shape=expected_shape,
+        allow_packed_strides=True,
+        label=label,
+    )
+    _validate_pose_storage(value, name, f"{label} pose")
+    return value
+
+
 class FakeRayCaster(RayCaster):
     """A dependency-free analytic ray caster with deterministic results.
 
@@ -420,10 +511,10 @@ class FakeRayCaster(RayCaster):
             raise ValueError(
                 f"ray tensor pose body order {pose.body_names} does not match bound layout {layout}"
             )
-        self._tensor_pos = self._validated_pose_tensor(
+        self._tensor_pos = _validated_pose_tensor(
             pose.pos_w, "pos_w", torch, expected_shape=(self._num_envs, len(layout), 3)
         )
-        self._tensor_quat = self._validated_pose_tensor(
+        self._tensor_quat = _validated_pose_tensor(
             pose.quat_w, "quat_w", torch, expected_shape=(self._num_envs, len(layout), 4)
         )
 
@@ -725,67 +816,6 @@ class FakeRayCaster(RayCaster):
             allowed = (expected_shape,) if expected_shape is not None else ()
         if shape not in allowed:
             raise ValueError(f"ray tensor {name} must have one of shapes {allowed}, got {shape}")
-        return value
-
-    def _validate_pose_storage(self, value: Any, name: str, torch: Any) -> None:
-        """Accept packed-strided columns while rejecting unsafe/unsupported storage."""
-
-        strides = tuple(int(stride) for stride in value.stride())
-        shape = tuple(int(size) for size in value.shape)
-        if (
-            not strides
-            or min(strides) != 1
-            or strides[-1] != 1
-            or any(stride < 0 for stride in strides)
-        ):
-            raise ValueError(
-                f"ray tensor pose {name} must have positive strides with innermost stride 1; "
-                f"got {strides}"
-            )
-
-        # Positive strides do not imply non-overlap. A strided view is safe when
-        # each axis owns a disjoint interval; sorted strides give a simple,
-        # conservative test that accepts packet-column reshapes and rejects
-        # transposes/expansions without materializing a copy.
-        intervals = sorted(
-            (stride, stride * extent)
-            for extent, stride in zip(shape, strides)
-            if extent > 1 and stride > 0
-        )
-        previous_start = -1
-        previous_stop = 1
-        for start, stop in intervals:
-            if start == previous_start:
-                raise ValueError(
-                    f"ray tensor pose {name} has unsupported overlapping strides "
-                    f"{strides} for shape {shape}"
-                )
-            if start < previous_stop:
-                raise ValueError(
-                    f"ray tensor pose {name} has unsupported overlapping strides "
-                    f"{strides} for shape {shape}"
-                )
-            previous_start = start
-            previous_stop = stop
-
-    def _validated_pose_tensor(
-        self,
-        value: Any,
-        name: str,
-        torch: Any,
-        *,
-        expected_shape: tuple[int, ...],
-    ) -> Any:
-        """Validate one pose source while allowing packed-strided packet views."""
-
-        value = self._validated_tensor(
-            value,
-            name,
-            torch,
-            expected_shape=expected_shape,
-            allow_packed_strides=True,
-        )
-        self._validate_pose_storage(value, name, torch)
         return value
 
     def _resolve_tensor_rows(self, env_ids: Any, torch: Any) -> Any:
