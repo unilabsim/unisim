@@ -193,33 +193,7 @@ class TensorPoseSource(abc.ABC):
         return self._tensor_layout
 
 
-class FakePoseSource(TensorPoseSource):
-    """Ray-caster pose source with an additional NumPy host input profile."""
-
-    def update_pose(
-        self,
-        body_pos: np.ndarray,
-        body_quat: np.ndarray,
-        env_ids: Sequence[int] | np.ndarray | None = None,
-    ) -> None:
-        self._require_pose_source()
-        rows = selected_state_rows(env_ids, self._num_envs)
-        pos = np.asarray(body_pos, dtype=np.float64)
-        quat = np.asarray(body_quat, dtype=np.float64)
-        for name, value in (("body_pos", pos), ("body_quat", quat)):
-            expected = (rows.size, len(self._pose_body_names), 3 if name == "body_pos" else 4)
-            if value.shape != expected:
-                raise ValueError(f"{name} must have shape {expected}, got {value.shape}")
-            if not np.isfinite(value).all():
-                raise ValueError(f"{name} must be finite")
-        if not np.allclose(np.linalg.norm(quat, axis=-1), 1.0, rtol=_POSE_RTOL, atol=_POSE_ATOL):
-            raise ValueError("body_quat requires unit wxyz quaternions")
-        self._body_pos[rows] = pos
-        self._body_quat[rows] = quat
-
-
 __all__ = [
-    "FakePoseSource",
     "TensorPoseSource",
     "require_tensor_shape",
     "tensor_rows",

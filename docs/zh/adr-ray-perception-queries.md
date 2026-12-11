@@ -24,13 +24,13 @@ min_distance <= distance < max_distance
 
 下界必须严格小于上界。所有距离均相对原始 ray origin。`min_distance == 0` 时零距离命中有效；miss 精确返回 `max_distance`；等距命中使用较小 geom index。默认实现是一次 nearest-valid-hit traversal；本 contract **不**加入 literal bounded continuation、epsilon origin advancement 或 hop exhaustion。若未来需要严格逐 hop 兼容，必须作为独立 capability 和 ADR 引入，而不是重载 `min_distance`。
 
-Normal 保持 optional，并按 transport 拆分为 `supports_host_normal` 与 `supports_tensor_normal`。Mesh normal 是有限 geometric face normal，不隐含 smooth normal；primitive normal 对应相交 side/cap。caster 返回 world-space normal，并在 normal 与 ray direction 点积为正时翻转；点积精确为零时保留有限 geometric normal。Public mesh descriptor 拒绝零面积三角形，因此 normal 总有定义。精确共享 mesh edge 可能返回任一相邻 face normal；Distance 与 geom identity 仍保持确定性，但除非未来 contract 增加 face-index tie-break，normal parity 排除这些测度为零的 ray。
+Normal 保持 optional，由 `supports_tensor_normal` 声明。Mesh normal 是有限 geometric face normal，不隐含 smooth normal；primitive normal 对应相交 side/cap。caster 返回 world-space normal，并在 normal 与 ray direction 点积为正时翻转；点积精确为零时保留有限 geometric normal。Public mesh descriptor 拒绝零面积三角形，因此 normal 总有定义。精确共享 mesh edge 可能返回任一相邻 face normal；Distance 与 geom identity 仍保持确定性，但除非未来 contract 增加 face-index tie-break，normal parity 排除这些测度为零的 ray。
 
 Sensor attachment 使用 public frame projection。Backend 可以暴露 detached site-to-body frame，任务将其与 body pose 和本地 sensor offset 组合。Geom-frame 与 backend-native camera view 仍在范围外。Public terrain projection 仍由 #474 跟踪。
 
 Issue #479 新增逐行 geometry transport。`RayGeometryState` 是 detached host snapshot，`RayGeometryTensorView` 是 caller-owned Torch view。二者对齐 collision geom axis，携带 primitive size、本地 transform、optional-slot enablement 与 public mesh-asset selection。Topology、name、tag 和 body ownership 保持固定；mesh vertex 在显式冷路径 rebuild 前保持 immutable asset。
 
-Host 与 tensor 实现必须在文档化浮点容差内保持 hit、distance、identity、filter 与 normal 语义一致。Tensor path 保持 caster-owned persistent output、caller stream ownership、无隐式 host readback、无 steady-state unbounded allocation。
+Tensor-only 路径保持 caster-owned persistent output、caller stream ownership、无隐式 host readback、无 steady-state unbounded allocation。原 NumPy 位姿、几何、trace 与结果接口及其 capability flag 直接移除，不保留别名。
 
 ## 后果
 

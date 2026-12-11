@@ -10,6 +10,7 @@ fail closed.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -18,7 +19,7 @@ from unisim.errors import BackendError, UnsupportedCapabilityError
 from unisim.scene.entity_state import inverse_rotate_vector, rotate_vector
 
 from .descriptors import GeomType
-from .fake_tensor import FakePoseSource, tensor_rows, validated_cpu_tensor
+from .fake_tensor import TensorPoseSource, tensor_rows, validated_cpu_tensor
 from .ray_query import (
     RayCaster,
     RayCasterCapabilities,
@@ -26,7 +27,6 @@ from .ray_query import (
     RaySceneDescription,
     RayTraceFilter,
     RayTraceOutputs,
-    RayTraceResult,
     RayTraceTensorResult,
 )
 
@@ -269,30 +269,37 @@ _INTERSECT_FNS = {
 }
 
 
-class FakeRayCaster(FakePoseSource, RayCaster):
+@dataclass(frozen=True)
+class _RayTraceResult:
+    distance: np.ndarray
+    hit: np.ndarray
+    hit_point: np.ndarray | None
+    normal: np.ndarray | None
+    geom_id: np.ndarray | None
+    body_id: np.ndarray | None
+
+
+class FakeRayCaster(TensorPoseSource, RayCaster):
     """A dependency-free analytic ray caster with deterministic results.
 
     Distances, hit flags, and the optional outputs are exact analytic
-    intersections computed in float64. The caster declares host readback,
-    pose sync, per-environment rays, static filtering, minimum distance, CPU
-    tensor transport, and every optional output on both profiles. Mesh geoms
-    require a public :class:`RayCollisionDescription` companion. Body poses
-    come from the shared :class:`~unisim.perception.fake_tensor.FakePoseSource`.
+    intersections computed in float64. The caster declares per-environment
+    rays, static filtering, minimum distance, and every optional output on the
+    CPU tensor profile. Mesh geoms require a public
+    :class:`RayCollisionDescription` companion. Body poses come from the shared
+    :class:`~unisim.perception.fake_tensor.TensorPoseSource`.
     """
 
     caster_type = "fake"
 
     _ray_capabilities = RayCasterCapabilities(
-        supports_pose_sync=True,
         supports_per_env_rays=True,
-        supports_host_readback=True,
         supports_device_output=True,
         supports_tensor_pose_sync=True,
         supports_tensor_rays=True,
         torch_devices=("cpu",),
         stream_event_ownership="caller",
         supports_hit_point=True,
-        supports_host_normal=True,
         supports_tensor_normal=True,
         supports_geom_id=True,
         supports_body_id=True,
@@ -381,7 +388,7 @@ class FakeRayCaster(FakePoseSource, RayCaster):
         self._require_open()
         self._require_materialized()
         self._require_tensor_layout()
-        request = self._check_trace_outputs(outputs, tensor=True)
+        request = self._check_trace_outputs(outputs)
         limit = self._resolve_max_distance(max_distance)
         minimum = self._check_trace_query(max_distance, min_distance, ray_filter)
         origin_rows = None if env_ids is None else int(env_ids.shape[0])
@@ -445,7 +452,7 @@ class FakeRayCaster(FakePoseSource, RayCaster):
 
         # The CPU reference evaluates analytically through NumPy without any
         # host-device crossing; all public inputs/results remain Torch tensors.
-        host = self.trace(
+        host = self._trace(
             origins.detach().cpu().numpy(),
             directions.detach().cpu().numpy(),
             limit,
@@ -471,7 +478,7 @@ class FakeRayCaster(FakePoseSource, RayCaster):
             result.body_id.copy_(torch.as_tensor(host.body_id))
         return result
 
-    def trace(
+    def _trace(
         self,
         ray_origins: np.ndarray,
         ray_directions: np.ndarray,
@@ -481,7 +488,7 @@ class FakeRayCaster(FakePoseSource, RayCaster):
         *,
         min_distance: float = 0.0,
         ray_filter: RayTraceFilter | None = None,
-    ) -> RayTraceResult:
+    ) -> _RayTraceResult:
         self._require_open()
         scene = self._require_materialized()
         self._adopt_pose_views()
@@ -528,7 +535,7 @@ class FakeRayCaster(FakePoseSource, RayCaster):
             geom_id = np.where(hit, best_geom, -1)
         if request.body_id:
             body_id = np.where(hit, scene.geom_body_ids[np.maximum(best_geom, 0)], -1)
-        return RayTraceResult(
+        return _RayTraceResult(
             distance=distance,
             hit=hit,
             hit_point=hit_point,

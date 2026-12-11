@@ -296,11 +296,9 @@ class RayTraceFilter:
 class RayCasterCapabilities:
     """Fine-grained ray caster capabilities surfaced through the contract.
 
-    ``supports_pose_sync`` covers pose updates through :meth:`RayCaster.update_pose`
-    after materialization. ``supports_per_env_rays`` covers the per-environment
-    ray profile of :meth:`RayCaster.trace` (3-D ray batches); every caster
-    accepts the shared 2-D profile. ``supports_host_readback`` covers the
-    NumPy host result path of ``trace``. ``supports_tensor_pose_sync`` and
+    ``supports_per_env_rays`` covers the per-environment ray profile of
+    :meth:`RayCaster.trace_tensor` (3-D ray batches); every caster accepts the
+    shared 2-D profile. ``supports_tensor_pose_sync`` and
     ``supports_tensor_rays`` cover the Torch-native profile of
     :meth:`RayCaster.update_pose_tensor` and :meth:`RayCaster.trace_tensor`;
     ``supports_device_output`` declares its persistent caster-owned output
@@ -311,10 +309,7 @@ class RayCasterCapabilities:
     optional result fields a caster can serve.
     """
 
-    supports_pose_sync: bool = False
-    supports_geometry_sync: bool = False
     supports_per_env_rays: bool = False
-    supports_host_readback: bool = False
     supports_device_output: bool = False
     supports_tensor_pose_sync: bool = False
     supports_tensor_geometry_sync: bool = False
@@ -322,7 +317,6 @@ class RayCasterCapabilities:
     torch_devices: tuple[str, ...] = ()
     stream_event_ownership: str | None = None
     supports_hit_point: bool = False
-    supports_host_normal: bool = False
     supports_tensor_normal: bool = False
     supports_geom_id: bool = False
     supports_body_id: bool = False
@@ -330,14 +324,8 @@ class RayCasterCapabilities:
     supports_min_distance: bool = False
 
     def __post_init__(self) -> None:
-        if self.supports_geometry_sync and not self.supports_pose_sync:
-            raise ValueError("supports_geometry_sync requires supports_pose_sync")
-        if self.supports_tensor_geometry_sync and not (
-            self.supports_geometry_sync and self.supports_tensor_pose_sync
-        ):
-            raise ValueError(
-                "supports_tensor_geometry_sync requires both geometry and tensor pose sync"
-            )
+        if self.supports_tensor_geometry_sync and not self.supports_tensor_pose_sync:
+            raise ValueError("supports_tensor_geometry_sync requires tensor pose sync")
         if self.supports_tensor_rays and not self.supports_per_env_rays:
             raise ValueError(
                 "supports_tensor_rays requires supports_per_env_rays; the tensor "
@@ -345,8 +333,6 @@ class RayCasterCapabilities:
             )
         if self.supports_tensor_normal and not self.supports_tensor_rays:
             raise ValueError("supports_tensor_normal requires supports_tensor_rays")
-        if self.supports_host_normal and not self.supports_host_readback:
-            raise ValueError("supports_host_normal requires supports_host_readback")
         if self.supports_tensor_normal and not self.supports_device_output:
             raise ValueError("supports_tensor_normal requires supports_device_output")
         require_plugin_tensor_profile(
@@ -378,16 +364,11 @@ class RayTraceOutputs:
 def require_ray_trace_outputs(
     capabilities: RayCasterCapabilities,
     outputs: RayTraceOutputs,
-    *,
-    tensor: bool = False,
 ) -> None:
     """Fail closed when ``outputs`` requests an undeclared optional field."""
-    normal_supported = (
-        capabilities.supports_tensor_normal if tensor else capabilities.supports_host_normal
-    )
     requested = (
         ("hit_point", outputs.hit_point, capabilities.supports_hit_point),
-        ("normal", outputs.normal, normal_supported),
+        ("normal", outputs.normal, capabilities.supports_tensor_normal),
         ("geom_id", outputs.geom_id, capabilities.supports_geom_id),
         ("body_id", outputs.body_id, capabilities.supports_body_id),
     )
@@ -424,65 +405,8 @@ def require_ray_trace_query(
 
 
 @dataclass(frozen=True)
-class RayTraceResult:
-    """One batched ray query result.
-
-    ``distance`` is the distance to the nearest hit along each unit ray,
-    clipped to the request's ``max_distance``; missed rays report
-    ``distance == max_distance`` with ``hit == False``. Optional fields are
-    ``None`` unless requested and declared. ``hit_point`` and ``normal`` are
-    world-space; normals are oriented against the ray direction. ``geom_id``
-    indexes :class:`RaySceneDescription` geom order and ``body_id`` indexes
-    its bodies; both are ``-1`` on missed rays. Optional fields are only
-    meaningful where ``hit`` is ``True``.
-    """
-
-    distance: np.ndarray
-    hit: np.ndarray
-    hit_point: np.ndarray | None = None
-    normal: np.ndarray | None = None
-    geom_id: np.ndarray | None = None
-    body_id: np.ndarray | None = None
-
-    def __post_init__(self) -> None:
-        distance = np.asarray(self.distance)
-        if distance.ndim != 2 or not np.issubdtype(distance.dtype, np.floating):
-            raise ValueError(
-                f"ray trace distance must be a 2-D floating array, got {distance.shape}"
-            )
-        if not np.isfinite(distance).all():
-            raise ValueError("ray trace distance must be finite")
-        hit = np.asarray(self.hit)
-        if hit.shape != distance.shape or hit.dtype != np.bool_:
-            raise ValueError("ray trace hit must be a bool array matching the distance shape")
-        rows, num_rays = distance.shape
-        for name, value in (("hit_point", self.hit_point), ("normal", self.normal)):
-            if value is None:
-                continue
-            array = np.asarray(value)
-            if array.shape != (rows, num_rays, 3) or not np.issubdtype(array.dtype, np.floating):
-                raise ValueError(
-                    f"ray trace {name} must be a floating array of shape "
-                    f"({rows}, {num_rays}, 3), got {array.shape}"
-                )
-            if np.any(hit) and not np.isfinite(array[hit]).all():
-                raise ValueError(f"ray trace {name} must be finite on hit rays")
-        for name, value in (("geom_id", self.geom_id), ("body_id", self.body_id)):
-            if value is None:
-                continue
-            array = np.asarray(value)
-            if array.shape != (rows, num_rays) or array.dtype.kind not in "iu":
-                raise ValueError(
-                    f"ray trace {name} must be an integer array of shape "
-                    f"({rows}, {num_rays}), got {array.shape}"
-                )
-            if np.any(array[hit] < 0):
-                raise ValueError(f"ray trace {name} must be non-negative on hit rays")
-
-
-@dataclass(frozen=True)
 class RayGeometryState:
-    """Read-only per-row geometry aligned to a collision descriptor."""
+    """Detached per-row geometry used to build a tensor geometry view."""
 
     num_envs: int
     geom_names: tuple[str, ...]
@@ -561,12 +485,13 @@ class RayTraceTensorResult:
 class RayCaster(abc.ABC):
     """Batched ray query lifecycle: materialize, pose sync, trace, close.
 
-    The batch shape ``(num_envs, num_rays)`` is fixed at construction. All
-    public inputs and results are NumPy arrays; engine-native model, data,
-    kernel, and device-pointer types must never appear on this interface.
+    The batch shape ``(num_envs, num_rays)`` is fixed at construction. Public
+    runtime inputs and results are Torch tensors on the declared device;
+    engine-native model, data, kernel, and device-pointer types must never
+    appear on this interface.
 
-    Result arrays may be views into implementation-owned buffers that the next
-    :meth:`trace` call reuses; callers retaining results across calls must
+    Result tensors may be views into implementation-owned buffers that the next
+    :meth:`trace_tensor` call reuses; callers retaining results across calls must
     copy them. Implementations must not require unbounded per-call allocation.
     """
 
@@ -594,35 +519,6 @@ class RayCaster(abc.ABC):
         After materialization every body pose is the identity until
         :meth:`update_pose` writes it. Materializing twice must fail.
         """
-
-    def update_pose(
-        self,
-        body_pos: np.ndarray,
-        body_quat: np.ndarray,
-        env_ids: Sequence[int] | np.ndarray | None = None,
-    ) -> None:
-        """Write world-space body poses for the selected environment rows.
-
-        ``body_pos`` and ``body_quat`` are batch-shaped
-        ``(rows, num_bodies, 3)`` and ``(rows, num_bodies, 4)`` with unit
-        ``wxyz`` quaternions; ``rows`` is ``num_envs`` or ``len(env_ids)``.
-        Casters without ``supports_pose_sync`` keep this fail-closed default.
-        """
-        raise UnsupportedCapabilityError(
-            f"{type(self).__name__} does not support pose updates after materialize "
-            "(get_ray_capabilities().supports_pose_sync is False); materialize the "
-            "scene with final poses or use a caster plugin with pose sync"
-        )
-
-    def update_geometry(
-        self,
-        geometry: RayGeometryState,
-        env_ids: Sequence[int] | np.ndarray | None = None,
-    ) -> None:
-        """Write selected per-row geometry state."""
-        raise UnsupportedCapabilityError(
-            f"{type(self).__name__} does not support geometry updates after materialize"
-        )
 
     def bind_pose_layout(self, body_names: Sequence[str]) -> None:
         """Bind the public dynamic-body name order on the cold path.
@@ -660,35 +556,6 @@ class RayCaster(abc.ABC):
             f"{type(self).__name__} does not support tensor geometry sync"
         )
 
-    @abc.abstractmethod
-    def trace(
-        self,
-        ray_origins: np.ndarray,
-        ray_directions: np.ndarray,
-        max_distance: float,
-        env_ids: Sequence[int] | np.ndarray | None = None,
-        outputs: RayTraceOutputs | None = None,
-        *,
-        min_distance: float = 0.0,
-        ray_filter: RayTraceFilter | None = None,
-    ) -> RayTraceResult:
-        """Cast the fixed ray batch against the materialized scene.
-
-        Rays are world-space with unit directions. The shared profile passes
-        ``(num_rays, 3)`` arrays broadcast to every selected row; the
-        per-environment profile passes ``(rows, num_rays, 3)`` arrays and
-        requires ``supports_per_env_rays``. ``rows`` is ``num_envs`` or
-        ``len(env_ids)``. ``max_distance`` is a positive finite scalar;
-        distances are clipped to it and missed rays report ``hit == False``.
-        ``outputs`` must only request fields declared by
-        :meth:`get_ray_capabilities`; undeclared requests fail closed with
-        :class:`UnsupportedCapabilityError`. Casters without
-        ``supports_host_readback`` must raise the same error here. A nonzero
-        ``min_distance`` accepts only hits at or beyond that distance, and
-        ``ray_filter`` is one immutable filter shared by every selected row and
-        ray; both require their declared capabilities.
-        """
-
     def trace_tensor(
         self,
         ray_origins: Any,
@@ -702,19 +569,18 @@ class RayCaster(abc.ABC):
     ) -> RayTraceTensorResult:
         """Cast a Torch-native batch and return persistent Torch result views.
 
-        Rays follow the host semantics, but both shared and per-environment
-        inputs are already materialized on the bound device. ``env_ids`` is a
+        Both shared and per-environment inputs are already materialized on the
+        bound device. ``env_ids`` is a
         contiguous one-dimensional int64 Torch tensor. The caster launches on
         the caller's current stream, performs no host readback or implicit
         synchronization, and returns views whose contents are valid only while
         the caller's subsequent stream operations preserve that order. Rich
-        query semantics follow the host path and are capability-checked per
-        profile.
+        query semantics are capability-checked per profile.
         """
         raise UnsupportedCapabilityError(
             f"{type(self).__name__} does not support tensor ray tracing "
-            "(get_ray_capabilities().supports_tensor_rays is False); use the host "
-            "trace path or a tensor-capable caster plugin"
+            "(get_ray_capabilities().supports_tensor_rays is False); use a "
+            "tensor-capable caster plugin"
         )
 
     @abc.abstractmethod
@@ -776,15 +642,13 @@ class RayCaster(abc.ABC):
             raise ValueError(f"min_distance must be a non-negative finite scalar, got {value!r}")
         return value
 
-    def _check_trace_outputs(
-        self, outputs: RayTraceOutputs | None, *, tensor: bool = False
-    ) -> RayTraceOutputs:
+    def _check_trace_outputs(self, outputs: RayTraceOutputs | None) -> RayTraceOutputs:
         """Fail closed on undeclared optional outputs and normalize ``None``."""
         if outputs is None:
             return RayTraceOutputs()
         if not isinstance(outputs, RayTraceOutputs):
             raise TypeError("outputs must be a RayTraceOutputs or None")
-        require_ray_trace_outputs(self._ray_capabilities, outputs, tensor=tensor)
+        require_ray_trace_outputs(self._ray_capabilities, outputs)
         return outputs
 
     def _check_trace_query(
@@ -831,7 +695,6 @@ __all__ = [
     "RayTraceFilter",
     "RayTraceTensorResult",
     "RayTraceOutputs",
-    "RayTraceResult",
     "ray_caster_spec",
     "require_ray_trace_outputs",
     "require_ray_trace_query",
