@@ -1030,9 +1030,16 @@ def test_mjwarp_device_push_rejects_host_payload_and_input_hazards(tmp_path: Pat
     with pytest.raises(TypeError, match="device-resident TensorIntervalPayload"):
         backend.push_robots(np.array([1.0, 1.0, 1.0], dtype=np.float32))
 
-    backend.step_tensor(torch.zeros((backend.num_envs, backend.num_actuators), device="cuda"))
+    completion = backend.step_tensor(
+        torch.zeros((backend.num_envs, backend.num_actuators), device="cuda")
+    )["completion"]
     with pytest.raises(RuntimeError, match="previous tensor step receipt"):
         backend.push_robots(_push_payload(torch, torch.zeros((backend.num_envs, 3))))
+
+    # The same push is accepted once the step receipt passed its read gate.
+    completion.wait_before_read()
+    backend.push_robots(_push_payload(torch, torch.zeros((backend.num_envs, 3))))
+    assert backend._device_xfrc_pending
 
 
 def test_mjwarp_tensor_reset_rejects_pending_wrench_and_mocap(tmp_path: Path) -> None:
