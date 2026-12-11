@@ -33,6 +33,7 @@ from .descriptors import PoseTensorView
 from .fake_ray import FakeRayCaster
 from .fake_tensor import (
     TensorPoseSource,
+    float32_tensor,
     require_tensor_shape,
     tensor_rows,
     validated_cpu_tensor,
@@ -357,8 +358,8 @@ class FakeBatchRenderer(TensorPoseSource, BatchRenderer):
         self._require_caster().update_pose_tensor(
             PoseTensorView(
                 self._require_caster()._require_tensor_layout(),
-                torch.as_tensor(body_pos, dtype=torch.float32),
-                torch.as_tensor(body_quat, dtype=torch.float32),
+                float32_tensor(body_pos, torch),
+                float32_tensor(body_quat, torch),
             )
         )
 
@@ -379,9 +380,11 @@ class FakeBatchRenderer(TensorPoseSource, BatchRenderer):
         directions = rotate_vector(mount_quat[:, None, :], camera.directions[None, :, :])
         import torch
 
+        # The caster's tensor profile takes CPU ``float32`` rays; the float64
+        # working arrays above cross into it explicitly.
         result = self._require_caster().trace_tensor(
-            torch.as_tensor(np.broadcast_to(cam_pos[:, None, :], directions.shape)),
-            torch.as_tensor(directions),
+            float32_tensor(np.broadcast_to(cam_pos[:, None, :], directions.shape), torch),
+            float32_tensor(directions, torch),
             # Clip by ray distance so every pixel with a z-depth inside `far` survives.
             spec.far / camera.cos_forward.min(),
             env_ids=torch.as_tensor(rows, dtype=torch.int64),
@@ -389,16 +392,22 @@ class FakeBatchRenderer(TensorPoseSource, BatchRenderer):
             ray_filter=camera.ray_filter,
         )
         assert result.normal is not None and result.geom_id is not None
+        # The caster returns Torch tensors; the NumPy shading below reads them
+        # through this one explicit readback instead of mixing them into NumPy
+        # operators, whose results would silently stay Torch tensors.
+        hit = result.hit.detach().cpu().numpy()
+        distance = result.distance.detach().cpu().numpy()
+        normal = result.normal.detach().cpu().numpy()
+        geom_id = result.geom_id.detach().cpu().numpy()
         rgbd = np.zeros((count, camera.directions.shape[0], 4), dtype=np.float32)
         rgbd[..., 3] = np.minimum(
-            np.where(result.hit, result.distance * camera.cos_forward[None, :], spec.far),
-            spec.far,
+            np.where(hit, distance * camera.cos_forward[None, :], spec.far), spec.far
         )
         forward_world = rotate_vector(mount_quat, camera.forward)
-        lambert = np.clip(-np.sum(result.normal * forward_world[:, None, :], axis=-1), 0.0, 1.0)
+        lambert = np.clip(-np.sum(normal * forward_world[:, None, :], axis=-1), 0.0, 1.0)
         shade = _AMBIENT + (1.0 - _AMBIENT) * lambert
-        colors = scene.geom_colors[np.maximum(result.geom_id, 0), :3]
-        rgbd[..., :3] = np.where(result.hit[..., None], colors * shade[..., None], 0.0)
+        colors = scene.geom_colors[np.maximum(geom_id, 0), :3]
+        rgbd[..., :3] = np.where(hit[..., None], colors * shade[..., None], 0.0)
         return rgbd.reshape(image)
 
     def _require_open(self) -> None:
