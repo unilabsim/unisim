@@ -84,8 +84,8 @@ def test_uniray_factory_must_return_a_ray_caster(monkeypatch):
         unisim.create_ray_caster("uniray")
 
 
-def test_plugin_boundary_stays_numpy_only(monkeypatch):
-    """A plugin built on blocked engine modules still crosses only NumPy arrays."""
+def test_cold_plugin_boundary_stays_numpy_only(monkeypatch):
+    """Cold plugin setup on blocked engine modules uses only NumPy descriptors."""
     code = """
 import importlib.abc
 import sys
@@ -111,10 +111,7 @@ scene = unisim.RaySceneDescription(
     geom_body_ids=np.zeros(1, dtype=np.intp),
 )
 caster.materialize(scene)
-result = caster.trace(
-    np.array([[0.0, 0.0, 1.0]]), np.array([[0.0, 0.0, -1.0]]), 10.0
-)
-assert result.hit.all() and result.distance[0, 0] == 1.0
+caster.bind_pose_layout(scene.body_names)
 caster.close()
 assert not blocked.intersection(sys.modules)
 """

@@ -29,6 +29,7 @@ from .batch_render import (
     RenderSceneDescription,
     RenderTensorResult,
 )
+from .descriptors import PoseTensorView
 from .fake_ray import FakeRayCaster
 from .fake_tensor import (
     TensorPoseSource,
@@ -259,6 +260,7 @@ class FakeBatchRenderer(TensorPoseSource, BatchRenderer):
             ),
         )
         self._caster.materialize(ray_scene)
+        self._caster.bind_pose_layout(ray_scene.body_names)
         self._scene = scene
         self._cameras = None
         self._tensor_results.clear()
@@ -344,13 +346,20 @@ class FakeBatchRenderer(TensorPoseSource, BatchRenderer):
         """Pose the environment frame at each origin and the dynamic bodies in world space."""
         if rows.size == 0:
             return
-        self._require_caster().update_pose(
-            np.concatenate((origins[:, None, :], self._body_pos[rows]), axis=1),
-            np.concatenate(
-                (np.broadcast_to(_IDENTITY_QUAT, (rows.size, 1, 4)), self._body_quat[rows]),
-                axis=1,
-            ),
-            env_ids=rows,
+        import torch
+
+        body_pos = np.concatenate((np.zeros((self._num_envs, 1, 3)), self._body_pos), axis=1)
+        body_pos[rows, 0] = origins
+        body_quat = np.concatenate(
+            (np.broadcast_to(_IDENTITY_QUAT, (self._num_envs, 1, 4)), self._body_quat),
+            axis=1,
+        )
+        self._require_caster().update_pose_tensor(
+            PoseTensorView(
+                self._require_caster()._require_tensor_layout(),
+                torch.as_tensor(body_pos, dtype=torch.float32),
+                torch.as_tensor(body_quat, dtype=torch.float32),
+            )
         )
 
     def _render_camera(self, camera: _BoundCamera, rows: np.ndarray) -> np.ndarray:
@@ -368,12 +377,14 @@ class FakeBatchRenderer(TensorPoseSource, BatchRenderer):
             mount_quat = self._body_quat[rows, camera.body_id]
         cam_pos = mount_pos + rotate_vector(mount_quat, camera.offset_pos)
         directions = rotate_vector(mount_quat[:, None, :], camera.directions[None, :, :])
-        result = self._require_caster().trace(
-            np.broadcast_to(cam_pos[:, None, :], directions.shape),
-            directions,
+        import torch
+
+        result = self._require_caster().trace_tensor(
+            torch.as_tensor(np.broadcast_to(cam_pos[:, None, :], directions.shape)),
+            torch.as_tensor(directions),
             # Clip by ray distance so every pixel with a z-depth inside `far` survives.
             spec.far / camera.cos_forward.min(),
-            env_ids=rows,
+            env_ids=torch.as_tensor(rows, dtype=torch.int64),
             outputs=RayTraceOutputs(normal=True, geom_id=True),
             ray_filter=camera.ray_filter,
         )
