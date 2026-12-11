@@ -169,7 +169,7 @@ def test_import_report_snapshots_effective_configuration(tmp_path: Path) -> None
 def test_import_report_profiles_portable(tmp_path: Path) -> None:
     pytest.importorskip("mujoco")
     from unisim.dr.types import ModelSourceDescriptor
-    from unisim.entities import EntityInitialState, SceneEntitySpec
+    from unisim.scene.entities import EntityInitialState, SceneEntitySpec
 
     model_path = tmp_path / "arm.xml"
     model_path.write_text(

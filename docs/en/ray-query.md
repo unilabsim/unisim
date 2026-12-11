@@ -6,7 +6,7 @@ UniSim defines a backend-neutral ray-query plugin contract so ray caster impleme
 
 ## Public surface
 
-All names are exported lazily-safe from the `unisim` package root. The lifecycle lives in `unisim.ray_query`; the geometry kinds, the mesh asset, the pose view, and the site frame are the descriptors shared with the batch-render contract and live in `unisim.descriptors`:
+All names are exported lazily-safe from the `unisim` package root. The lifecycle lives in `unisim.perception.ray_query`; the geometry kinds, the mesh asset, the pose view, and the site frame are the descriptors shared with the batch-render contract and live in `unisim.perception.descriptors`:
 
 - `RayCaster` — the abstract plugin lifecycle: `materialize(scene)` → pose update → trace → `close()`.
 - `RaySceneDescription` — the backend-neutral structure-of-arrays scene consumed on the cold path.
@@ -107,7 +107,7 @@ Capability construction is internally cross-validated: tensor pose sync implies 
 
 ## Reference implementation and conformance
 
-`FakeRayCaster` implements analytic ray-vs-primitive and triangle-mesh intersection in NumPy and exposes a CPU Torch transport profile. Its body poses and CPU tensor input validation are shared with `FakeBatchRenderer` through `unisim.fake_tensor`. Mesh geoms require the public `RayCollisionDescription` companion. It runs the core contract tests without MuJoCo, Warp, or any engine SDK. `assert_ray_caster_conformance(caster)` exercises lifecycle ordering, a canonical ground-plane scene with known analytic distances, capability-declared outputs, rich queries when declared, both ray profiles, selected rows, and fail-closed rejection — plugin authors should run it against their implementation.
+`FakeRayCaster` implements analytic ray-vs-primitive and triangle-mesh intersection in NumPy and exposes a CPU Torch transport profile. Its body poses and CPU tensor input validation are shared with `FakeBatchRenderer` through `unisim.perception.fake_tensor`. Mesh geoms require the public `RayCollisionDescription` companion. It runs the core contract tests without MuJoCo, Warp, or any engine SDK. `assert_ray_caster_conformance(caster)` exercises lifecycle ordering, a canonical ground-plane scene with known analytic distances, capability-declared outputs, rich queries when declared, both ray profiles, selected rows, and fail-closed rejection — plugin authors should run it against their implementation.
 
 ## Plugin discovery
 

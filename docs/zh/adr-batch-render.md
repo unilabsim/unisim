@@ -24,7 +24,7 @@ mesh asset 就是共享的 `MeshDescription`；本契约不引入第二种 mesh 
 
 ### 共享核心与中立命名，直接切换、不留别名
 
-batch-render 契约建立在 ray-query 契约之上，而不是复制它。两条契约共同消费的 descriptor——几何类型、mesh asset、pose tensor view 与 site 坐标系——以中立名称（`GeomType`、`geom_type`、`MeshDescription`、`PoseTensorView`、`SiteFrameDescription`）位于 `unisim.descriptors`；两个场景描述的表校验是同一份实现；tensor profile 规则与 Torch 设备标签文法是 `unisim.tensor_profile` 中的同一份实现；插件清单记录与分发是 `unisim.plugin_dispatch` 中的同一份实现；两个参考实现在 `unisim.fake_tensor` 中共享同一个位姿来源；两个 MuJoCo family 投影通过 `unisim.backend.mujoco_projection` 读取 model。
+batch-render 契约建立在 ray-query 契约之上，而不是复制它。两条契约共同消费的 descriptor——几何类型、mesh asset、pose tensor view 与 site 坐标系——以中立名称（`GeomType`、`geom_type`、`MeshDescription`、`PoseTensorView`、`SiteFrameDescription`）位于 `unisim.perception.descriptors`；两个场景描述的表校验是同一份实现；tensor profile 规则与 Torch 设备标签文法是 `unisim.utils.tensor_profile` 中的同一份实现；插件清单记录是 `unisim.manifest` 中的同一份实现，分发是 `unisim.factory` 中的同一份实现；两个参考实现在 `unisim.perception.fake_tensor` 中共享同一个位姿来源；两个 MuJoCo family 投影通过 `unisim.backend.mujoco_projection` 读取 model。
 
 这次重命名是不留别名的直接切换，正如移除策略在发布边界所允许的那样：别名会让一个类型拥有两个名称，并把迁移分散到每个消费者方便的时候，而不是收敛到一次发布。UniLab 在采纳本版本的发布中迁移这两个被重命名类型的消费者。
 

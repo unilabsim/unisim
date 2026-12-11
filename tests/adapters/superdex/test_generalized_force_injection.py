@@ -229,8 +229,8 @@ def test_native_portable_two_free_roots_match_independent_backends(tmp_path) -> 
     pytest.importorskip("mujoco")
     from unisim import create_backend
     from unisim.dr.types import ModelSourceDescriptor
-    from unisim.entities import SceneEntitySpec
     from unisim.scene import SceneCfg
+    from unisim.scene.entities import SceneEntitySpec
 
     sources = []
     for name, quat in (("left", ".8 .1 -.2 .3"), ("right", ".9 -.2 .1 .2")):

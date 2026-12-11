@@ -9,7 +9,7 @@ import sys
 import pytest
 
 import unisim
-from unisim import contract
+from unisim.backend import base as backend_base
 from unisim.backend.base import (
     PhysicsStepTensorDataView,
     SimBackend,
@@ -17,14 +17,14 @@ from unisim.backend.base import (
     TensorExecution,
     TensorLifecycleCapabilities,
 )
-from unisim.fake import FakeBackend
+from unisim.backend.fake import FakeBackend
 
 
 def test_physics_step_tensor_view_is_one_public_contract() -> None:
     assert unisim.PhysicsStepTensorDataView is PhysicsStepTensorDataView
-    assert contract.PhysicsStepTensorDataView is PhysicsStepTensorDataView
+    assert backend_base.PhysicsStepTensorDataView is PhysicsStepTensorDataView
     assert "PhysicsStepTensorDataView" in unisim.__all__
-    assert "PhysicsStepTensorDataView" in contract.__all__
+    assert "PhysicsStepTensorDataView" in backend_base.__all__
     with pytest.raises(TypeError):
         PhysicsStepTensorDataView()
 
@@ -103,8 +103,8 @@ class NoRuntimeImports(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, NoRuntimeImports())
 from unisim import PhysicsStepTensorDataView, FakeBackend
-from unisim.contract import PhysicsStepTensorDataView as ContractView
-assert PhysicsStepTensorDataView is ContractView
+from unisim.backend.base import PhysicsStepTensorDataView as BaseView
+assert PhysicsStepTensorDataView is BaseView
 assert FakeBackend().get_tensor_capabilities().physics_step_data is False
 assert not blocked.intersection(sys.modules), blocked.intersection(sys.modules)
 """

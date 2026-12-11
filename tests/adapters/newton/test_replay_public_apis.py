@@ -14,13 +14,13 @@ warp = pytest.importorskip("warp")
 
 from unisim.backend.newton.backend import NewtonBackend
 from unisim.dr.types import FixedVariantPlan, ModelSourceDescriptor
-from unisim.entities import (
+from unisim.scene import SceneCfg
+from unisim.scene.entities import (
     EntityStatePatch,
     EntityVariantBinding,
     SceneEntitySpec,
     SceneResetRequest,
 )
-from unisim.scene import SceneCfg
 
 
 @pytest.fixture(scope="module", autouse=True)

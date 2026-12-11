@@ -17,12 +17,10 @@ from typing import Any, overload
 import mujoco
 import numpy as np
 
+from unisim.capabilities.inspection import ConfigurationField, ConfigurationProvenance
 from unisim.dr.types import FixedVariantLayout, FixedVariantPlan, ModelSourceDescriptor
-from unisim.entities import SceneEntitySpec
-from unisim.inspection import ConfigurationField, ConfigurationProvenance
-from unisim.progress import ProgressBar
 from unisim.scene import SceneCfg
-from unisim.scene_compiler import (
+from unisim.scene.compiler import (
     PORTABLE_MJCF_PROFILE_ID,
     PORTABLE_MJCF_STRUCTURAL_ORACLE,
     SceneCompilerParameters,
@@ -32,7 +30,9 @@ from unisim.scene_compiler import (
     SceneSourceProvenance,
     compute_scene_content_identity,
 )
-from unisim.scene_layout import CompiledSceneLayout, EntityLayout, GeomLayout, JointLayout
+from unisim.scene.entities import SceneEntitySpec
+from unisim.scene.layout import CompiledSceneLayout, EntityLayout, GeomLayout, JointLayout
+from unisim.utils.progress import ProgressBar
 
 _CONTACT_FORCE_SENSOR_INTPRM = (2, 3, 1)
 _CONTACT_FOUND_SENSOR_INTPRM = (1, 0, 1)

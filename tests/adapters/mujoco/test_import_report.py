@@ -12,7 +12,7 @@ pytest.importorskip("mujoco")
 mjbatch = pytest.importorskip("mjbatch")
 
 from unisim import MuJoCoBackend  # noqa: E402
-from unisim.inspection import ImportReport  # noqa: E402
+from unisim.capabilities.inspection import ImportReport  # noqa: E402
 from unisim.scene import SceneCfg  # noqa: E402
 
 requires_variant_executor = pytest.mark.skipif(
@@ -98,7 +98,7 @@ def test_variant_report_does_not_claim_canonical_mass_for_all_envs(tmp_path: Pat
 
 def test_factory_conditions_use_adapter_settings_snapshot(tmp_path: Path) -> None:
     from unisim import CapabilityCondition, SemanticRequirements, create_backend
-    from unisim.validation import SemanticValidationError
+    from unisim.capabilities.validation import SemanticValidationError
 
     source = tmp_path / "settings.xml"
     source.write_text(MODEL)

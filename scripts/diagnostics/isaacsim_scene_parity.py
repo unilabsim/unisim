@@ -96,8 +96,8 @@ def _parser() -> argparse.ArgumentParser:
 
 def _build_scene(assets_root: Path, assignment: np.ndarray, variants: tuple[Any, ...]) -> Any:
     from unisim.dr.types import FixedVariantLayout, FixedVariantPlan, ModelSourceDescriptor
-    from unisim.entities import EntityInitialState, EntityVariantBinding, SceneEntitySpec
     from unisim.scene import SceneCfg
+    from unisim.scene.entities import EntityInitialState, EntityVariantBinding, SceneEntitySpec
 
     robot = assets_root / "assets" / "robot" / "robot.xml"
     table = assets_root / "assets" / "table" / "table.xml"

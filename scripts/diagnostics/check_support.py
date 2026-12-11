@@ -12,8 +12,8 @@ import traceback
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-from unisim.adapters import ADAPTER_SPECS
-from unisim.support import FEATURES, get_adapter_capabilities
+from unisim.capabilities.inventory import FEATURES, get_adapter_capabilities
+from unisim.manifest import ADAPTER_SPECS
 
 ROOT = Path(__file__).resolve().parents[2]
 START = "<!-- semantic-inventory:start -->"

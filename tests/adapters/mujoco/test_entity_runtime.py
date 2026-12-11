@@ -7,14 +7,14 @@ import pytest
 
 from unisim import create_backend
 from unisim.dr.types import FixedVariantPlan, ModelSourceDescriptor
-from unisim.entities import (
+from unisim.scene import SceneCfg
+from unisim.scene.entities import (
     EntityInitialState,
     EntityStatePatch,
     EntityVariantBinding,
     SceneEntitySpec,
     SceneResetRequest,
 )
-from unisim.scene import SceneCfg
 
 mujoco = pytest.importorskip("mujoco")
 mjbatch = pytest.importorskip("mjbatch")
@@ -474,7 +474,7 @@ def test_native_entity_collision_and_world_isolation(tmp_path):
 def test_entity_construction_report_distinguishes_source_keys_and_staged_defaults(
     tmp_path, monkeypatch
 ):
-    from unisim.inspection import ImportReport
+    from unisim.capabilities.inspection import ImportReport
 
     scene = _scene(tmp_path, n=5, fixed_robot=True, key=True)
     for descriptor, joint_value in zip(scene.entity_variant.plan.variants, [0.6, 0.9], strict=True):

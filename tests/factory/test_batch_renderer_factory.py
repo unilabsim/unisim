@@ -10,8 +10,7 @@ import pytest
 
 import unisim
 from unisim import FakeBatchRenderer, GeomType, RenderSceneDescription
-from unisim.errors import BackendError
-from unisim.optional import OptionalDependencyError
+from unisim.errors import BackendError, OptionalDependencyError
 
 FAKE = {"num_envs": 1, "num_cameras": 1, "width": 8, "height": 8}
 
@@ -20,7 +19,7 @@ FAKE = {"num_envs": 1, "num_cameras": 1, "width": 8, "height": 8}
 def released_spatialrt(monkeypatch) -> None:
     """Dispatch the declared SpatialRT identity as if its plugin were released."""
     monkeypatch.setattr(
-        unisim.batch_render,
+        unisim.perception.batch_render,
         "BATCH_RENDERER_SPECS",
         (unisim.PluginSpec("spatialrt", "spatialrt", "available"),),
     )

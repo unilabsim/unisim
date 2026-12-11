@@ -178,7 +178,7 @@ def prepare_genesis_portable_sources(
     normalized ``MjSpec`` and scans the resulting source for native binding.
     """
 
-    from unisim.mjcf_compiler import load_entity_source
+    from unisim.scene.mjcf_compiler import load_entity_source
 
     if any(
         entity.root_mode == "kinematic" and entity.mirror_of is None

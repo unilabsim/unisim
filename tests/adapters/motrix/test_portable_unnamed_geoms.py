@@ -20,8 +20,8 @@ pytest.importorskip("mujoco")
 
 from unisim import MotrixBackend  # noqa: E402
 from unisim.dr.types import ModelSourceDescriptor  # noqa: E402
-from unisim.entities import EntityInitialState, SceneEntitySpec  # noqa: E402
 from unisim.scene import SceneCfg  # noqa: E402
+from unisim.scene.entities import EntityInitialState, SceneEntitySpec  # noqa: E402
 
 TETRAHEDRON = """v 0.0 0.0 0.0
 v 1.0 0.0 0.0

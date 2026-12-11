@@ -22,7 +22,9 @@ def test_worker_owner_import_is_limited_to_unisim_modules() -> None:
         spec.loader.exec_module(module)
         finder = module._HostUniSimFinder(module._HOST_PACKAGE_ROOT)
         package_path = [str(module._HOST_PACKAGE_ROOT / "unisim")]
-        assert finder.find_spec("unisim.scene_compiler", package_path) is not None
+        assert finder.find_spec("unisim.manifest", package_path) is not None
+        scene_path = [str(module._HOST_PACKAGE_ROOT / "unisim" / "scene")]
+        assert finder.find_spec("unisim.scene.compiler", scene_path) is not None
         assert finder.find_spec("numpy") is None
     finally:
         sys.meta_path[:] = original_meta_path

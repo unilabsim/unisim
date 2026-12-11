@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from unisim.dr.types import FixedVariantPlan
-from unisim.entities import EntityVariantBinding, SceneEntitySpec, validate_entity_declarations
+from unisim.scene.entities import (
+    EntityVariantBinding,
+    SceneEntitySpec,
+    validate_entity_declarations,
+)
 from unisim.terrain.generator import TerrainGeneratorCfg
 
 if TYPE_CHECKING:
@@ -145,7 +149,8 @@ def require_scene_composition_support(scene: SceneCfg | None, backend: str) -> N
         return
     scene.validate_composition()
     if scene.entity_assets:
-        from unisim.capabilities import SupportLevel, get_adapter_capabilities
+        from unisim.capabilities import SupportLevel
+        from unisim.capabilities.inventory import get_adapter_capabilities
 
         formats = {entity.asset_format for entity in scene.entity_assets}
         configuration: dict[str, str] = {

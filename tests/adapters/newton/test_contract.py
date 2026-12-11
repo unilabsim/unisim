@@ -448,7 +448,7 @@ def test_newton_native_playback_validates_before_renderer_init() -> None:
 
 
 def test_base_set_physics_state_fails_closed_by_default() -> None:
-    from unisim.fake import FakeBackend
+    from unisim.backend.fake import FakeBackend
 
     with pytest.raises(NotImplementedError, match="physics-state restore"):
         FakeBackend().set_physics_state(np.zeros((2, 3), dtype=np.float32))

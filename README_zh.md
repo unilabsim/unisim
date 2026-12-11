@@ -39,7 +39,7 @@ backend.step(ctrl)         # 热路径：校验数组和缓存句柄
 
 每个适配器在可选运行时缺失时都会给出可操作的后端专属诊断并快速失败；后端不会被静默降级到另一个引擎。引擎原生 model/data 对象不会逃出适配器，状态和控制都通过校验过的 NumPy 数组传递。
 
-确定性 `FakeBackend` 和 `assert_backend_conformance` 辅助函数让消费者无需安装引擎即可测试任务代码。`BenchmarkCase` 和 `BenchmarkResult` 是为未来 benchmark 包保留的 schema 扩展点；本仓库不实现负载运行器。
+确定性 `FakeBackend` 和 `assert_backend_conformance` 辅助函数让消费者无需安装引擎即可测试任务代码。
 
 外部 worker 根目录可通过 `UNISIM_ISAACGYM_HOME`、`UNISIM_ISAACGYM_PYTHON`、`UNISIM_ISAACSIM_HOME` 和 `UNISIM_ISAACSIM_PYTHON` 配置。仅读取 `UNISIM_*` 拼写；已退役的 `UNILAB_*` 名称不生效。
 
@@ -51,7 +51,6 @@ backend.step(ctrl)         # 热路径：校验数组和缓存句柄
 - [适配器支持矩阵](docs/zh/support-matrix.md) — 安装、运行时、平台和播放要求
 - [UniLab 迁移](docs/zh/migration.md) — 从历史上的 UniLab 后端层迁移
 - [Mocap 与重置随机化](docs/zh/mocap-reset-contract.md) — 选中环境的 mocap 姿态与 MJWarp 重置字段
-- [Benchmark API 预留](docs/zh/benchmark-api.md) — 预留的 benchmark 结果 schema
 - [Ray-Query 插件契约](docs/zh/ray-query.md) — backend-neutral 的 ray caster 生命周期、capability 与插件边界
 - [Ray tensor 生命周期](docs/zh/adr-ray-tensor-lifecycle.md) — 调用方持有的 pose source、packed/device-resident ray 数据面，以及 stream/output 所有权
 - [Batch-Render 插件契约](docs/zh/batch-render.md) — backend-neutral 的相机渲染生命周期、capability 与 MuJoCo 视觉场景投影

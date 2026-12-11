@@ -16,7 +16,7 @@ The design separates source intent, the compiled public layout and native execut
 
 ## Entity and variant declarations
 
-The public values live in `unisim.entities`; `SceneCfg` carries their scene-level relationships.
+The public values live in `unisim.scene.entities`; `SceneCfg` carries their scene-level relationships.
 
 | Value | Decision |
 | --- | --- |

@@ -24,7 +24,7 @@ UniSim 定义了 backend-neutral 的批量相机渲染契约，使渲染器实�
 
 ## 类型边界
 
-host profile 只使用 NumPy：场景、相机、位姿、环境原点与 `render()` 结果都是 NumPy 数组。tensor profile 通过 `update_pose_tensor()` 与 `render_tensor()` 接收并返回 Torch tensor，但不改变包导入行为。引擎原生 model 与 data、Warp 数组、CUDA 指针、stream、event、光场 capsule 以及任何其他渲染器私有类型都不得出现在签名或结果中。导入 `unisim` 不会导入任何引擎 SDK 或 Torch；契约位于 `unisim.batch_render`，参考渲染器位于 `unisim.fake_render`，MuJoCo family 投影位于 `unisim.backend.render_scene`。与 ray-query 契约共享的 descriptor 与表校验位于 `unisim.descriptors`，tensor profile 规则与 Torch 设备标签文法位于 `unisim.tensor_profile`，插件分发位于 `unisim.plugin_dispatch`；它们同样不导入任何引擎 SDK 或 Torch。插件包由 `create_batch_renderer()` 惰性导入，tensor 方法惰性导入 Torch，缺失的包或入口会 fail closed。
+host profile 只使用 NumPy：场景、相机、位姿、环境原点与 `render()` 结果都是 NumPy 数组。tensor profile 通过 `update_pose_tensor()` 与 `render_tensor()` 接收并返回 Torch tensor，但不改变包导入行为。引擎原生 model 与 data、Warp 数组、CUDA 指针、stream、event、光场 capsule 以及任何其他渲染器私有类型都不得出现在签名或结果中。导入 `unisim` 不会导入任何引擎 SDK 或 Torch；契约位于 `unisim.perception.batch_render`，参考渲染器位于 `unisim.perception.fake_render`，MuJoCo family 投影位于 `unisim.backend.render_scene`。与 ray-query 契约共享的 descriptor 与表校验位于 `unisim.perception.descriptors`，tensor profile 规则与 Torch 设备标签文法位于 `unisim.utils.tensor_profile`，插件清单记录与分发位于 `unisim.manifest` 与 `unisim.factory`；它们同样不导入任何引擎 SDK 或 Torch。插件包由 `create_batch_renderer()` 惰性导入，tensor 方法惰性导入 Torch，缺失的包或入口会 fail closed。
 
 ## 场景描述
 
@@ -104,7 +104,7 @@ renderer.close()
 
 ## 参考实现与一致性检查
 
-`FakeBatchRenderer` 是基于 `FakeRayCaster` 构建的 NumPy 解析渲染器；两个 fake 的 body 位姿与 CPU tensor 输入校验都取自 `unisim.fake_tensor`，因此它们接受同一套 tensor profile，并给出相同的诊断。它声明 host readback、pose sync、动态 body、基元、mesh、plane、相机 filter、rebuild、CPU 上完整的 tensor profile、两种坐标轴约定以及固定相机 chunk。它的深度对契约中的解析曲面是精确的；它的 RGB 是对 `geom_colors` 的头灯 Lambert 着色，并不与任何引擎渲染器物理一致，因此一致性检查比较的是深度与表面身份，从不比较 RGB 值。`assert_batch_renderer_conformance(renderer, depth_atol=0.02)` 用一个 canonical 场景（一块无限地面上方悬着一块由单个动态 body 持有的宽大薄板，由位于其上方两米处的相机观察）走完整个生命周期：特性协商、相机绑定、行选择、环境原点、在 `far` 处的裁剪、pose sync、相机 filter、Torch 可用时的 tensor profile、rebuild 与 close。它会修改并关闭渲染器，因此应在专用实例上运行；`depth_atol` 为背景是近似的渲染器放宽深度检查。
+`FakeBatchRenderer` 是基于 `FakeRayCaster` 构建的 NumPy 解析渲染器；两个 fake 的 body 位姿与 CPU tensor 输入校验都取自 `unisim.perception.fake_tensor`，因此它们接受同一套 tensor profile，并给出相同的诊断。它声明 host readback、pose sync、动态 body、基元、mesh、plane、相机 filter、rebuild、CPU 上完整的 tensor profile、两种坐标轴约定以及固定相机 chunk。它的深度对契约中的解析曲面是精确的；它的 RGB 是对 `geom_colors` 的头灯 Lambert 着色，并不与任何引擎渲染器物理一致，因此一致性检查比较的是深度与表面身份，从不比较 RGB 值。`assert_batch_renderer_conformance(renderer, depth_atol=0.02)` 用一个 canonical 场景（一块无限地面上方悬着一块由单个动态 body 持有的宽大薄板，由位于其上方两米处的相机观察）走完整个生命周期：特性协商、相机绑定、行选择、环境原点、在 `far` 处的裁剪、pose sync、相机 filter、Torch 可用时的 tensor profile、rebuild 与 close。它会修改并关闭渲染器，因此应在专用实例上运行；`depth_atol` 为背景是近似的渲染器放宽深度检查。
 
 ## 插件发现
 

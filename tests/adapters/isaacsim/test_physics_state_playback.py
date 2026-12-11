@@ -22,8 +22,8 @@ from unisim.conformance import (
     assert_physics_state_playback_conformance,
 )
 from unisim.dr.types import FixedVariantPlan, ModelSourceDescriptor
-from unisim.entities import EntityInitialState, EntityVariantBinding, SceneEntitySpec
 from unisim.scene import SceneCfg
+from unisim.scene.entities import EntityInitialState, EntityVariantBinding, SceneEntitySpec
 
 SIM_DT = 0.002
 NUM_ENVS = 5

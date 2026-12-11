@@ -17,6 +17,7 @@ from unisim import (
     MjwarpBackend,
     TensorExecution,
 )
+from unisim.capabilities.inventory import _assert_tensor_platform_capabilities
 from unisim.dr.interval import INTERVAL_TERM_PUSH, TensorIntervalPayload
 from unisim.dr.types import (
     IntervalRandomizationPlan,
@@ -24,7 +25,6 @@ from unisim.dr.types import (
     TensorResetRandomizationPayload,
 )
 from unisim.scene import SceneCfg
-from unisim.support import _assert_tensor_platform_capabilities
 
 MODEL = """<mujoco model='unisim-test-mjwarp'>
   <option timestep='0.01'/>

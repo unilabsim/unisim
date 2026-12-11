@@ -13,9 +13,9 @@ from unisim.backend.newton.materialization import (
     scan_newton_model_metadata,
 )
 from unisim.dr.types import ModelSourceDescriptor
-from unisim.entities import SceneEntitySpec
-from unisim.mjcf_compiler import compose_scene
 from unisim.scene import SceneCfg
+from unisim.scene.entities import SceneEntitySpec
+from unisim.scene.mjcf_compiler import compose_scene
 
 mujoco = pytest.importorskip("mujoco")
 newton = pytest.importorskip("newton")

@@ -16,15 +16,15 @@ warp = pytest.importorskip("warp")
 from unisim.backend.newton.backend import NewtonBackend
 from unisim.backend.newton.materialization import audit_newton_variant_model
 from unisim.dr.types import FixedVariantPlan, ModelSourceDescriptor
-from unisim.entities import (
+from unisim.scene import SceneCfg
+from unisim.scene.entities import (
     EntityInitialState,
     EntityStatePatch,
     EntityVariantBinding,
     SceneEntitySpec,
     SceneResetRequest,
 )
-from unisim.entity_state import inverse_rotate_vector, rotate_vector
-from unisim.scene import SceneCfg
+from unisim.scene.entity_state import inverse_rotate_vector, rotate_vector
 from unisim.utils.math import np_quat_apply
 
 

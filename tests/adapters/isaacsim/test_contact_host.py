@@ -9,8 +9,8 @@ import pytest
 
 from unisim import IsaacGymBackend, IsaacSimBackend
 from unisim.dr.types import ModelSourceDescriptor
-from unisim.entities import EntityInitialState, SceneEntitySpec
 from unisim.scene import SceneCfg
+from unisim.scene.entities import EntityInitialState, SceneEntitySpec
 
 
 def scene(tmp_path: Path) -> SceneCfg:

@@ -22,8 +22,8 @@ import mujoco
 from unisim.backend.genesis.backend import GenesisBackend
 from unisim.conformance import assert_physics_state_playback_conformance
 from unisim.dr.types import FixedVariantPlan, ModelSourceDescriptor
-from unisim.entities import EntityInitialState, EntityVariantBinding, SceneEntitySpec
 from unisim.scene import SceneCfg
+from unisim.scene.entities import EntityInitialState, EntityVariantBinding, SceneEntitySpec
 
 WHOLE_MODEL = """<mujoco model='unisim-genesis-playback'>
   <option gravity='0 0 -9.81'/>

@@ -11,7 +11,7 @@ import pytest
 
 from unisim.backend.subprocess_ipc import protocol
 from unisim.backend.subprocess_ipc.backend import MjcfSubprocessBackend
-from unisim.scene_layout import CompiledSceneLayout, EntityLayout, JointLayout
+from unisim.scene.layout import CompiledSceneLayout, EntityLayout, JointLayout
 
 
 def test_recv_skips_interleaved_progress_frames() -> None:

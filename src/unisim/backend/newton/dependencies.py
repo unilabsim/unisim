@@ -8,7 +8,7 @@ from importlib import metadata
 from importlib.util import find_spec
 from typing import Any
 
-from unisim.optional import OptionalDependencyError
+from unisim.errors import OptionalDependencyError
 
 
 class NewtonDependencyError(OptionalDependencyError):

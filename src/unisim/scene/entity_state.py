@@ -15,8 +15,8 @@ import numpy as np
 from unisim.utils.math import np_quat_apply, np_quat_apply_inverse
 
 if TYPE_CHECKING:
-    from unisim.entities import SceneResetRequest
-    from unisim.scene_layout import BoundSceneReset, CompiledSceneLayout, EntityLayout
+    from unisim.scene.entities import SceneResetRequest
+    from unisim.scene.layout import BoundSceneReset, CompiledSceneLayout, EntityLayout
 
 
 def rotate_vector(quaternion: np.ndarray, vector: np.ndarray) -> np.ndarray:

@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from unisim.scene_layout import CompiledSceneLayout
+from unisim.scene.layout import CompiledSceneLayout
 
 
 @dataclass(frozen=True)

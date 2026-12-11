@@ -3,6 +3,8 @@
 Declarations describe an adapter's advertised semantics, not successful runtime
 execution. Evidence only verifies the exact recorded runtime scope. Missing
 features, versions and configuration conditions remain explicitly unknown.
+The reviewed per-adapter inventory behind these types lives in
+:mod:`unisim.capabilities.inventory`.
 """
 
 from __future__ import annotations
@@ -12,11 +14,11 @@ from dataclasses import asdict, dataclass, fields, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal
 
-from .dr.interval import INTERVAL_TERM_SPECS
-from .dr.types import DomainRandomizationCapabilities
+from unisim.dr.interval import INTERVAL_TERM_SPECS
+from unisim.dr.types import DomainRandomizationCapabilities
 
 if TYPE_CHECKING:
-    from .backend.base import SimBackend
+    from unisim.backend.base import SimBackend
 
 
 class SupportLevel(str, Enum):
@@ -273,17 +275,12 @@ def get_unsupported_interval_terms(
     return capabilities.get_unsupported_interval_terms(terms)
 
 
-def get_adapter_capabilities(name: str, *, profile: str = "default") -> CapabilityReport:
-    """Read the audited static inventory without discovering or importing SDKs."""
-    from .support import get_adapter_capabilities as query
-
-    return query(name, profile=profile)
-
-
 def backend_capabilities(backend: SimBackend, *, profile: str = "default") -> CapabilityReport:
     """Aggregate authoritative tensor/DR/play/variant declarations on a cold path."""
-    from .adapters import ADAPTER_SPECS
-    from .dr.types import _RESET_TERM_NAMES, FixedVariantLayout
+    from unisim.dr.types import _RESET_TERM_NAMES, FixedVariantLayout
+    from unisim.manifest import ADAPTER_SPECS
+
+    from .inventory import get_adapter_capabilities
 
     if backend.backend_type in {spec.name for spec in ADAPTER_SPECS}:
         report = get_adapter_capabilities(backend.backend_type, profile=profile)

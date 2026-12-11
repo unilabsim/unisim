@@ -906,7 +906,7 @@ def test_real_cuda_portable_body_pair_tracks_entity_and_env_mapping(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     torch = pytest.importorskip("torch")
-    from unisim.entities import (
+    from unisim.scene.entities import (
         EntityInitialState,
         EntityStatePatch,
         SceneEntitySpec,

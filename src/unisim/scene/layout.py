@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import numpy as np
 
 if TYPE_CHECKING:
-    from unisim.entities import EntityStatePatch, SceneResetRequest
+    from unisim.scene.entities import EntityStatePatch, SceneResetRequest
 
 
 def _name(value: object, field: str) -> None:
@@ -507,7 +507,7 @@ class CompiledSceneLayout:
         Root velocities remain world-frame link-origin values. Conversion to
         native frames/COM reference points belongs to the adapter's commit path.
         """
-        from unisim.entities import SceneResetRequest
+        from unisim.scene.entities import SceneResetRequest
 
         if not isinstance(request, SceneResetRequest):
             raise TypeError("request must be SceneResetRequest")

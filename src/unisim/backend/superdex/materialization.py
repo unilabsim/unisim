@@ -273,7 +273,7 @@ def _portable_plan(
     """Bind the common portable layout to independent native actor slots."""
     import mujoco
 
-    from unisim.mjcf_compiler import compose_scene
+    from unisim.scene.mjcf_compiler import compose_scene
 
     if not np.isfinite(sim_dt) or sim_dt <= 0:
         raise ValueError("sim_dt must be finite and positive")
@@ -912,7 +912,7 @@ def _fixed_variant_plan(
         )
     import mujoco
 
-    from unisim.mjcf_compiler import compose_scene
+    from unisim.scene.mjcf_compiler import compose_scene
 
     composed = compose_scene(scene, binding.plan.assignment.shape[0], sim_dt)
     try:

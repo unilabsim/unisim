@@ -12,9 +12,9 @@ import numpy as np
 import pytest
 
 from unisim.dr.types import FixedVariantLayout, FixedVariantPlan, ModelSourceDescriptor
-from unisim.entities import EntityVariantBinding, SceneEntitySpec
 from unisim.factory import create_backend
 from unisim.scene import SceneCfg
+from unisim.scene.entities import EntityVariantBinding, SceneEntitySpec
 
 _MOCK_WORKER = Path(__file__).resolve().parent / "mock_worker.py"
 _TETRAHEDRON = """v 0 0 0

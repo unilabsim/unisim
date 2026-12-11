@@ -33,8 +33,18 @@ def baseline_method(revision, backend, module):
     method = next(node for node in owner.body if isinstance(node, ast.FunctionDef)
                   and node.name == "get_entity_state")
     namespace = dict(vars(module))
+    # The shared mapper moved into the scene package; read whichever location
+    # the baseline revision has.
+    shared_path = next(
+        path
+        for path in ("src/unisim/entity_state.py", "src/unisim/scene/entity_state.py")
+        if subprocess.run(
+            ["git", "cat-file", "-e", f"{revision}:{path}"], cwd=ROOT, check=False
+        ).returncode
+        == 0
+    )
     shared_source = subprocess.check_output(
-        ["git", "show", f"{revision}:src/unisim/entity_state.py"], cwd=ROOT, text=True)
+        ["git", "show", f"{revision}:{shared_path}"], cwd=ROOT, text=True)
     shared = types.ModuleType("unisim._query_ablation_entity_state")
     sys.modules[shared.__name__] = shared
     exec(compile(shared_source, f"{revision}/entity_state.py", "exec"), shared.__dict__)

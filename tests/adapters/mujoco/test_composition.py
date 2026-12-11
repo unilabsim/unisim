@@ -10,9 +10,9 @@ import pytest
 mujoco = pytest.importorskip("mujoco")
 
 from unisim.dr.types import FixedVariantLayout, FixedVariantPlan, ModelSourceDescriptor
-from unisim.entities import EntityInitialState, EntityVariantBinding, SceneEntitySpec
-from unisim.mjcf_compiler import compose_scene
 from unisim.scene import SceneCfg
+from unisim.scene.entities import EntityInitialState, EntityVariantBinding, SceneEntitySpec
+from unisim.scene.mjcf_compiler import compose_scene
 
 
 def _source(tmp_path, name, *, mass=1, passive=False, fixed=False, option="", key=""):
@@ -301,7 +301,7 @@ def test_variant_cannot_change_bootstrap_sensor_layout(tmp_path):
 
 
 def test_failed_composition_cleans_temporary_sources(tmp_path, monkeypatch):
-    import unisim.mjcf_compiler as module
+    import unisim.scene.mjcf_compiler as module
 
     original = module.tempfile.TemporaryDirectory
     directories = []

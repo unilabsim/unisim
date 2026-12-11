@@ -17,7 +17,7 @@ from typing import Any, Literal, NoReturn
 
 import numpy as np
 
-from ..descriptors import MUJOCO_HFIELD_TYPE, GeomType, MeshDescription, geom_type
+from ..perception.descriptors import MUJOCO_HFIELD_TYPE, GeomType, MeshDescription, geom_type
 from ..utils.math import np_quat_apply, np_quat_mul
 from ..visualization.mujoco_geom import geom_mesh
 

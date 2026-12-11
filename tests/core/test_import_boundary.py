@@ -75,7 +75,7 @@ class NoSDKs(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, NoSDKs())
 from unisim import ADAPTER_SPECS, CapabilityReport, FakeBackend, get_adapter_capabilities
-from unisim.support import get_tensor_platform_profiles
+from unisim.capabilities.inventory import get_tensor_platform_profiles
 for spec in ADAPTER_SPECS:
     for profile in ('default', 'unrecorded-profile'):
         report = get_adapter_capabilities(spec.name, profile=profile)
@@ -202,7 +202,7 @@ except BackendError:
 else:
     raise AssertionError('a planned renderer must not be created')
 # Dispatched as released, the lazy plugin import still fails closed.
-unisim.batch_render.BATCH_RENDERER_SPECS = (
+unisim.perception.batch_render.BATCH_RENDERER_SPECS = (
     PluginSpec('spatialrt', 'spatialrt', 'available'),
 )
 try:

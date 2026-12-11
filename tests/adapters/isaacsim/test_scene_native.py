@@ -20,7 +20,7 @@ import pytest
 from unisim.backend.isaacsim.dependencies import build_worker_env, resolve_isaacsim_runtime
 from unisim.backend.subprocess_ipc import protocol
 from unisim.backend.subprocess_ipc.backend import _read_exactly_with_deadline
-from unisim.scene_layout import CompiledSceneLayout, EntityLayout, GeomLayout, JointLayout
+from unisim.scene.layout import CompiledSceneLayout, EntityLayout, GeomLayout, JointLayout
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("UNISIM_TEST_ISAACSIM_SCENE") != "1",

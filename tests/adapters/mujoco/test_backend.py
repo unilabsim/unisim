@@ -13,8 +13,8 @@ from unisim.backend.ray_scene import (
     ray_collision_from_mujoco_model,
     ray_scene_from_mujoco_model,
 )
+from unisim.capabilities.inventory import _assert_tensor_platform_capabilities
 from unisim.scene import SceneCfg
-from unisim.support import _assert_tensor_platform_capabilities
 
 mujoco = pytest.importorskip("mujoco")
 

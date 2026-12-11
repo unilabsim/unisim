@@ -4,8 +4,8 @@ import pytest
 
 import unisim.factory as factory
 from unisim import FakeBackend
+from unisim.capabilities.validation import SemanticRequirements, SemanticValidationError
 from unisim.dr.types import DomainRandomizationCapabilities
-from unisim.validation import SemanticRequirements, SemanticValidationError
 
 
 def test_unknown_feature_rejected_before_sdk_dispatch(monkeypatch):
@@ -53,7 +53,11 @@ def test_invalid_requirements_rejected_without_dispatch():
 
 
 def test_strict_path_materializes_before_readback(monkeypatch):
-    from unisim.inspection import ConfigurationField, ConfigurationProvenance, ImportReport
+    from unisim.capabilities.inspection import (
+        ConfigurationField,
+        ConfigurationProvenance,
+        ImportReport,
+    )
 
     backend = FakeBackend()
 
@@ -125,7 +129,11 @@ def test_factory_rejects_self_reported_configuration_without_readback(monkeypatc
 
 def test_factory_accepts_condition_matching_effective_scalar_readback(monkeypatch):
     from unisim import CapabilityCondition
-    from unisim.inspection import ConfigurationField, ConfigurationProvenance, ImportReport
+    from unisim.capabilities.inspection import (
+        ConfigurationField,
+        ConfigurationProvenance,
+        ImportReport,
+    )
 
     backend = FakeBackend()
     backend._import_report = ImportReport(
@@ -232,7 +240,11 @@ def test_condition_cannot_bypass_setting_approximation_consent(monkeypatch):
     from dataclasses import replace
 
     from unisim import CapabilityCondition
-    from unisim.inspection import ConfigurationField, ConfigurationProvenance, ImportReport
+    from unisim.capabilities.inspection import (
+        ConfigurationField,
+        ConfigurationProvenance,
+        ImportReport,
+    )
 
     backend = FakeBackend()
     backend._import_report = ImportReport(

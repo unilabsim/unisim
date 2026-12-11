@@ -16,8 +16,8 @@ if TYPE_CHECKING:
     # optional dependency as Any; runtime never executes this import.
     from motrixsim import SceneData, SceneModel
 
-    from unisim.inspection import ImportReport
-    from unisim.ray_query import RayCollisionDescription, RaySceneDescription
+    from unisim.capabilities.inspection import ImportReport
+    from unisim.perception.ray_query import RayCollisionDescription, RaySceneDescription
 
 from unisim.dr._host import interval_payload_to_host, reset_payload_to_host_dict
 from unisim.dr.types import (
@@ -47,13 +47,13 @@ from unisim.dr.types import (
     require_op_body_ids,
     validate_tensor_reset_payload,
 )
-from unisim.entity_state import (
+from unisim.scene import SceneCfg, require_scene_composition_support
+from unisim.scene.entity_state import (
     entity_state_snapshot,
     prepare_scene_reset,
     selected_state_rows,
 )
-from unisim.scene import SceneCfg, require_scene_composition_support
-from unisim.scene_layout import BoundSceneReset, CompiledSceneLayout
+from unisim.scene.layout import BoundSceneReset, CompiledSceneLayout
 from unisim.utils.math import np_quat_apply_inverse
 
 try:
@@ -881,7 +881,7 @@ class MotrixBackend(SimBackend):
         self._pre_step_control_fn = None
         runtimes: list[_MotrixPortableRuntime] = []
         if portable_mode:
-            from unisim.scene_compiler import compile_portable_scene
+            from unisim.scene.compiler import compile_portable_scene
 
             from .scene import materialize_expanded_scene_with_sensor_inventory
 
@@ -1949,7 +1949,11 @@ class MotrixBackend(SimBackend):
     def _build_import_report(self, *, profile: str, sim_dt: float) -> "ImportReport":
         """Snapshot the imported effective configuration on the cold path."""
 
-        from unisim.inspection import ConfigurationField, ConfigurationProvenance, ImportReport
+        from unisim.capabilities.inspection import (
+            ConfigurationField,
+            ConfigurationProvenance,
+            ImportReport,
+        )
 
         engine = ConfigurationProvenance("engine_readback", "MotrixSim SceneModel import readback")
         adapter = ConfigurationProvenance("adapter_setting", "UniSim Motrix adapter construction")

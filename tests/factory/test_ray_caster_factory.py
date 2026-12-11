@@ -17,8 +17,7 @@ from unisim import (
     RayCollisionDescription,
     RaySceneDescription,
 )
-from unisim.errors import BackendError
-from unisim.optional import OptionalDependencyError
+from unisim.errors import BackendError, OptionalDependencyError
 
 
 def test_manifest_covers_declared_ray_casters():

@@ -11,13 +11,13 @@ from typing import Any
 
 import numpy as np
 
-from .batch_render import BatchRenderer, CameraSpec, RenderSceneDescription
-from .contract import BackendCapability, SimBackend
-from .descriptors import GeomType, MeshDescription, PoseTensorView
+from .backend.base import SimBackend
+from .backend.floating_root_servo import FloatingRootServoConfig, FloatingRootServoGainRandomization
 from .dr.types import RESET_TERM_SPECS, TensorResetRandomizationPayload
-from .errors import BackendError, UnsupportedCapabilityError
-from .floating_root_servo import FloatingRootServoConfig, FloatingRootServoGainRandomization
-from .ray_query import (
+from .errors import BackendCapability, BackendError, UnsupportedCapabilityError
+from .perception.batch_render import BatchRenderer, CameraSpec, RenderSceneDescription
+from .perception.descriptors import GeomType, MeshDescription, PoseTensorView
+from .perception.ray_query import (
     RayCaster,
     RaySceneDescription,
     RayTraceFilter,

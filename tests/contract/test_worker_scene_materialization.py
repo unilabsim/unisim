@@ -11,8 +11,8 @@ pytest.importorskip("mujoco")
 
 from unisim.backend.subprocess_ipc.scene_materialization import prepare_worker_scene
 from unisim.dr.types import FixedVariantLayout, FixedVariantPlan, ModelSourceDescriptor
-from unisim.entities import EntityInitialState, EntityVariantBinding, SceneEntitySpec
 from unisim.scene import SceneCfg
+from unisim.scene.entities import EntityInitialState, EntityVariantBinding, SceneEntitySpec
 
 
 def scene(tmp_path: Path, *, damping: float = 0) -> SceneCfg:
@@ -252,7 +252,7 @@ def test_self_collision_flag_reaches_worker_entity_entries(tmp_path):
 
 
 def test_mjcf_compilation_fails_closed_on_self_collision_requests(tmp_path):
-    from unisim.mjcf_compiler import compose_scene
+    from unisim.scene.mjcf_compiler import compose_scene
 
     config = scene(tmp_path)
     config.entity_assets = (

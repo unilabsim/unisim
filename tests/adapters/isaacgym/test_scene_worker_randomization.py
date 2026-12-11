@@ -11,8 +11,8 @@ import pytest
 from tests.adapters.isaacgym.scene_fixture import add_public_geoms, scene_payload
 from unisim.backend.isaacgym.scene_worker import SceneWorker
 from unisim.backend.subprocess_ipc import protocol
-from unisim.entities import EntityStatePatch, SceneResetRequest
-from unisim.entity_state import prepare_scene_reset
+from unisim.scene.entities import EntityStatePatch, SceneResetRequest
+from unisim.scene.entity_state import prepare_scene_reset
 
 pytest.importorskip("mujoco")
 

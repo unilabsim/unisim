@@ -1,13 +1,16 @@
-"""Adapter metadata shared by package tooling and future benchmark clients.
+"""Declared identities of the engine adapters and the separately distributed plugins.
 
 The manifest is intentionally descriptive. It does not claim runtime support;
 an adapter is promoted only when its implementation and conformance child are
 merged. Keeping identities here prevents benchmark and UniLab registries from
-inventing divergent backend names during the staged migration.
+inventing divergent names during the staged migration. Every plugin contract
+declares its own identities as :class:`PluginSpec` records; the factories in
+:mod:`unisim.factory` resolve a declared identity to its adapter or package.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 
@@ -45,4 +48,36 @@ def adapter_spec(name: str) -> AdapterSpec:
     raise KeyError(f"unknown UniSim adapter: {name!r}")
 
 
-__all__ = ["ADAPTER_SPECS", "AdapterSpec", "adapter_spec"]
+@dataclass(frozen=True, slots=True)
+class PluginSpec:
+    """Declared package identity of one plugin.
+
+    ``status`` is ``available`` or ``planned``: a planned plugin's package is
+    not released yet and the dispatch refuses to create it.
+    """
+
+    name: str
+    package: str
+    status: str
+
+
+def find_plugin_spec(specs: Sequence[PluginSpec], kind: str, name: str) -> PluginSpec:
+    """Return the declared plugin ``name`` of ``kind`` or raise a stable ``KeyError``."""
+    for spec in specs:
+        if spec.name == name:
+            return spec
+    raise KeyError(f"unknown UniSim {kind}: {name!r}")
+
+
+#: Identity of the in-package NumPy reference implementation of every family.
+REFERENCE_PLUGIN = "fake"
+
+
+__all__ = [
+    "ADAPTER_SPECS",
+    "REFERENCE_PLUGIN",
+    "AdapterSpec",
+    "PluginSpec",
+    "adapter_spec",
+    "find_plugin_spec",
+]
