@@ -1,7 +1,7 @@
 """Runtime discovery for the out-of-process IsaacGym (Preview 4) worker.
 
 IsaacGym only supports Python 3.6-3.8 and can never be installed into the
-main UniLab environment (Python >= 3.10).  Physics therefore runs in a
+main UniLab environment (Python >= 3.11).  Physics therefore runs in a
 dedicated conda environment under
 ``$UNISIM_ISAACGYM_HOME`` (default ``~/.cache/unisim/isaacgym``):
 
@@ -127,7 +127,7 @@ def build_worker_env(runtime: IsaacGymRuntime) -> dict[str, str]:
         )
     )
     # IsaacGym Preview 4 requires a Python 3.8 interpreter. Host ``PYTHONPATH``
-    # entries commonly contain ABI-incompatible Python >=3.10 binaries, and a
+    # entries commonly contain ABI-incompatible Python >=3.11 binaries, and a
     # host ``PYTHONHOME`` would redirect the worker's standard library. The
     # worker resolves its own SDK and receives the protocol by absolute path.
     environment.pop("PYTHONPATH", None)

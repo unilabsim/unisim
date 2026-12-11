@@ -34,7 +34,7 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "UniSim Authors" }]
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.11,<3.14"
 dependencies = ["numpy"]
 keywords = ["physics", "simulation", "robotics", "benchmark"]
 classifiers = [
@@ -42,7 +42,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -52,9 +51,8 @@ classifiers = [
 # Portable MJCF scene compilation uses the public MuJoCo parser/compiler only;
 # it intentionally does not require the mjbatch native executor. It shares the
 # `mujoco` import package with the `mujoco` and `mjwarp` extras, so all three
-# track the MuJoCo 4.1.0 line and stay jointly installable; the MuJoCo 4.1
-# line requires Python >=3.11.
-scene-compiler = ["mujoco~=4.1.0 ; python_version >= '3.11'"]
+# track the MuJoCo 4.1.0 line and stay jointly installable.
+scene-compiler = ["mujoco~=4.1.0"]
 # MuJoCo 4.1.0 core alignment: the `mujoco`, `mjwarp`, and `scene-compiler` extras
 # share MuJoCo core 4.1.0, with MJWarp 4.1.0 and a warp-lang >=1.15 floor
 # (MuJoCo core ships as the `mujoco-core` distribution; the `mujoco`
@@ -64,12 +62,10 @@ scene-compiler = ["mujoco~=4.1.0 ; python_version >= '3.11'"]
 # at its 0.3.5 MuJoCo 4.1.0-aligned release; the per-env model-field,
 # VariantPack, split-substep sensor-copyout, and selective sensor-refresh APIs
 # from the 0.2.2+ line remain available, as do reset(forward=False) from 0.3.3
-# and the worker-native floating_root_servo() from 0.3.4. The MuJoCo 4.1 line
-# requires Python >=3.11, so the extra contributes nothing on 3.10 and the
-# adapter fails closed with its dependency diagnostic.
+# and the worker-native floating_root_servo() from 0.3.4.
 mujoco = [
-    "mujoco~=4.1.0 ; python_version >= '3.11'",
-    "mjbatch-uni==0.3.5 ; python_version >= '3.11'",
+    "mujoco~=4.1.0",
+    "mjbatch-uni==0.3.5",
 ]
 motrix = ["motrixsim-core==1.0.0"]
 # The adapter currently supports the Linux x86-64 CUDA profile.
@@ -83,11 +79,9 @@ drake = ["drake-uni==0.2.0"]
 # `mujoco` and `scene-compiler` extras on the same core 4.1.0 line. warp-lang>=1.15
 # matches mujoco-warp 4.1.0's own upstream requirement and lets the extra share
 # an environment with Motrix GPU (motrixsim-gpu 1.0.0 resolves warp-lang
-# 1.17.0, which satisfies this floor). The MuJoCo 4.1 line requires Python
-# >=3.11; on 3.10 the extra contributes only warp-lang and the backend fails
-# closed with its dependency diagnostic (the superdex pattern).
+# 1.17.0, which satisfies this floor).
 mjwarp = [
-    "mujoco-warp~=4.1.0 ; python_version >= '3.11'",
+    "mujoco-warp~=4.1.0",
     "warp-lang>=1.15",
 ]
 genesis = ["genesis-world==1.3.3"]
@@ -147,7 +141,7 @@ markers = [
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"
 src = ["src"]
 
 [tool.ruff.lint]
@@ -155,14 +149,13 @@ select = ["E", "F", "I", "N", "W"]
 
 # mypy is configured exactly like the sister unilab-rl repository:
 # no_site_packages + ignore_missing_imports mean site-package stubs (NumPy
-# included) are never parsed, so the 3.10 target does not trip over the
-# locked NumPy stubs' 3.12 ``type`` statement, and the optional engine SDKs
+# included) are never parsed, and the optional engine SDKs
 # (which ship no stubs or py.typed marker, or are not pip-installable at all)
 # need no per-module exemptions.  pyright below keeps NumPy fully typed.
 [tool.mypy]
 mypy_path = "src"
 explicit_package_bases = true
-python_version = "3.10"
+python_version = "3.11"
 warn_return_any = true
 warn_unused_configs = true
 ignore_missing_imports = true
@@ -171,7 +164,7 @@ no_site_packages = true
 # pyright lives in pyproject.toml (rather than pyrightconfig.json) so all tool
 # configuration stays in one file, matching the unilab-rl setup.
 [tool.pyright]
-pythonVersion = "3.10"
+pythonVersion = "3.11"
 venvPath = "."
 venv = ".venv"
 include = ["src/unisim"]

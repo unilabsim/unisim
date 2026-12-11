@@ -2,7 +2,7 @@
 
 [English](../en/release.md) | [中文](release.md)
 
-本包以 `unisim-core` 发布并以 `unisim` 导入。生产 PyPI 发布由 `.github/workflows/release.yml` 自动执行，前提是推送了匹配的版本标签，且被标签指向的提交已有成功的 `ci.yml` 运行。工作流使用 GitHub trusted publishing（OIDC）发布源码发行包外加一个通用纯 Python wheel；仓库中不保存 PyPI token。它不选择 Python 版本或 OS 矩阵：基础包是纯 Python，仅依赖 NumPy，只发布一个 `unisim_core-<version>-py3-none-any.whl`，覆盖所有受支持的 CPython 3.10–3.13 平台。通用基础 wheel 不代表所有 optional backend 在所有平台可用——可选引擎 SDK 仍由 extras 声明，并遵循各自的平台支持矩阵——wheel 是对 sdist 的补充，sdist 继续发布。PyPI 发布成功后，工作流的 `github-release` 作业会为该标签创建 GitHub Release，附带 sdist 与 wheel 产物，并以 `CHANGELOG.md` 中对应版本的段落作为发布说明。
+本包以 `unisim-core` 发布并以 `unisim` 导入。生产 PyPI 发布由 `.github/workflows/release.yml` 自动执行，前提是推送了匹配的版本标签，且被标签指向的提交已有成功的 `ci.yml` 运行。工作流使用 GitHub trusted publishing（OIDC）发布源码发行包外加一个通用纯 Python wheel；仓库中不保存 PyPI token。它不选择 Python 版本或 OS 矩阵：基础包是纯 Python，仅依赖 NumPy，只发布一个 `unisim_core-<version>-py3-none-any.whl`，覆盖所有受支持的 CPython 3.11–3.13 平台。通用基础 wheel 不代表所有 optional backend 在所有平台可用——可选引擎 SDK 仍由 extras 声明，并遵循各自的平台支持矩阵——wheel 是对 sdist 的补充，sdist 继续发布。PyPI 发布成功后，工作流的 `github-release` 作业会为该标签创建 GitHub Release，附带 sdist 与 wheel 产物，并以 `CHANGELOG.md` 中对应版本的段落作为发布说明。
 
 仓库管理员必须一次性配置 PyPI trusted publisher：owner 为 `unilabsim`、repository 为 `unisim`、workflow 为 `release.yml`、environment 为 `pypi`。请按期望的审查规则保护该 GitHub environment。
 

@@ -12,6 +12,8 @@ UniSim is the extracted, backend-neutral physics layer used by UniLab. UniLab re
 
 ## Installation
 
+Requires Python `>=3.11,<3.14`.
+
 ```bash
 pip install unisim-core                         # base contract, factory, and fake backend
 pip install "unisim-core[<adapter-extra>]"      # add one optional engine runtime

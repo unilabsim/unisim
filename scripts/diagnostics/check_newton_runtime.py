@@ -31,9 +31,9 @@ MODULES: dict[str, str] = {
 def check_runtime(*, import_modules: bool = False) -> list[str]:
     """Return human-readable diagnostics; an empty list means the probe passed."""
     diagnostics: list[str] = []
-    if sys.version_info < (3, 10):
+    if sys.version_info < (3, 11):
         diagnostics.append(
-            f"Python >= 3.10 is required, found {sys.version_info.major}.{sys.version_info.minor}"
+            f"Python >= 3.11 is required, found {sys.version_info.major}.{sys.version_info.minor}"
         )
 
     for distribution, expected in PINNED_DISTRIBUTIONS.items():
