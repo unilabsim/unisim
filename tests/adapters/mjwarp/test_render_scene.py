@@ -169,13 +169,14 @@ def test_render_pose_follows_mjwarp_device_state(tmp_path: Path) -> None:
             torch.as_tensor(body_quat, dtype=torch.float32),
         )
     )
-    depth = renderer.render_tensor().depth[:, 0]
+    depth = renderer.render_tensor().depth[:, 0].float().cpu().numpy()
     renderer.close()
 
     # At rest the sphere top is ``SLIDER_HEIGHT + radius`` below the camera, in the
-    # center pixel.
+    # center pixel. The tensor profile stores depth as float16, so the tolerance
+    # covers its quantization step (about 5e-4 at this depth).
     np.testing.assert_allclose(
-        depth[0, center, center], 1.0 - SLIDER_HEIGHT - SLIDER_RADIUS, atol=1e-6
+        depth[0, center, center], 1.0 - SLIDER_HEIGHT - SLIDER_RADIUS, atol=1e-3
     )
     # After the slide the center column sees the floor. The sphere is on the +x
     # side of the image, which is the image right for this camera, between the

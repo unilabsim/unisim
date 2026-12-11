@@ -737,9 +737,9 @@ def test_fake_depth_matches_mujoco_native_geometry(tmp_path: Path) -> None:
         native_labels[native_depth >= native_depth.max() * 0.999] = SKY
         seen = native_labels != SKY
         assert seen.sum() > size * size // 4
-        labels = _surface_labels(mine.rgb[0, index])
+        labels = _surface_labels(mine.rgb[0, index].float().cpu().numpy())
         assert np.mean(labels[seen] == native_labels[seen]) > 0.99, name
-        depth = mine.depth[0, index]
+        depth = mine.depth[0, index, :, :, 0].float().cpu().numpy()
         # A ray that finds no surface within ``far`` reports exactly ``far``.
         assert np.all(depth[seen & (labels == SKY)] == 50.0)
         agrees = seen & (labels == native_labels)
