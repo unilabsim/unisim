@@ -1,7 +1,7 @@
 """Backend-neutral batch camera-render plugin contract.
 
 This module defines the public surface implemented by batch renderer plugins
-such as the SpatialRT-backed ``spatialrt`` plugin: a detached visual scene
+such as the UniRaster-backed ``uniraster`` plugin: a detached visual scene
 consumed on the cold path, camera specs that are independent of the scene, a
 fixed-shape batched FP16 RGB-D render operation, fine-grained capability
 declarations, and fail-closed scene and camera negotiation helpers. The
@@ -183,21 +183,13 @@ class RenderSceneDescription:
 
 
 class CameraAxes(str, Enum):
-    """Axis convention of the camera frame that a :class:`CameraSpec` names.
-
-    ``OpenGL`` is the MuJoCo and Vulkan convention: a camera looks along
-    ``-Z`` with ``+Y`` up and ``+X`` right. ``ROS`` is the robotics
-    convention: a camera looks along ``+X`` with ``+Z`` up and ``-Y``
-    right.
-    """
+    """OpenGL camera axes: ``-Z`` forward, ``+Y`` up, and ``+X`` right."""
 
     OPENGL = "opengl"
-    ROS = "ros"
 
 
 _CAMERA_AXES: dict[CameraAxes, tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]]] = {
     CameraAxes.OPENGL: ((0.0, 0.0, -1.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
-    CameraAxes.ROS: ((1.0, 0.0, 0.0), (0.0, -1.0, 0.0), (0.0, 0.0, 1.0)),
 }
 
 
@@ -210,12 +202,7 @@ def _camera_convention(axes: CameraAxes | str) -> CameraAxes:
 
 
 def camera_axes_vectors(axes: CameraAxes | str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return the unit ``(forward, right, up)`` axes of one camera convention.
-
-    ``OpenGL`` looks along ``-Z`` with ``+Y`` up and ``ROS`` looks along ``+X``
-    with ``+Z`` up. In both conventions ``right`` is image-right and ``up`` is
-    image-up.
-    """
+    """Return the OpenGL ``(forward, right, up)`` image axes."""
     forward, right, up = _CAMERA_AXES[_camera_convention(axes)]
     return (
         np.asarray(forward, dtype=np.float64),
@@ -361,8 +348,9 @@ class RendererCapabilities:
     shared rules of :mod:`unisim.utils.tensor_profile`. ``supports_cuda_graph``
     declares that both tensor operations can be captured and replayed.
 
-    ``camera_axes`` enumerates the axis conventions the renderer honors,
-    ``camera_chunking`` is ``none``, ``fixed`` (bounded scratch with a chunk
+    ``camera_axes`` declares the OpenGL camera convention. The tensor profile
+    does not require NumPy pose sync or host readback. ``camera_chunking`` is
+    ``none``, ``fixed`` (bounded scratch with a chunk
     size fixed at construction), or ``adaptive`` (a chunk size that follows
     free device memory), and ``min_depth`` is the smallest z-depth in metres
     the renderer can report. ``supports_variants`` and
@@ -405,7 +393,6 @@ class RendererCapabilities:
             )
         require_plugin_tensor_profile(
             "batch renderer",
-            pose_sync=self.supports_pose_sync,
             tensor_pose_sync=self.supports_tensor_pose_sync,
             operation_flag=self.supports_tensor_render,
             profile="render",
@@ -788,14 +775,14 @@ class BatchRenderer(abc.ABC):
         return np.array(origins[rows], dtype=np.float64, copy=True)
 
 
-# ``spatialrt`` is the declared identity of the SpatialRT-backed renderer, a
+# ``uniraster`` is the declared identity of the UniRaster-backed renderer, a
 # separately distributed plugin package exposing
 # ``create_batch_renderer(num_envs=..., num_cameras=..., width=..., height=...,
 # **kwargs) -> BatchRenderer``. Its status is ``planned`` until that package is
 # released; the factory then dispatches it lazily and fails closed with an
 # actionable dependency diagnostic when the package or entry point is missing.
 BATCH_RENDERER_SPECS: tuple[PluginSpec, ...] = (
-    PluginSpec("spatialrt", "spatialrt", "planned"),
+    PluginSpec("uniraster", "uniraster", "planned"),
 )
 
 

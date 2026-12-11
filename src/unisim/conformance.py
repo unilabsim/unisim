@@ -15,7 +15,12 @@ from .backend.base import SimBackend
 from .backend.floating_root_servo import FloatingRootServoConfig, FloatingRootServoGainRandomization
 from .dr.types import RESET_TERM_SPECS, TensorResetRandomizationPayload
 from .errors import BackendCapability, BackendError, UnsupportedCapabilityError
-from .perception.batch_render import BatchRenderer, CameraSpec, RenderSceneDescription
+from .perception.batch_render import (
+    BatchRenderer,
+    CameraSpec,
+    RenderSceneDescription,
+    RenderTensorResult,
+)
 from .perception.descriptors import GeomType, MeshDescription, PoseTensorView
 from .perception.ray_query import (
     RayCaster,
@@ -372,10 +377,9 @@ def assert_batch_renderer_conformance(
     instance.
     """
     capabilities = renderer.get_render_capabilities()
-    assert capabilities.supports_host_readback, (
-        "batch renderer conformance requires supports_host_readback; device-only output "
-        "is reserved for a future contract revision"
-    )
+    if not capabilities.supports_host_readback:
+        _assert_device_only_batch_renderer_conformance(renderer, depth_atol=depth_atol)
+        return
     missing = tuple(
         name
         for name in ("supports_dynamic_bodies", "supports_primitives", "supports_plane")
@@ -543,6 +547,146 @@ def assert_batch_renderer_conformance(
     renderer.close()
     renderer.close()
     expect_raises(BackendError, lambda: renderer.render())
+
+
+def _assert_device_only_batch_renderer_conformance(
+    renderer: BatchRenderer, *, depth_atol: float
+) -> None:
+    """Exercise the complete lifecycle through the device-resident tensor profile."""
+    capabilities = renderer.get_render_capabilities()
+    missing = tuple(
+        name
+        for name in (
+            "supports_dynamic_bodies",
+            "supports_primitives",
+            "supports_plane",
+            "supports_tensor_pose_sync",
+            "supports_tensor_render",
+            "supports_device_output",
+        )
+        if not getattr(capabilities, name)
+    )
+    assert not missing, f"device-only batch renderer conformance requires {missing}"
+    num_envs = renderer.num_envs
+    num_cameras = renderer.num_cameras
+    shape = (num_envs, num_cameras, renderer.height, renderer.width, 4)
+    slab = _render_conformance_scene()
+    slab_depth = _CONFORMANCE_CAMERA_HEIGHT - _CONFORMANCE_SLAB_HALF_HEIGHT
+
+    def camera(name: str = "cam", **overrides: Any) -> CameraSpec:
+        values: dict[str, Any] = {
+            "name": name,
+            "width": renderer.width,
+            "height": renderer.height,
+            "fov_y": 90.0,
+            "offset_pos": [0.0, 0.0, _CONFORMANCE_CAMERA_HEIGHT],
+            "offset_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+        values.update(overrides)
+        return CameraSpec(**values)
+
+    def camera_set(**overrides: Any) -> tuple[CameraSpec, ...]:
+        return tuple(camera(f"cam_{index}", **overrides) for index in range(num_cameras))
+
+    def expect_raises(error_type: type[Exception], fn) -> None:
+        try:
+            fn()
+        except error_type:
+            return
+        raise AssertionError(f"expected {error_type.__name__}")
+
+    if not capabilities.supports_transparency:
+        expect_raises(
+            UnsupportedCapabilityError,
+            lambda: renderer.materialize(_render_conformance_scene((1.0, 0.0, 0.0, 0.5))),
+        )
+    if not capabilities.supports_meshes:
+        expect_raises(
+            UnsupportedCapabilityError,
+            lambda: renderer.materialize(_render_conformance_mesh_scene()),
+        )
+    expect_raises(BackendError, lambda: renderer.render_tensor())
+    renderer.materialize(slab)
+    expect_raises(BackendError, lambda: renderer.materialize(slab))
+    expect_raises(BackendError, lambda: renderer.render_tensor())
+    expect_raises(ValueError, lambda: renderer.bind_cameras((*camera_set(), camera("extra"))))
+    renderer.bind_pose_layout(slab.body_names)
+    renderer.bind_cameras(camera_set())
+
+    try:
+        import torch
+    except ImportError as error:
+        raise AssertionError("device-only batch renderer conformance requires Torch") from error
+
+    candidates = []
+    if "cpu" in capabilities.torch_devices:
+        candidates.append(torch.device("cpu"))
+    supports_cuda = any(label.startswith("cuda") for label in capabilities.torch_devices)
+    if supports_cuda and torch.cuda.is_available():
+        candidates.append(torch.device("cuda", index=torch.cuda.current_device()))
+    assert candidates, f"no declared tensor device is available: {capabilities.torch_devices}"
+    device = candidates[0]
+
+    def pose_at(height: float) -> PoseTensorView:
+        pos_w = torch.zeros((num_envs, 1, 3), dtype=torch.float32, device=device)
+        quat_w = torch.zeros((num_envs, 1, 4), dtype=torch.float32, device=device)
+        pos_w[..., 2] = height
+        quat_w[..., 0] = 1.0
+        return PoseTensorView(body_names=("slab",), pos_w=pos_w, quat_w=quat_w)
+
+    def assert_depth(result: RenderTensorResult, expected: float, atol: float = depth_atol) -> None:
+        assert tuple(result.rgbd.shape) == shape
+        assert result.rgbd.dtype == torch.float16
+        np.testing.assert_allclose(result.depth.float().cpu().numpy()[..., 0], expected, atol=atol)
+
+    renderer.update_pose_tensor(pose_at(0.0))
+    result = renderer.render_tensor()
+    assert_depth(result, slab_depth)
+    assert torch.all(result.rgb[..., 0] > result.rgb[..., 2]), "the slab must be red"
+    origins = torch.zeros((num_envs, 3), dtype=torch.float32, device=device)
+    origins[:, 0] = 3.0 * torch.arange(num_envs, device=device)
+    origins[:, 1] = -1.5
+    assert_depth(renderer.render_tensor(origins), slab_depth)
+    selected = renderer.render_tensor(origins, torch.arange(1, dtype=torch.int64, device=device))
+    assert tuple(selected.rgbd.shape) == (1, num_cameras, renderer.height, renderer.width, 4)
+    repeated = renderer.render_tensor(origins)
+    assert repeated.rgbd is result.rgbd
+
+    renderer.bind_cameras(camera_set(far=1.5))
+    assert_depth(renderer.render_tensor(origins), 1.5, atol=1e-5)
+    renderer.bind_cameras(camera_set())
+    renderer.update_pose_tensor(pose_at(1.0))
+    assert_depth(renderer.render_tensor(origins), slab_depth - 1.0)
+    renderer.update_pose_tensor(pose_at(0.0))
+
+    if capabilities.supports_camera_filter:
+        renderer.bind_cameras(camera_set(hidden_body_names=("slab",)))
+        assert_depth(renderer.render_tensor(origins), _CONFORMANCE_CAMERA_HEIGHT)
+    else:
+        expect_raises(
+            UnsupportedCapabilityError,
+            lambda: renderer.bind_cameras(camera_set(hidden_body_names=("slab",))),
+        )
+    expect_raises(UnsupportedCapabilityError, lambda: renderer.render())
+    expect_raises(
+        UnsupportedCapabilityError,
+        lambda: renderer.update_pose(
+            np.zeros((num_envs, 1, 3)), np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (num_envs, 1, 1))
+        ),
+    )
+
+    if capabilities.supports_rebuild:
+        renderer.rebuild(slab)
+        expect_raises(BackendError, lambda: renderer.render_tensor())
+        renderer.bind_pose_layout(slab.body_names)
+        renderer.bind_cameras(camera_set())
+        renderer.update_pose_tensor(pose_at(0.0))
+        assert_depth(renderer.render_tensor(origins), slab_depth)
+    else:
+        expect_raises(UnsupportedCapabilityError, lambda: renderer.rebuild(slab))
+    renderer.close()
+    renderer.close()
+    expect_raises(BackendError, lambda: renderer.render_tensor())
 
 
 def assert_floating_root_servo_conformance(backend: SimBackend, body_name: str) -> None:

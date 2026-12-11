@@ -34,21 +34,21 @@ batch-render 契约建立在 ray-query 契约之上，而不是复制它。两�
 
 #614 的草案在热路径把 `cameras` 传给 `render_tensor()`。`CameraSpec` 按名称指明挂载 body、可选的挂载 site，以及要隐藏的 body 与 geom，因此若每次调用都解析，就会把名称解析放到热路径上，并破坏 step 与 reset 阶段的不变量。所以 `bind_cameras()` 只解析一次相机集合，渲染使用已绑定的集合，同时输出形状保持固定为 `(num_envs, num_cameras, height, width, 4)`。
 
-MuJoCo 相机是一个 OpenGL 坐标系，沿 `-Z` 观察、`+Y` 向上。契约只指明它支持的两种约定 `opengl` 与 `ros`，而不是某个 MuJoCo 专属的约定。
+MuJoCo 相机是一个 OpenGL 坐标系，沿 `-Z` 观察、`+Y` 向上。契约只保留 `opengl` 这一种约定，使相机语义只有一个 canonical 定义。
 
 ### 持久输出、调用方持有的位姿与 stream
 
-tensor profile 沿用 ray tensor 生命周期。`update_pose_tensor()` alias 一个调用方持有的位姿 view 且从不拷贝；`render_tensor()` 在调用方的当前 stream 上启动，不进行 host readback，也不做隐式同步；其结果是指向渲染器持有 buffer 的 `float16` view，下一次行数相同的渲染会复用它。需要保留结果的消费者自行拷贝。`supports_variants` 与 `supports_dynamic_geometry` 为预留且必须保持 `False`：拓扑变化经由 `rebuild()` 进行，且本阶段没有逐环境场景轴。
+tensor profile 沿用 ray tensor 生命周期。`update_pose_tensor()` alias 一个调用方持有的位姿 view 且从不拷贝；`render_tensor()` 在调用方的当前 stream 上启动，不进行 host readback，也不做隐式同步；其结果是指向渲染器持有 buffer 的 `float16` view，下一次行数相同的渲染会复用它。需要保留结果的消费者自行拷贝。device-only 渲染器无需实现 NumPy 位姿写入或 host readback，这些 host 能力独立于 tensor profile。`supports_variants` 与 `supports_dynamic_geometry` 为预留且必须保持 `False`：拓扑变化经由 `rebuild()` 进行，且本阶段没有逐环境场景轴。
 
 ### 已声明的插件身份不等于已发布的插件
 
-`BATCH_RENDERER_SPECS` 以状态 `planned` 声明 `spatialrt`。基础包记录并分发插件边界，但在插件包发布并验证之前，它不声称该渲染器已经存在。该状态在接纳此插件的 UniSim 变更中变为 `available`。
+`BATCH_RENDERER_SPECS` 以状态 `planned` 声明 `uniraster`。基础包记录并分发插件边界，但在插件包发布并验证之前，它不声称该渲染器已经存在。该状态在接纳此插件的 UniSim 变更中变为 `available`。
 
 ## 影响
 
 消费者无需引擎 model 即可基于公开 descriptor 绑定批量渲染器，插件作者则获得一项以解析真值比较深度与表面身份的一致性检查。单一 canonical 场景使首个阶段保持诚实：任何逐环境的内容都会 fail closed，而不是渲染原始几何。
 
-这份契约刻意保持狭窄。带纹理的基于物理的材质、超出 alpha 通道的透明度、形变、逐环境 variant 以及运行时几何传输仍不在范围内。参考渲染器运行在 CPU 上，其 RGB 着色仅作示意，因此性能、CUDA Graph capture 与视觉保真度是 SpatialRT 插件的验收项，而不是本契约的验收项。UniLab 拥有 read-plan 与 observation 消费者。
+这份契约刻意保持狭窄。带纹理的基于物理的材质、超出 alpha 通道的透明度、形变、逐环境 variant 以及运行时几何传输仍不在范围内。参考渲染器运行在 CPU 上，其 RGB 着色仅作示意，因此性能、CUDA Graph capture 与视觉保真度是 UniRaster 插件的验收项，而不是本契约的验收项。UniLab 拥有 read-plan 与 observation 消费者。
 
 ## 相关决策
 

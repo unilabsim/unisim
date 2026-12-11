@@ -16,12 +16,12 @@ FAKE = {"num_envs": 1, "num_cameras": 1, "width": 8, "height": 8}
 
 
 @pytest.fixture
-def released_spatialrt(monkeypatch) -> None:
-    """Dispatch the declared SpatialRT identity as if its plugin were released."""
+def released_uniraster(monkeypatch) -> None:
+    """Dispatch the declared UniRaster identity as if its plugin were released."""
     monkeypatch.setattr(
         unisim.perception.batch_render,
         "BATCH_RENDERER_SPECS",
-        (unisim.PluginSpec("spatialrt", "spatialrt", "available"),),
+        (unisim.PluginSpec("uniraster", "uniraster", "available"),),
     )
 
 
@@ -36,10 +36,10 @@ def _camera() -> unisim.CameraSpec:
     )
 
 
-def test_manifest_declares_the_spatialrt_identity_as_planned():
+def test_manifest_declares_the_uniraster_identity_as_planned():
     (spec,) = unisim.BATCH_RENDERER_SPECS
-    assert (spec.name, spec.package, spec.status) == ("spatialrt", "spatialrt", "planned")
-    assert unisim.batch_renderer_spec("spatialrt") is spec
+    assert (spec.name, spec.package, spec.status) == ("uniraster", "uniraster", "planned")
+    assert unisim.batch_renderer_spec("uniraster") is spec
     with pytest.raises(KeyError, match="unknown UniSim batch renderer"):
         unisim.batch_renderer_spec("nope")
 
@@ -62,13 +62,13 @@ def test_factory_rejects_unknown_renderer():
 
 def test_planned_renderer_fails_closed_before_any_import(monkeypatch):
     # The factory would import and accept this plugin if it got that far.
-    module = types.ModuleType("spatialrt")
+    module = types.ModuleType("uniraster")
     module.create_batch_renderer = lambda **kwargs: FakeBatchRenderer(
         kwargs["num_envs"], kwargs["num_cameras"], kwargs["width"], kwargs["height"]
     )
-    monkeypatch.setitem(sys.modules, "spatialrt", module)
+    monkeypatch.setitem(sys.modules, "uniraster", module)
     with pytest.raises(BackendError, match="status 'planned'"):
-        unisim.create_batch_renderer("spatialrt", **FAKE)
+        unisim.create_batch_renderer("uniraster", **FAKE)
 
 
 @pytest.mark.parametrize(
@@ -82,31 +82,31 @@ def test_planned_renderer_fails_closed_before_any_import(monkeypatch):
 )
 def test_factory_validates_output_shape_before_plugin_import(
     monkeypatch,
-    released_spatialrt,
+    released_uniraster,
     overrides: dict[str, object],
     error: type[Exception],
     match: str,
 ):
     # A missing plugin package would raise OptionalDependencyError; the shape check wins.
-    monkeypatch.setitem(sys.modules, "spatialrt", None)
+    monkeypatch.setitem(sys.modules, "uniraster", None)
     with pytest.raises(error, match=match):
-        unisim.create_batch_renderer("spatialrt", **{**FAKE, **overrides})
+        unisim.create_batch_renderer("uniraster", **{**FAKE, **overrides})
 
 
-def test_spatialrt_fails_closed_without_package(monkeypatch, released_spatialrt):
-    monkeypatch.setitem(sys.modules, "spatialrt", None)
-    with pytest.raises(OptionalDependencyError, match="spatialrt"):
-        unisim.create_batch_renderer("spatialrt", **FAKE)
+def test_uniraster_fails_closed_without_package(monkeypatch, released_uniraster):
+    monkeypatch.setitem(sys.modules, "uniraster", None)
+    with pytest.raises(OptionalDependencyError, match="uniraster"):
+        unisim.create_batch_renderer("uniraster", **FAKE)
 
 
-def test_spatialrt_fails_closed_without_entry_point(monkeypatch, released_spatialrt):
-    monkeypatch.setitem(sys.modules, "spatialrt", types.ModuleType("spatialrt"))
+def test_uniraster_fails_closed_without_entry_point(monkeypatch, released_uniraster):
+    monkeypatch.setitem(sys.modules, "uniraster", types.ModuleType("uniraster"))
     with pytest.raises(OptionalDependencyError, match="create_batch_renderer"):
-        unisim.create_batch_renderer("spatialrt", **FAKE)
+        unisim.create_batch_renderer("uniraster", **FAKE)
 
 
-def test_spatialrt_dispatch_uses_plugin_factory(monkeypatch, released_spatialrt):
-    module = types.ModuleType("spatialrt")
+def test_uniraster_dispatch_uses_plugin_factory(monkeypatch, released_uniraster):
+    module = types.ModuleType("uniraster")
     seen = {}
 
     def plugin_factory(num_envs, num_cameras, width, height, **kwargs):
@@ -116,9 +116,9 @@ def test_spatialrt_dispatch_uses_plugin_factory(monkeypatch, released_spatialrt)
         return FakeBatchRenderer(num_envs, num_cameras, width, height)
 
     module.create_batch_renderer = plugin_factory
-    monkeypatch.setitem(sys.modules, "spatialrt", module)
+    monkeypatch.setitem(sys.modules, "uniraster", module)
     renderer = unisim.create_batch_renderer(
-        "spatialrt", num_envs=4, num_cameras=2, width=8, height=8, device="cuda:0"
+        "uniraster", num_envs=4, num_cameras=2, width=8, height=8, device="cuda:0"
     )
     assert isinstance(renderer, unisim.BatchRenderer)
     assert seen == {
@@ -130,25 +130,25 @@ def test_spatialrt_dispatch_uses_plugin_factory(monkeypatch, released_spatialrt)
     }
 
 
-def test_plugin_factory_must_return_a_batch_renderer(monkeypatch, released_spatialrt):
-    module = types.ModuleType("spatialrt")
+def test_plugin_factory_must_return_a_batch_renderer(monkeypatch, released_uniraster):
+    module = types.ModuleType("uniraster")
     module.create_batch_renderer = lambda **kwargs: object()
-    monkeypatch.setitem(sys.modules, "spatialrt", module)
+    monkeypatch.setitem(sys.modules, "uniraster", module)
     with pytest.raises(BackendError, match="not a unisim.BatchRenderer"):
-        unisim.create_batch_renderer("spatialrt", **FAKE)
+        unisim.create_batch_renderer("uniraster", **FAKE)
 
 
 @pytest.mark.parametrize("attribute", ["num_envs", "num_cameras", "width", "height"])
-def test_plugin_factory_must_honor_the_requested_shape(monkeypatch, released_spatialrt, attribute):
-    module = types.ModuleType("spatialrt")
+def test_plugin_factory_must_honor_the_requested_shape(monkeypatch, released_uniraster, attribute):
+    module = types.ModuleType("uniraster")
 
     def plugin_factory(**kwargs):
         return FakeBatchRenderer(**{**kwargs, attribute: 1})
 
     module.create_batch_renderer = plugin_factory
-    monkeypatch.setitem(sys.modules, "spatialrt", module)
+    monkeypatch.setitem(sys.modules, "uniraster", module)
     with pytest.raises(BackendError, match=f"'{attribute}': 1") as info:
-        unisim.create_batch_renderer("spatialrt", **{**FAKE, attribute: 2})
+        unisim.create_batch_renderer("uniraster", **{**FAKE, attribute: 2})
     assert "does not match the requested" in str(info.value)
 
 

@@ -351,9 +351,9 @@ class RayCasterCapabilities:
             raise ValueError("supports_tensor_normal requires supports_device_output")
         require_plugin_tensor_profile(
             "ray caster",
-            pose_sync=self.supports_pose_sync,
             tensor_pose_sync=self.supports_tensor_pose_sync,
             operation_flag=self.supports_tensor_rays,
+            pose_sync=self.supports_pose_sync,
             profile="ray",
             device_output=self.supports_device_output,
             torch_devices=self.torch_devices,

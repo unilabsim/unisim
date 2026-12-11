@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import fields
+from dataclasses import fields, replace
 
 import numpy as np
 import pytest
@@ -29,8 +29,8 @@ from unisim import (
 
 SIZE = 8
 IDENTITY = [1.0, 0.0, 0.0, 0.0]
-# A 90-degree yaw about z turns the ROS +X forward axis onto world +Y.
 YAW_90 = [0.5**0.5, 0.0, 0.0, 0.5**0.5]
+LOOK_NORTH = [0.5**0.5, 0.5**0.5, 0.0, 0.0]
 FAR = 50.0
 CENTER = (SIZE // 2, SIZE // 2)
 
@@ -134,8 +134,7 @@ def _side_camera(name: str = "side", **overrides: object) -> CameraSpec:
     values: dict[str, object] = {
         "name": name,
         "offset_pos": [0.0, -3.0, 0.5],
-        "offset_quat": YAW_90,
-        "axes": "ros",
+        "offset_quat": LOOK_NORTH,
     }
     values.update(overrides)
     return _camera(**values)  # type: ignore[arg-type]
@@ -213,6 +212,20 @@ class _RestrictedRenderer(BatchRenderer):
 
     def close(self) -> None:
         self._cameras = None
+
+
+class _DeviceOnlyFakeRenderer(FakeBatchRenderer):
+    _render_capabilities = replace(
+        FakeBatchRenderer._render_capabilities,
+        supports_host_readback=False,
+        supports_pose_sync=False,
+    )
+
+    def render(self, *args: object, **kwargs: object) -> RenderResult:
+        raise UnsupportedCapabilityError("device-only renderer has no host render profile")
+
+    def update_pose(self, *args: object, **kwargs: object) -> None:
+        raise UnsupportedCapabilityError("device-only renderer has no host pose profile")
 
 
 class TestRenderSceneDescription:
@@ -357,13 +370,14 @@ class TestRenderSceneDescription:
 
 class TestCameraSpec:
     def test_normalizes_axes_and_hidden_names(self) -> None:
-        camera = _camera(axes="ros", hidden_body_names=("b", "a"), hidden_geom_names=("g",))
-        assert camera.axes is CameraAxes.ROS
+        camera = _camera(axes="opengl", hidden_body_names=("b", "a"), hidden_geom_names=("g",))
+        assert camera.axes is CameraAxes.OPENGL
         assert camera.hidden_body_names == ("a", "b")
         assert camera.has_filter
         assert not _camera().has_filter
-        with pytest.raises(ValueError, match="unknown camera axes"):
-            _camera(axes="mujoco")
+        for axes in ("ros", "mujoco"):
+            with pytest.raises(ValueError, match="unknown camera axes"):
+                _camera(axes=axes)
 
     @pytest.mark.parametrize(
         "overrides, error, match",
@@ -394,17 +408,15 @@ class TestCameraSpec:
         with pytest.raises(TypeError, match="SiteFrameDescription"):
             _camera(mount_body="torso", mount_site="cam_site")
 
-    @pytest.mark.parametrize(
-        "axes, forward", [(CameraAxes.OPENGL, [0.0, 0.0, -1.0]), (CameraAxes.ROS, [1.0, 0.0, 0.0])]
-    )
-    def test_axes_vectors_are_image_axes(self, axes: CameraAxes, forward: list[float]) -> None:
-        fwd, right, up = camera_axes_vectors(axes)
-        np.testing.assert_allclose(fwd, forward)
+    def test_axes_vectors_are_image_axes(self) -> None:
+        fwd, right, up = camera_axes_vectors(CameraAxes.OPENGL)
+        np.testing.assert_allclose(fwd, [0.0, 0.0, -1.0])
         # (right, up, backward) is a right-handed orthonormal camera frame.
         np.testing.assert_allclose(np.cross(right, up), -fwd, atol=1e-12)
         np.testing.assert_allclose(np.cross(fwd, up), right, atol=1e-12)
-        with pytest.raises(ValueError, match="unknown camera axes"):
-            camera_axes_vectors("mujoco")
+        for axes in ("ros", "mujoco"):
+            with pytest.raises(ValueError, match="unknown camera axes"):
+                camera_axes_vectors(axes)
 
 
 class TestRendererCapabilities:
@@ -418,7 +430,6 @@ class TestRendererCapabilities:
         [
             ({"supports_variants": True}, "supports_variants is reserved"),
             ({"supports_dynamic_geometry": True}, "supports_dynamic_geometry is reserved"),
-            ({"supports_tensor_pose_sync": True}, "requires supports_pose_sync"),
             ({"supports_device_output": True}, "requires the complete tensor render profile"),
             ({"torch_devices": ("cpu",)}, "if and only if device output"),
             ({"stream_event_ownership": "renderer"}, "must be 'caller' or None"),
@@ -445,6 +456,15 @@ class TestRendererCapabilities:
             RendererCapabilities(**profile)
         capabilities = RendererCapabilities(**profile, stream_event_ownership="caller")
         assert capabilities.torch_devices == ("cuda:0",)
+        device_only = RendererCapabilities(
+            supports_tensor_pose_sync=True,
+            supports_tensor_render=True,
+            supports_device_output=True,
+            torch_devices=("cuda:0",),
+            stream_event_ownership="caller",
+        )
+        assert not device_only.supports_host_readback
+        assert not device_only.supports_pose_sync
         with pytest.raises(ValueError, match="invalid batch renderer Torch device"):
             RendererCapabilities(
                 **{**profile, "torch_devices": ("cuda", "metal")}, stream_event_ownership="caller"
@@ -473,17 +493,15 @@ class TestNegotiation:
             require_render_scene_support(static_only, object())  # type: ignore[arg-type]
 
     def test_camera_axes_and_filters_fail_closed(self) -> None:
-        capabilities = RendererCapabilities(camera_axes=("ros",))
-        require_camera_support(capabilities, (_camera(axes="ros"),))
+        capabilities = RendererCapabilities(camera_axes=("opengl",))
+        require_camera_support(capabilities, (_camera(),))
         with pytest.raises(UnsupportedCapabilityError, match="'opengl' axis convention"):
-            require_camera_support(capabilities, (_camera(),))
+            require_camera_support(RendererCapabilities(), (_camera(),))
         with pytest.raises(UnsupportedCapabilityError, match="per-camera filters"):
-            require_camera_support(
-                capabilities, (_camera(axes="ros", hidden_body_names=("slab",)),)
-            )
+            require_camera_support(capabilities, (_camera(hidden_body_names=("slab",)),))
         require_camera_support(
-            RendererCapabilities(camera_axes=("ros",), supports_camera_filter=True),
-            (_camera(axes="ros", hidden_geom_names=("slab",)),),
+            RendererCapabilities(camera_axes=("opengl",), supports_camera_filter=True),
+            (_camera(hidden_geom_names=("slab",)),),
         )
 
 
@@ -493,6 +511,11 @@ class TestFakeBatchRenderer:
         renderer = FakeBatchRenderer(num_envs, num_cameras, size, size)
         assert renderer.output_spec.shape == (num_envs, num_cameras, size, size, 4)
         assert renderer.get_render_capabilities().camera_chunking == "fixed"
+        assert_batch_renderer_conformance(renderer)
+
+    def test_device_only_conformance(self) -> None:
+        pytest.importorskip("torch")
+        renderer = _DeviceOnlyFakeRenderer(2, 1, SIZE, SIZE)
         assert_batch_renderer_conformance(renderer)
 
     @pytest.mark.parametrize(
@@ -597,8 +620,7 @@ class TestFakeBatchRenderer:
         via_site = _camera(
             "site",
             offset_pos=[0.0, 0.0, 0.0],
-            offset_quat=YAW_90,
-            axes="ros",
+            offset_quat=LOOK_NORTH,
             mount_body="robot",
             mount_site=site,
         )
@@ -736,8 +758,6 @@ class TestFakeBatchRenderer:
             renderer.rebuild(_static_scene())
         with pytest.raises(UnsupportedCapabilityError, match="per-camera filters"):
             renderer.bind_cameras((_camera(hidden_geom_names=("box",)),))
-        with pytest.raises(UnsupportedCapabilityError, match="axis convention"):
-            renderer.bind_cameras((_camera(axes="ros"),))
         renderer.bind_cameras((_camera(),))
         assert renderer.render().rgbd.shape == (2, 1, SIZE, SIZE, 4)
 
