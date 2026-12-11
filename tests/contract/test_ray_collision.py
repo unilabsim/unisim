@@ -157,11 +157,13 @@ def test_fake_reference_caster_consumes_public_mesh_descriptor() -> None:
         meshes=(mesh,),
         geom_mesh_ids=np.zeros(1, dtype=np.intp),
     )
+    torch = pytest.importorskip("torch")
     caster = FakeRayCaster(num_envs=1, num_rays=1, collision=collision)
     caster.materialize(scene)
-    result = caster.trace(
-        np.array([[0.0, 0.0, 1.0]]),
-        np.array([[0.0, 0.0, -1.0]]),
+    caster.bind_pose_layout(scene.body_names)
+    result = caster.trace_tensor(
+        torch.tensor([[0.0, 0.0, 1.0]]),
+        torch.tensor([[0.0, 0.0, -1.0]]),
         max_distance=2.0,
         outputs=None,
         min_distance=0.5,
