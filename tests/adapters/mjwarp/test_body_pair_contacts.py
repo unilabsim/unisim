@@ -202,6 +202,115 @@ def test_real_cuda_body_pair_aggregation_direction_and_cpu_oracle(tmp_path: Path
         backend.close()
 
 
+def test_real_cuda_simultaneous_ordered_body_pairs_and_partial_reset(
+    tmp_path: Path,
+) -> None:
+    """One body can feed several ordered pair consumers without aliasing."""
+    torch = pytest.importorskip("torch")
+    xml = """
+<mujoco model='simultaneous-pairs'>
+  <option timestep='.005' gravity='0 0 -9.81'/>
+  <worldbody>
+    <geom name='floor' type='plane' size='2 2 .1' friction='1 0 0' condim='3'/>
+    <body name='left' pos='-.109 0 .5'>
+      <geom name='left_geom' type='box' size='.01 .5 .5' friction='1 0 0' condim='3'/>
+    </body>
+    <body name='right' pos='.109 0 .5'>
+      <geom name='right_geom' type='box' size='.01 .5 .5' friction='1 0 0' condim='3'/>
+    </body>
+    <body name='box' pos='0 0 .1'>
+      <freejoint name='root'/>
+      <geom name='box_geom' type='box' size='.1 .1 .1' mass='1'
+            friction='1 0 0' condim='3'/>
+    </body>
+  </worldbody>
+  <sensor>
+    <contact name='box_floor' body1='box' body2='world' data='found force pos'
+             num='1' reduce='none'/>
+    <contact name='floor_box' body1='world' body2='box' data='found force pos'
+             num='1' reduce='none'/>
+    <contact name='box_floor_copy' body1='box' body2='world' data='found force pos'
+             num='1' reduce='none'/>
+    <contact name='box_left' body1='box' body2='left' data='found force pos'
+             num='1' reduce='none'/>
+    <contact name='left_box' body1='left' body2='box' data='found force pos'
+             num='1' reduce='none'/>
+    <contact name='box_right' body1='box' body2='right' data='found force pos'
+             num='1' reduce='none'/>
+    <contact name='right_box' body1='right' body2='box' data='found force pos'
+             num='1' reduce='none'/>
+  </sensor>
+</mujoco>
+"""
+    backend = _backend(tmp_path, "simultaneous-pairs.xml", num_envs=3, xml=xml)
+    names = (
+        "box_floor",
+        "floor_box",
+        "box_floor_copy",
+        "box_left",
+        "left_box",
+        "box_right",
+        "right_box",
+    )
+    try:
+        backend.bind_body_pair_contact_views(names)
+        ctrl = torch.zeros((3, 0), dtype=torch.float32, device="cuda")
+        for _ in range(60):
+            _step(backend, ctrl)
+        views = {name: backend.get_sensor_view(name) for name in names}
+
+        floor = views["box_floor"]
+        reverse_floor = views["floor_box"]
+        assert torch.all(floor.count > 1)
+        assert torch.all(views["box_left"].active)
+        assert torch.all(views["box_right"].active)
+        for forward_name, reverse_name in (
+            ("box_floor", "floor_box"),
+            ("box_left", "left_box"),
+            ("box_right", "right_box"),
+        ):
+            torch.testing.assert_close(
+                views[forward_name].force_w,
+                -views[reverse_name].force_w,
+                rtol=1e-4,
+                atol=1e-4,
+            )
+        torch.testing.assert_close(floor.force_w, views["box_floor_copy"].force_w)
+        assert torch.linalg.vector_norm(floor.force_w[0]) > 1.0
+        assert torch.linalg.vector_norm(views["box_left"].force_w[0]) > 1.0
+        assert torch.linalg.vector_norm(views["box_right"].force_w[0]) > 1.0
+        assert torch.all(
+            torch.linalg.vector_norm(
+                views["box_left"].position_w - views["left_box"].position_w,
+                dim=-1,
+            )
+            > 5e-4
+        )
+
+        before_reset = _snapshot(views)
+        state = backend.get_state_views(("qpos", "qvel"))
+        moved = state["qpos"].clone()
+        moved[2, 0] = 10.0
+        moved[2, 2] = 2.0
+        backend.set_state_tensor(
+            torch.tensor([2], dtype=torch.int64, device="cuda"),
+            moved[2:3].contiguous(),
+            torch.zeros((1, state["qvel"].shape[1]), dtype=torch.float32, device="cuda"),
+        )
+        for name in names:
+            view = views[name]
+            assert view.active[:2].all() and not view.active[2]
+            assert int(view.count[2]) == 0
+            for field in _FIELDS:
+                torch.testing.assert_close(
+                    getattr(view, field)[:2], before_reset[name][field][:2]
+                )
+            assert not bool(view.position_w[2].any())
+            assert not bool(view.force_w[2].any())
+    finally:
+        backend.close()
+
+
 def test_real_cuda_body_pair_hot_path_and_eager_graph_parity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -288,6 +397,20 @@ def test_real_cuda_batch_matches_single_views_and_refresh_boundary(tmp_path: Pat
         singles = {name: backend.get_sensor_view(name) for name in names}
         index = backend._body_pair_contact_index
         assert index is not None
+        qpos = backend.get_state_views(("qpos",))["qpos"].detach().cpu().numpy()
+        _, force_on_box = _cpu_oracle(Path(backend.scene_model_file), qpos[0:1])
+        np.testing.assert_allclose(
+            singles["box_floor"].force_w[0].detach().cpu().numpy(),
+            force_on_box,
+            rtol=2e-3,
+            atol=2e-4,
+        )
+        np.testing.assert_allclose(
+            singles["floor_box"].force_w[0].detach().cpu().numpy(),
+            -force_on_box,
+            rtol=2e-3,
+            atol=2e-4,
+        )
         keys = index.keys
         assert isinstance(batch, BodyPairContactBatch)
         assert batch.sensor_names == names
@@ -410,10 +533,12 @@ def test_tensor_vectorized_fanout_matches_per_plan_oracle(device: str) -> None:
             pair = (contact["body0"], contact["body1"])
             half_depth = 0.5 * contact["dist"] * np.asarray(contact["normal"])
             if pair == (body_a, body_b):
-                direction = 1.0
+                # contact_force() is the force applied to geom1; this is the
+                # force on declared body1, opposite the public force_w target.
+                direction = -1.0
                 position = np.asarray(contact["position"]) - half_depth
             elif pair == (body_b, body_a):
-                direction = -1.0
+                direction = 1.0
                 position = np.asarray(contact["position"]) + half_depth
             else:
                 continue
