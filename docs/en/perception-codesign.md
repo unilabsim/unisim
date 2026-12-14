@@ -105,6 +105,8 @@ The frozen vectors cover body order, the quaternion convention, static and dynam
 
 A constructed backend narrows the class-level row: query `get_perception_capabilities()` for the instance, for example a scene with a mesh on Motrix or a backend constructed without body-state tracking.
 
+Each engine projects the heightfield its own ray test reads: the closed solid `mj_ray` intersects on MuJoCo and MJWarp, and the double-sided top surface on Motrix, which has no skirt walls and no base.
+
 ## Out of scope
 
 UniSim has no Motrix render projection, no mesh vertex streaming, and no per-environment scenes. The UniLab read-plan and observation consumer belong to #614, and the remaining terrain work to #474.

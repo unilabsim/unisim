@@ -171,12 +171,16 @@ def test_ray_projection_reads_generated_terrain_from_the_native_scene(tmp_path: 
         compiled = backend._model.get_hfield(0)
         heights = np.asarray(compiled.height_matrix)
         bound = np.asarray(compiled.bound, dtype=np.float64)
-        top = terrain.points[: heights.size]
-        np.testing.assert_allclose(top[:, 2].reshape(heights.shape), heights, atol=1e-7)
-        np.testing.assert_allclose([top[:, 0].min(), top[:, 0].max()], bound[[0, 3]], atol=1e-7)
-        np.testing.assert_allclose([top[:, 1].min(), top[:, 1].max()], bound[[1, 4]], atol=1e-7)
-        # The solid closes at the engine's own base, not at a re-parsed source depth.
-        np.testing.assert_allclose(terrain.points[:, 2].min(), bound[2])
+        # The engine raycasts the double-sided top surface: the compiled
+        # heights once, without the skirt or base a re-parsed solid would add.
+        assert terrain.points.shape == (heights.size, 3)
+        np.testing.assert_allclose(terrain.points[:, 2].reshape(heights.shape), heights, atol=1e-7)
+        np.testing.assert_allclose(
+            [terrain.points[:, 0].min(), terrain.points[:, 0].max()], bound[[0, 3]], atol=1e-7
+        )
+        np.testing.assert_allclose(
+            [terrain.points[:, 1].min(), terrain.points[:, 1].max()], bound[[1, 4]], atol=1e-7
+        )
     finally:
         backend.close()
 

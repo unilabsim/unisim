@@ -5,10 +5,10 @@ as Warp arrays, without names and with a singleton world dimension on the
 per-model tables. This reader snapshots them into the duck-typed model
 protocol of :mod:`unisim.backend.ray_scene`, so a caller that holds only the
 Warp model, such as a ray plugin, gets the descriptor the MuJoCo projection
-builds from the source: the same collision filter, heightfield solid, and
-mesh extraction. Values are float32 on the Warp side and bodies carry their
-``body_<i>`` aliases. Nothing here imports ``mujoco_warp``; the model is
-duck-typed through its arrays.
+builds from the source: the same collision filter, heightfield solid, mesh
+extraction, and body axis. Values are float32 on the Warp side and unnamed
+bodies carry their ``body_<i>`` aliases. Nothing here imports ``mujoco_warp``;
+the model is duck-typed through its arrays.
 """
 
 from __future__ import annotations
@@ -40,8 +40,10 @@ class MujocoWarpModelView:
     """One ``mujoco_warp.Model`` snapshotted as a MuJoCo-family model.
 
     The tables are indexed like the source model's. A Warp model carries no
-    names, so every body keeps its ``body_<i>`` alias and every asset is
-    identified by its index. Every array is read-only.
+    names, so every body but the world keeps its ``body_<i>`` alias and every
+    asset is identified by its index. The world keeps the one name every
+    MuJoCo model gives it, so a Warp projection shares the body axis of its
+    source. Every array is read-only.
     """
 
     nbody: int
@@ -75,8 +77,8 @@ class MujocoWarpModelView:
                 value.setflags(write=False)
 
     def body(self, index: int) -> ModelObjectName:
-        """Return the unnamed body object of one body; the projection assigns its alias."""
-        return ModelObjectName("")
+        """Return the world body's fixed name, or an unnamed body the projection aliases."""
+        return ModelObjectName("world") if int(index) == 0 else ModelObjectName("")
 
     def geom(self, index: int) -> ModelObjectName:
         """Return the unnamed geom object of one geom; the projection assigns its alias."""

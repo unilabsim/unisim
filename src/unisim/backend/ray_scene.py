@@ -16,6 +16,7 @@ import numpy as np
 from ..perception.descriptors import SiteFrameDescription, geom_type
 from ..perception.ray_query import RayCollisionDescription, RaySceneDescription
 from .mujoco_projection import (
+    HeightfieldShape,
     body_aliases,
     geom_alias,
     geom_table,
@@ -102,17 +103,20 @@ def ray_collision_from_mujoco_model(
     *,
     body_names: Sequence[str] | None = None,
     body_parent_ids: np.ndarray | None = None,
+    heightfields: HeightfieldShape = "solid",
 ) -> RayCollisionDescription:
     """Project detached collision geometry, identity, tags, and mesh topology.
 
-    A heightfield becomes the closed solid ``mj_ray`` intersects.
+    A heightfield becomes the form ``heightfields`` names: the closed solid
+    ``mj_ray`` intersects by default, or the double-sided top surface for an
+    engine whose ray test reads the surface only, such as Motrix.
     """
 
     selected_names, selected_ids, native_to_selected, geom_ids = _selected_mujoco_axes(
         model, body_names
     )
     table = geom_table(model, geom_ids)
-    meshes, geom_mesh_ids = mesh_assets(model, table, heightfields="solid")
+    meshes, geom_mesh_ids = mesh_assets(model, table, heightfields=heightfields)
     scene = RaySceneDescription(
         num_bodies=len(selected_names),
         geom_types=table.kinds,

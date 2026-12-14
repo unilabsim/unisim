@@ -105,6 +105,8 @@ assert_perception_stack_conformance(
 
 已构造的后端会在类级别一行的基础上收窄：针对实例请查询 `get_perception_capabilities()`，例如 Motrix 上含 mesh 的场景，或构造时未要求 body-state 追踪的后端。
 
+每个引擎投影的都是其自身射线检测所读取的 heightfield：MuJoCo 与 MJWarp 上是 `mj_ray` 相交的闭合实体，Motrix 上则是双面顶面，既没有裙墙也没有底座。
+
 ## 不在范围内
 
 UniSim 没有 Motrix render 投影、mesh 顶点流式传输与逐环境场景。UniLab 的 read-plan 与 observation 消费者归 #614，其余 terrain 工作归 #474。

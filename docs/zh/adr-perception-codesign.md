@@ -18,7 +18,7 @@ UniSim 拥有两个插件契约 `RayCaster` 与 `BatchRenderer`，以及它们�
 - 参考渲染器与 UniRaster 中的固定相机都忽略 `env_origins`。
 - UniSim 与其插件之间的契约没有任何版本标识。
 
-对 Motrix 运行时的探测确定了几何问题：MuJoCo plane 保留源尺寸但按无限平面参与碰撞，heightfield 的高程被重新归一化且行序被翻转，fragment 与生成的 terrain 只存在于编译后的模型中。重新解析源文件描述的是另一个世界。
+对 Motrix 运行时的探测确定了几何问题：MuJoCo plane 保留源尺寸但按无限平面参与碰撞，heightfield 的高程被重新归一化且行序被翻转，heightfield 的射线检测只认其双面顶面而没有 `mj_ray` 相交的裙墙与底座，fragment 与生成的 terrain 只存在于编译后的模型中。重新解析源文件描述的是另一个世界。
 
 ## 决策
 

@@ -2,14 +2,15 @@
 
 Motrix compiles its source, the attached fragments, the generated terrain,
 and its variants into one native ``SceneModel``, and that model is not the
-source: heightfield elevations are renormalized and their rows are flipped, a
-plane keeps a finite size but collides as the infinite plane, and the world is
-not a link. Re-parsing the source would describe a different world, so this
-reader snapshots the compiled model into the duck-typed model protocol of
-:mod:`unisim.backend.ray_scene` and the ray projections that serve MuJoCo and
-MJWarp serve Motrix unchanged. Geometry Motrix compiles but does not expose,
-such as a mesh, fails closed here. Nothing imports ``motrixsim``: the model is
-duck-typed through its public attributes.
+source: heightfield elevations are renormalized and their rows are flipped,
+a plane keeps a finite size but collides as the infinite plane, a heightfield
+is raycast as its top surface and not as the solid MuJoCo closes, and the
+world is not a link. Re-parsing the source would describe a different world,
+so this reader snapshots the compiled model into the duck-typed model protocol
+of :mod:`unisim.backend.ray_scene` and the ray projections that serve MuJoCo
+and MJWarp serve Motrix unchanged. Geometry Motrix compiles but does not
+expose, such as a mesh, fails closed here. Nothing imports ``motrixsim``: the
+model is duck-typed through its public attributes.
 """
 
 from __future__ import annotations
@@ -55,6 +56,15 @@ HEIGHTFIELD_SCENE = (
     "get_ray_scene_description() serves primitive kinds"
 )
 
+#: Why a heightfield is projected as its top surface and not as the solid
+#: ``mj_ray`` intersects. Measured against the engine's own ``raycast_closest``:
+#: a ray from below or from the side reaches the top surface, which it hits
+#: from either face, and no skirt wall or base closes it.
+HEIGHTFIELD_SURFACE = (
+    "the Motrix ray test reads the double-sided top surface of a heightfield; "
+    "it has no skirt walls and no base"
+)
+
 _XYZW_TO_WXYZ = [3, 0, 1, 2]
 
 
@@ -66,8 +76,8 @@ class MotrixSceneModelView:
     ``body_names`` in link-index order. The geom tables are indexed by the
     native geom index; a geom Motrix marks visual-only has no collision group
     or affinity, so the projections drop it. The hfield tables hold the
-    compiled heights in metres under a unit elevation scale, closed at the
-    engine's own base. Every array is read-only.
+    compiled heights in metres under a unit elevation scale and no base. Every
+    array is read-only.
     """
 
     nbody: int
@@ -169,12 +179,13 @@ def motrix_scene_model_view(scene_model: Any, *, link_names: Sequence[str]) -> M
     """Snapshot one ``motrixsim.SceneModel`` into the MuJoCo-family model protocol.
 
     ``link_names`` are the public body names of the links in link-index
-    order. A collision geom of an unsupported shape raises
-    ``NotImplementedError`` naming it; nothing is dropped or substituted.
+    order, empty for a scene without a body. A collision geom of an
+    unsupported shape raises ``NotImplementedError`` naming it; nothing is
+    dropped or substituted.
     """
     names = tuple(str(name) for name in link_names)
     links = list(scene_model.links)
-    if not names or len(names) != len(links):
+    if len(names) != len(links):
         raise ValueError(
             f"the Motrix scene has {len(links)} links and the public axis names {len(names)}; "
             "link_names must name every link in link-index order"
@@ -229,12 +240,14 @@ def motrix_scene_model_view(scene_model: Any, *, link_names: Sequence[str]) -> M
     hfield_size = np.zeros((len(hfields), 4), dtype=np.float64)
     for hfield_id, hfield in enumerate(hfields):
         bound = np.asarray(hfield.bound, dtype=np.float64)
-        # The compiled heights are metres and the solid closes at the engine's own base.
+        # The compiled heights are metres under a unit elevation scale. The
+        # ray test reads the top surface only, so the engine's base bound is
+        # not geometry and the depth stays zero.
         hfield_size[hfield_id] = (
             0.5 * (bound[3] - bound[0]),
             0.5 * (bound[4] - bound[1]),
             1.0,
-            -float(bound[2]),
+            0.0,
         )
 
     body_parentid = np.zeros(len(links) + 1, dtype=np.intp)
@@ -270,14 +283,21 @@ def ray_scene_from_motrix_scene(
 def ray_collision_from_motrix_scene(
     scene_model: Any, *, link_names: Sequence[str], body_names: Sequence[str] | None = None
 ) -> RayCollisionDescription:
-    """Project the compiled Motrix collision geometry, identity, tags, and heightfields."""
+    """Project the compiled Motrix collision geometry, identity, tags, and heightfields.
+
+    A heightfield is its double-sided top surface, the form the engine's ray
+    test reads; see :data:`HEIGHTFIELD_SURFACE`.
+    """
     return ray_collision_from_mujoco_model(
-        motrix_scene_model_view(scene_model, link_names=link_names), body_names=body_names
+        motrix_scene_model_view(scene_model, link_names=link_names),
+        body_names=body_names,
+        heightfields="surface",
     )
 
 
 __all__ = [
     "HEIGHTFIELD_SCENE",
+    "HEIGHTFIELD_SURFACE",
     "MotrixSceneModelView",
     "UNSUPPORTED_GEOMETRY",
     "motrix_geometry_limits",

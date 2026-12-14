@@ -191,7 +191,10 @@ def test_a_mujoco_warp_model_projects_like_its_source(tmp_path: Path) -> None:
     # Only collision geoms are projected, and the visual-only sphere is dropped.
     assert reference.geom_names == ("floor", "hill", "rock", "pad")
     assert compiled.geom_names == ("geom_0", "geom_1", "geom_2", "geom_4")
-    assert compiled.scene.body_names == ("body_0", "body_1")
+    # A Warp model has no names: the world keeps the one MuJoCo always gives
+    # it, so the two projections share their root, and a named body is aliased.
+    assert reference.scene.body_names == ("world", "base")
+    assert compiled.scene.body_names == ("world", "body_1")
     assert compiled.scene.geom_types == reference.scene.geom_types
     np.testing.assert_array_equal(compiled.scene.geom_body_ids, reference.scene.geom_body_ids)
     np.testing.assert_array_equal(compiled.geom_mesh_ids, reference.geom_mesh_ids)

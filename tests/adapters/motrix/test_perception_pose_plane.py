@@ -126,3 +126,83 @@ def test_capabilities_declare_the_motrix_gaps_before_any_call(backend: MotrixBac
     merged = backend.get_capabilities(profile=backend.get_import_report().profile)
     assert merged.get("perception.body_pose").support is SupportLevel.EXACT
     assert merged.get("perception.render_scene").support is SupportLevel.UNSUPPORTED
+
+
+HEIGHTFIELD_XML = """
+<mujoco>
+  <asset>
+    <hfield name="hill" nrow="4" ncol="4" size="1 1 0.5 0.1"
+            elevation="0.2 0.3 0.4 0.5  0.3 0.6 0.5 0.3  0.4 0.5 0.8 0.4  0.2 0.3 0.4 0.6"/>
+  </asset>
+  <worldbody>
+    <geom name="hill" type="hfield" hfield="hill" pos="0 5 0"/>
+  </worldbody>
+</mujoco>
+"""
+
+
+def _hill_rays() -> tuple[np.ndarray, np.ndarray]:
+    """Unit rays that reach the hill from above, from below, and from every side."""
+    rng = np.random.default_rng(632)
+    origins, directions = [], []
+    for start, direction in (
+        ([0.0, 5.0, 3.0], [0.0, 0.0, -1.0]),
+        ([0.0, 5.0, -3.0], [0.0, 0.0, 1.0]),
+        ([-4.0, 5.0, 0.05], [1.0, 0.0, 0.0]),
+        ([0.3, 9.0, 0.15], [0.0, -1.0, 0.0]),
+        ([-0.1, 2.94, -1.5], [1.0, 1.0, 1.5]),
+    ):
+        origins.append(start)
+        directions.append(direction)
+    centre = np.array([0.0, 5.0, 0.3])
+    for _ in range(160):
+        start = centre + rng.normal(size=3) * np.array([3.0, 3.0, 2.0])
+        origins.append(start)
+        directions.append(centre + rng.normal(size=3) * np.array([1.0, 1.0, 0.6]) - start)
+    raw = np.asarray(origins, dtype=np.float64), np.asarray(directions, dtype=np.float64)
+    return raw[0], raw[1] / np.linalg.norm(raw[1], axis=1, keepdims=True)
+
+
+def test_heightfield_rays_match_the_engine_from_every_side() -> None:
+    """A heightfield is the double-sided top surface the engine raycasts: no wall, no base."""
+    import motrixsim
+
+    model = motrixsim.load_mjcf_str(HEIGHTFIELD_XML)
+    collision = ray_collision_from_motrix_scene(model, link_names=())
+    # A scene without a body is a world-only pose plane.
+    assert collision.scene.body_names == ("world",)
+    (hill,) = collision.meshes
+    heights = np.asarray(model.get_hfield(0).height_matrix)
+    # The top surface alone: every grid vertex once and two triangles per cell.
+    assert hill.points.shape == (heights.size, 3)
+    np.testing.assert_allclose(hill.points[:, 2].reshape(heights.shape), heights, atol=1e-7)
+    assert hill.indices.size == 6 * (heights.shape[0] - 1) * (heights.shape[1] - 1)
+
+    origins, directions = _hill_rays()
+    caster = FakeRayCaster(num_envs=1, num_rays=len(origins), collision=collision)
+    try:
+        caster.materialize(collision.scene)
+        caster.bind_pose_layout(collision.scene.body_names)
+        result = caster.trace_tensor(
+            torch.tensor(origins[None], dtype=torch.float32),
+            torch.tensor(directions[None], dtype=torch.float32),
+            30.0,
+        )
+        distance = result.distance.numpy()[0].astype(np.float64)
+        hit = result.hit.numpy()[0]
+    finally:
+        caster.close()
+
+    motrixsim.low.enable_immediate_raycast(model)
+    data = motrixsim.SceneData(model)
+    model.forward_kinematic(data)
+    native = np.array(
+        [
+            float(model.raycast_closest(data, start, direction, 30.0)[0])
+            for start, direction in zip(origins, directions, strict=True)
+        ]
+    )
+    native_hit = np.isfinite(native)
+    assert native_hit.any() and not native_hit.all()
+    np.testing.assert_array_equal(hit, native_hit)
+    np.testing.assert_allclose(distance[native_hit], native[native_hit], atol=2e-4)

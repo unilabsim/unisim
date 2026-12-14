@@ -18,7 +18,7 @@ UniSim owns two plugin contracts, `RayCaster` and `BatchRenderer`, and the descr
 - Fixed cameras ignored `env_origins` in both the reference renderer and UniRaster.
 - Nothing versioned the contract between UniSim and its plugins.
 
-Probing the Motrix runtime settled the geometry question: a MuJoCo plane keeps its source size but collides as the infinite plane, heightfield elevations are renormalized and their rows are flipped, and fragments and generated terrain exist only in the compiled model. A source re-parse describes a different world.
+Probing the Motrix runtime settled the geometry question: a MuJoCo plane keeps its source size but collides as the infinite plane, heightfield elevations are renormalized and their rows are flipped, a heightfield is raycast as its double-sided top surface without the skirt and base `mj_ray` intersects, and fragments and generated terrain exist only in the compiled model. A source re-parse describes a different world.
 
 ## Decision
 
