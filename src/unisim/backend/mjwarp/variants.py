@@ -495,12 +495,18 @@ def install_fixed_variant_fields(
                 f"mjwarp fixed-variant field {name} has shape {tuple(shared.shape)}; "
                 f"expected {(1, tail)} before per-world installation"
             )
+        # MJWarp compiles missing-mesh rejection only for batched geom_dataid
+        # (leading dimension > 1). Keep one-world variants batched with a
+        # duplicate row so absent optional mesh slots are filtered as well.
+        installed_rows = (
+            np.repeat(rows, 2) if name == "geom_dataid" and rows.size == 1 else rows
+        )
         replacement = warp.array(
-            shape=(rows.size, tail),
+            shape=(installed_rows.size, tail),
             dtype=shared.dtype,
             device=shared.device,
         )
-        replacement.assign(table[rows])
+        replacement.assign(table[installed_rows])
         setattr(device_model, name, replacement)
 
 

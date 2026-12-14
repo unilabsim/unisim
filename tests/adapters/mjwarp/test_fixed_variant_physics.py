@@ -249,6 +249,39 @@ def _mesh_sources(tmp_path: Path) -> tuple[Path, Path]:
     return canonical, variant
 
 
+def _absent_mesh_slot_sources(tmp_path: Path) -> tuple[Path, Path]:
+    (tmp_path / "cube.obj").write_text(
+        "".join(
+            f"v {x} {y} {z}\n"
+            for x in (-0.01, 0.01)
+            for y in (-0.01, 0.01)
+            for z in (-0.01, 0.01)
+        )
+    )
+
+    def geoms(prefix: str, count: int) -> str:
+        return "".join(
+            f'<geom name="{prefix}_{index}" type="mesh" mesh="cube" '
+            f'pos="{0.03 * (index % 5)} {0.03 * (index // 5)} 0"/>'
+            for index in range(count)
+        )
+
+    def scene(object_geoms: int) -> str:
+        return f"""<mujoco>
+  <asset><mesh name="cube" file="{tmp_path / "cube.obj"}"/></asset>
+  <worldbody>
+    <geom name="floor" type="plane" size="5 5 0.1"/>
+    <body name="other" pos="-1 0 0.5"><freejoint/>{geoms("other", 30)}</body>
+    <body name="obj" pos="1 0 0.0095"><freejoint/>{geoms("obj", object_geoms)}</body>
+  </worldbody>
+</mujoco>"""
+
+    paths = (tmp_path / "canonical.xml", tmp_path / "variant.xml")
+    paths[0].write_text(scene(30))
+    paths[1].write_text(scene(2))
+    return paths
+
+
 def _assert_cpu_mesh_contact(path: Path) -> None:
     model = mujoco.MjModel.from_xml_path(str(path))
     data = mujoco.MjData(model)
@@ -259,6 +292,37 @@ def _assert_cpu_mesh_contact(path: Path) -> None:
         {int(contact.geom1), int(contact.geom2)} == {surface, obj}
         for contact in data.contact[: data.ncon]
     )
+
+
+@pytest.mark.parametrize("num_envs", [1, 2])
+def test_absent_mesh_slots_do_not_inflate_broadphase(tmp_path: Path, num_envs: int) -> None:
+    warp = _require_cuda()
+    import torch
+
+    paths = _absent_mesh_slot_sources(tmp_path)
+    plan = FixedVariantPlan(
+        assignment=np.ones(num_envs, dtype=np.int32),
+        variants=tuple(ModelSourceDescriptor(str(path)) for path in paths),
+        layout=FixedVariantLayout.UNIFORM_PUBLIC_LAYOUT,
+    )
+    backend = MjwarpBackend(
+        SceneCfg(model_file=str(paths[0]), fixed_variant_plan=plan),
+        num_envs=num_envs,
+        sim_dt=0.002,
+        nconmax=512,
+    )
+    try:
+        assert backend._device_model.geom_dataid.shape[0] == max(num_envs, 2)
+        backend.step_tensor(
+            torch.zeros((num_envs, 0), dtype=torch.float32, device="cuda"), nsteps=1
+        )
+        warp.synchronize()
+        data = backend._device_data
+        assert np.all(data.ncollision.numpy() <= 4)
+        assert np.all(data.nacon.numpy() > 0)
+        np.testing.assert_array_equal(data.overflow.numpy(), np.zeros(num_envs, dtype=np.int32))
+    finally:
+        backend.close()
 
 
 def test_pooled_meshes_have_hulls_without_public_layout_changes(tmp_path: Path) -> None:
