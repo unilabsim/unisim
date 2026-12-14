@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.10.1 - 2026-12-14
+
+- Fixed pooled non-convex mesh hulls in MJWarp fixed variants (#610). Hull generation now uses each mesh's declared inertia mode with a temporary collision holder, and the retained `mesh_graph*` / `mesh_poly*` data stays in the same frame as the restored `mesh_vert`; copied meshes now match independent compilation of `mesh_polynormal` and `mesh_polyvert`, including with `maxhullvert`.
+- Fixed MJWarp fixed variants with absent optional mesh slots overflowing broadphase only at `num_envs=1` (#611). The single-world `geom_dataid` installation retains two identical rows so MJWarp compiles its missing-mesh rejection branch; other variant fields and multi-world behavior are unchanged. CUDA regression coverage checks candidate counts, contacts, and overflow flags for one and two worlds.
+- Fixed MJWarp fixed variants rejecting authored lights or `trackcom` cameras when variants change the world subtree COM (#612). `light_poscom0` and `cam_poscom0` are now installed per variant instead of being rejected as unequal shared fields, preserving each source model's tracking offsets.
+
 ## 2.10.0 - 2026-12-12
 
 - **Breaking (tensor-only ray query):** removed NumPy `update_pose()`, `update_geometry()`, `trace()`, and `RayTraceResult`, together with `supports_pose_sync`, `supports_host_readback`, `supports_host_normal`, and `supports_geometry_sync`. `RayCaster`, `FakeRayCaster`, and `uniray` now expose only the tensor lifecycle. `RayGeometryState` remains solely as a cold-path descriptor; runtime geometry updates use `RayGeometryTensorView` on the caller's device and stream.
