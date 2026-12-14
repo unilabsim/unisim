@@ -249,6 +249,36 @@ def _mesh_sources(tmp_path: Path) -> tuple[Path, Path]:
     return canonical, variant
 
 
+def _write_nonconvex_mesh_variant(
+    path: Path, *, scale: float, maxhullvert: int
+) -> None:
+    spec = mujoco.MjSpec()
+    vertices: list[tuple[float, float, float]] = []
+    faces: list[int] = []
+    for center, extent in (
+        ((0.0, 0.0, 0.0), (0.2, 0.08, 0.05)),
+        ((0.3, 0.1, 0.02), (0.06, 0.2, 0.04)),
+    ):
+        box_vertices, box_faces = _box(extent)
+        offset = len(vertices)
+        vertices.extend(
+            tuple(scale * (np.asarray(vertex) + np.asarray(center)))
+            for vertex in box_vertices
+        )
+        faces.extend(index + offset for index in box_faces)
+    _add_mesh(spec, "object_mesh", vertices, faces)
+    spec.mesh("object_mesh").maxhullvert = maxhullvert
+    body = spec.worldbody.add_body(name="object")
+    body.add_freejoint(name="root")
+    body.add_geom(
+        name="object_geom",
+        type=mujoco.mjtGeom.mjGEOM_MESH,
+        meshname="object_mesh",
+    )
+    spec.compile()
+    spec.to_file(str(path))
+
+
 def _assert_cpu_mesh_contact(path: Path) -> None:
     model = mujoco.MjModel.from_xml_path(str(path))
     data = mujoco.MjData(model)
@@ -281,6 +311,43 @@ def test_pooled_meshes_have_hulls_without_public_layout_changes(tmp_path: Path) 
             assert canonical.mesh_graphadr[mesh_id] >= 0
             assert canonical.mesh_polynum[mesh_id] > 0
             assert canonical.mesh_polyadr[mesh_id] >= 0
+
+
+@pytest.mark.parametrize("maxhullvert", [-1, 8], ids=["full-hull", "maxhullvert"])
+def test_pooled_nonconvex_mesh_hull_matches_independent_compile(
+    tmp_path: Path, maxhullvert: int
+) -> None:
+    paths = (tmp_path / "nonconvex_a.xml", tmp_path / "nonconvex_b.xml")
+    for path, scale in zip(paths, (1.0, 1.3), strict=True):
+        _write_nonconvex_mesh_variant(path, scale=scale, maxhullvert=maxhullvert)
+
+    realization = variants.prepare_fixed_variants(_plan(paths), sim_dt=0.005)
+
+    canonical = realization.canonical_model
+    geom_id = canonical.geom("object_geom").id
+    pooled_mesh_id = int(realization.geom_dataid[1, geom_id])
+    reference = mujoco.MjModel.from_xml_path(str(paths[1]))
+    assert canonical.mesh_polynum[pooled_mesh_id] == reference.mesh_polynum[0]
+    for field in ("mesh_polynormal", "mesh_polyvert"):
+        expected_start = int(reference.mesh_polyadr[0])
+        expected_stop = expected_start + int(reference.mesh_polynum[0])
+        actual_start = int(canonical.mesh_polyadr[pooled_mesh_id])
+        actual_stop = actual_start + int(canonical.mesh_polynum[pooled_mesh_id])
+        if field == "mesh_polynormal":
+            expected = reference.mesh_polynormal[expected_start:expected_stop]
+            actual = canonical.mesh_polynormal[actual_start:actual_stop]
+        else:
+            expected_vertex_start = int(reference.mesh_polyvertadr[expected_start])
+            expected_vertex_stop = int(reference.mesh_polyvertadr[expected_stop - 1]) + int(
+                reference.mesh_polyvertnum[expected_stop - 1]
+            )
+            actual_vertex_start = int(canonical.mesh_polyvertadr[actual_start])
+            actual_vertex_stop = int(canonical.mesh_polyvertadr[actual_stop - 1]) + int(
+                canonical.mesh_polyvertnum[actual_stop - 1]
+            )
+            expected = reference.mesh_polyvert[expected_vertex_start:expected_vertex_stop]
+            actual = canonical.mesh_polyvert[actual_vertex_start:actual_vertex_stop]
+        np.testing.assert_array_equal(actual, expected)
 
 
 def test_visual_only_shell_mesh_does_not_request_a_hull(tmp_path: Path) -> None:
