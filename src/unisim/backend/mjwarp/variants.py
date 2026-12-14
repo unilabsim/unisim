@@ -55,6 +55,9 @@ _QPOS_FIELD_NAMES = ("qpos_spring",)
 # Preserve MuJoCo's actuator rows alongside their variant joint limits; Warp's
 # set_length_range has different semantics for ordinary motors.
 _ACTUATOR_FIELD_NAMES = ("actuator_lengthrange",)
+# These qpos0 offsets follow each variant's subtree COM. MJWarp reads them per
+# world for trackcom and recomputes them in set_const, so retain every source row.
+_CAMLIGHT_DERIVED_FIELD_NAMES = ("cam_poscom0", "light_poscom0")
 VARIANT_FIELDS: tuple[str, ...] = (
     _GEOM_FIELD_NAMES
     + _BODY_FIELD_NAMES
@@ -63,6 +66,7 @@ VARIANT_FIELDS: tuple[str, ...] = (
     + _QPOS_FIELD_NAMES
     + _DOF_FIELD_NAMES
     + _ACTUATOR_FIELD_NAMES
+    + _CAMLIGHT_DERIVED_FIELD_NAMES
 )
 _GEOM_FIELDS = frozenset(_GEOM_FIELD_NAMES)
 _BODY_FIELDS = frozenset(_BODY_FIELD_NAMES)
@@ -71,6 +75,7 @@ _JOINT_FIELDS = frozenset(_JOINT_FIELD_NAMES)
 _DOF_FIELDS = frozenset(_DOF_FIELD_NAMES)
 _QPOS_FIELDS = frozenset(_QPOS_FIELD_NAMES)
 _ACTUATOR_FIELDS = frozenset(_ACTUATOR_FIELD_NAMES)
+_CAMLIGHT_DERIVED_FIELDS = frozenset(_CAMLIGHT_DERIVED_FIELD_NAMES)
 _ALIGNED_VARIANT_FIELDS = (
     _BODY_FIELDS
     | _SITE_FIELDS
@@ -78,6 +83,7 @@ _ALIGNED_VARIANT_FIELDS = (
     | _DOF_FIELDS
     | _QPOS_FIELDS
     | _ACTUATOR_FIELDS
+    | _CAMLIGHT_DERIVED_FIELDS
 )
 _INERT_SLOT_EPSILON = float(np.finfo(np.float32).eps)
 _PUBLIC_LAYOUT_SCALARS = (
@@ -144,15 +150,18 @@ _SHARED_PARAMETER_PREFIXES = (
 # Compiler outputs which may follow variant inputs without becoming shared
 # inputs themselves. Warp recomputes supported per-world outputs after
 # installation; unbatched diagnostic metadata remains canonical.
-_ALLOWED_DERIVED_FIELDS = frozenset(
-    {
-        "dof_M0",
-        "dof_length",
-        "body_margin",
-        "actuator_acc0",
-        "tendon_length0",
-        "tendon_invweight0",
-    }
+_ALLOWED_DERIVED_FIELDS = (
+    frozenset(
+        {
+            "dof_M0",
+            "dof_length",
+            "body_margin",
+            "actuator_acc0",
+            "tendon_length0",
+            "tendon_invweight0",
+        }
+    )
+    | _CAMLIGHT_DERIVED_FIELDS
 )
 
 
