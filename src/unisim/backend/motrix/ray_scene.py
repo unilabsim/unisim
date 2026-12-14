@@ -22,6 +22,7 @@ import numpy as np
 
 from ...perception.descriptors import MUJOCO_HFIELD_TYPE
 from ...perception.ray_query import RayCollisionDescription, RaySceneDescription
+from ..mujoco_projection import ModelObjectName
 from ..ray_scene import ray_collision_from_mujoco_model, ray_scene_from_mujoco_model
 
 #: MuJoCo geom codes of the Motrix shapes the ray projections can describe.
@@ -55,13 +56,6 @@ HEIGHTFIELD_SCENE = (
 )
 
 _XYZW_TO_WXYZ = [3, 0, 1, 2]
-
-
-@dataclass(frozen=True)
-class _Named:
-    """One named native object, as the projections look names up."""
-
-    name: str
 
 
 @dataclass(frozen=True)
@@ -104,23 +98,23 @@ class MotrixSceneModelView:
             if isinstance(value, np.ndarray):
                 value.setflags(write=False)
 
-    def mesh(self, index: int) -> _Named:
+    def mesh(self, index: int) -> ModelObjectName:
         """Fail closed: Motrix exposes no collision mesh to name."""
         raise NotImplementedError(
             f"{UNSUPPORTED_GEOMETRY} mesh {int(index)}: {_unsupported_reason('Mesh')}"
         )
 
-    def body(self, index: int) -> _Named:
+    def body(self, index: int) -> ModelObjectName:
         """Return the public name of one body of the view."""
-        return _Named(self.body_names[int(index)])
+        return ModelObjectName(self.body_names[int(index)])
 
-    def geom(self, index: int) -> _Named:
+    def geom(self, index: int) -> ModelObjectName:
         """Return the public alias of one geom: its name, or ``geom_<i>`` if unnamed."""
-        return _Named(self.geom_names[int(index)] or f"geom_{int(index)}")
+        return ModelObjectName(self.geom_names[int(index)] or f"geom_{int(index)}")
 
-    def hfield(self, index: int) -> _Named:
+    def hfield(self, index: int) -> ModelObjectName:
         """Return the name of one heightfield of the view."""
-        return _Named(self.hfield_names[int(index)])
+        return ModelObjectName(self.hfield_names[int(index)])
 
     def geom_tag(self, index: int) -> str:
         """Return the source-qualified group tag of one geom."""

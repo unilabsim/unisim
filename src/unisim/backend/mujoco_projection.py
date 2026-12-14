@@ -31,6 +31,19 @@ from ..utils.math import np_quat_apply, np_quat_mul
 from ..visualization.mujoco_geom import geom_mesh
 from .body_pose import BodyPoseRows, StaticBodyPose, identity_pose
 
+
+@dataclass(frozen=True)
+class ModelObjectName:
+    """The name accessor of one native model object, as the projections look names up.
+
+    A model presented through a reader, such as a compiled Motrix or Warp
+    model, returns one of these from ``body``, ``geom``, ``mesh``, and
+    ``hfield``; an empty name makes the projection assign its stable alias.
+    """
+
+    name: str
+
+
 #: Triangle form of a heightfield: the ``surface`` an image shows, or the
 #: ``solid`` a ray intersects, closed with a skirt and its base.
 HeightfieldShape = Literal["surface", "solid"]
@@ -331,6 +344,7 @@ __all__ = [
     "BodyTree",
     "GeomTable",
     "HeightfieldShape",
+    "ModelObjectName",
     "body_aliases",
     "body_pose_rows",
     "geom_alias",

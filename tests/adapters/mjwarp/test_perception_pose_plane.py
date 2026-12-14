@@ -154,3 +154,65 @@ def test_backend_without_tracked_bodies_declares_the_gap(tmp_path: Path) -> None
             backend.bind_body_pose()
     finally:
         backend.close()
+
+
+ASSET_SCENE = """<mujoco model="assets">
+  <asset>
+    <hfield name="hill" nrow="3" ncol="4" size="1 0.8 0.3 0.1"
+            elevation="0 0.2 0.4 0.1 0.3 0.5 0.2 0.4 0.1 0.3 0.5 0.2"/>
+    <mesh name="tetra" vertex="0 0 0  1 0 0  0 1 0  0 0 1" face="0 2 1  0 1 3  0 3 2  1 2 3"/>
+  </asset>
+  <worldbody>
+    <geom name="floor" type="plane" size="4 4 0.1"/>
+    <geom name="hill" type="hfield" hfield="hill" pos="2 0 0"/>
+    <geom name="rock" type="mesh" mesh="tetra" pos="-2 0 0.5" quat="0.9 0.1 0.3 0.3"/>
+    <geom name="deco" type="sphere" size="0.3" pos="0 3 1" contype="0" conaffinity="0" group="2"/>
+    <body name="base" pos="0 0 1">
+      <joint name="slide" type="slide" axis="1 0 0"/>
+      <geom name="pad" type="box" size="0.1 0.05 0.05"/>
+    </body>
+  </worldbody>
+</mujoco>"""
+
+
+def test_a_mujoco_warp_model_projects_like_its_source(tmp_path: Path) -> None:
+    """A ray plugin holding only the Warp model gets the MuJoCo projection of the source."""
+    import mujoco
+    import mujoco_warp
+
+    from unisim.backend.mjwarp.ray_scene import ray_collision_from_mujoco_warp_model
+    from unisim.backend.ray_scene import ray_collision_from_mujoco_model
+
+    model_path = tmp_path / "assets.xml"
+    model_path.write_text(ASSET_SCENE, encoding="utf-8")
+    source = mujoco.MjModel.from_xml_path(str(model_path))
+    compiled = ray_collision_from_mujoco_warp_model(mujoco_warp.put_model(source))
+    reference = ray_collision_from_mujoco_model(source)
+    # Only collision geoms are projected, and the visual-only sphere is dropped.
+    assert reference.geom_names == ("floor", "hill", "rock", "pad")
+    assert compiled.geom_names == ("geom_0", "geom_1", "geom_2", "geom_4")
+    assert compiled.scene.body_names == ("body_0", "body_1")
+    assert compiled.scene.geom_types == reference.scene.geom_types
+    np.testing.assert_array_equal(compiled.scene.geom_body_ids, reference.scene.geom_body_ids)
+    np.testing.assert_array_equal(compiled.geom_mesh_ids, reference.geom_mesh_ids)
+    np.testing.assert_array_equal(compiled.body_parent_ids, reference.body_parent_ids)
+    np.testing.assert_allclose(compiled.scene.geom_sizes, reference.scene.geom_sizes, atol=1e-6)
+    np.testing.assert_allclose(
+        compiled.scene.geom_local_pos, reference.scene.geom_local_pos, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        compiled.scene.geom_local_quat, reference.scene.geom_local_quat, atol=1e-6
+    )
+    assert [mesh.asset_id for mesh in compiled.meshes] == [
+        "mujoco:hfield:0",
+        "mujoco:mesh:0",
+    ]
+    for mine, theirs in zip(compiled.meshes, reference.meshes, strict=True):
+        np.testing.assert_array_equal(mine.indices, theirs.indices)
+        np.testing.assert_allclose(mine.points, theirs.points, atol=1e-5)
+    assert compiled.geom_tags == (
+        ("mujoco:geom_group:0",),
+        ("mujoco:geom_group:0",),
+        ("mujoco:geom_group:0",),
+        ("mujoco:geom_group:0",),
+    )
