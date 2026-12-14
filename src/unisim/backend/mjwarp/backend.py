@@ -126,10 +126,12 @@ from unisim.scene.entity_state import (
 from unisim.scene.layout import CompiledSceneLayout
 from unisim.utils.math import np_quat_apply_inverse
 
+from ..body_pose import BodyPoseRows
 from ..body_state import copy_selected_body_state
 from ..floating_root_servo import resolve_floating_root_servo_layout
 from ..mujoco.actuators import mujoco_servo_actuator_masks, resolve_actuator_gain_target_mask
 from ..mujoco.sensor_metadata import classify_mujoco_sensor
+from ..mujoco_projection import body_pose_rows
 from ..ray_scene import (
     ray_collision_from_mujoco_model,
     ray_scene_from_mujoco_model,
@@ -199,9 +201,7 @@ def _reset_payload_plane_device(payload: TensorResetRandomizationPayload) -> Any
     """
     validate_tensor_reset_payload(payload, allow_actuator_gain_masks=True)
     first = getattr(payload, sorted(payload.requested_fields())[0])
-    validate_tensor_reset_payload(
-        payload, device=first.device, allow_actuator_gain_masks=True
-    )
+    validate_tensor_reset_payload(payload, device=first.device, allow_actuator_gain_masks=True)
     return first.device
 
 
@@ -821,9 +821,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             # Refresh dependent constants before any host mirror or CUDA graph
             # captures these fixed per-world allocations. The compiler's
             # inverse-weight rows are variant inputs, not set_const outputs.
-            self._fixed_variant_dof_invweight0 = self._warp.clone(
-                self._device_model.dof_invweight0
-            )
+            self._fixed_variant_dof_invweight0 = self._warp.clone(self._device_model.dof_invweight0)
             self._fixed_variant_body_invweight0 = self._warp.clone(
                 self._device_model.body_invweight0
             )
@@ -1180,6 +1178,31 @@ class MjwarpBackend(RenderProjection, SimBackend):
     def _current_geom_sizes(self) -> np.ndarray:
         self._require_fresh_dr_mirror("geom_size")
         return self._dr_geom_size
+
+    def _body_pose_rows(self, body_names: Sequence[str] | None) -> BodyPoseRows:
+        """Resolve the pose axis through the public aliases of the compiled model."""
+        return body_pose_rows(
+            self._cpu_model,
+            body_names,
+            tracked_names=self._tracked_body_names or (),
+            variants=getattr(self, "_fixed_variant_realization", None) is not None,
+        )
+
+    def _perception_limits(self) -> Mapping[str, str]:
+        limits: dict[str, str] = {}
+        if not self._tracked_body_names:
+            reason = (
+                "mjwarp publishes body poses from its tracked-body sensors; construct it "
+                "with body_state_required=True, optionally with tracked_body_names"
+            )
+            limits.update(
+                {
+                    "body_pose": reason,
+                    "body_pose.static_bodies": reason,
+                    "body_pose.transfer": reason,
+                }
+            )
+        return limits
 
     def get_entity_names(self) -> tuple[str, ...]:
         return tuple(entity.name for entity in self.get_scene_layout().entities)
@@ -2739,9 +2762,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
     def _execute_device_steps(self, nsteps: int) -> None:
         """Advance fixed-shape device state through graph replay or eager calls."""
         if self._floating_root_servos:
-            self._servo_base_xfrc_torch.copy_(
-                self._stable_device_xfrc_view(), non_blocking=True
-            )
+            self._servo_base_xfrc_torch.copy_(self._stable_device_xfrc_view(), non_blocking=True)
         for substep in range(nsteps):
             skip_sensor = self._skip_intermediate_sensors and substep + 1 < nsteps
             for view in self._physics_step_tensor_views:
@@ -3223,9 +3244,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         """Synchronously snapshot occupancy, native overflow bits, and capacities."""
         self._require_entity_healthy()
         if self._external_capture is not None:
-            raise GraphCaptureError(
-                "mjwarp solver occupancy host snapshots cannot be captured"
-            )
+            raise GraphCaptureError("mjwarp solver occupancy host snapshots cannot be captured")
         with self._torch_execution_context(self._persistent_body_f.device):
             return cast(Mapping[str, Any], self._solver_capacity.snapshot())
 
@@ -3364,9 +3383,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 requested=self._overflow_check_interval > 0,
                 enabled=self._overflow_check_interval > 0,
                 disable_reason=(
-                    None
-                    if self._overflow_check_interval > 0
-                    else "overflow_check_interval=0"
+                    None if self._overflow_check_interval > 0 else "overflow_check_interval=0"
                 ),
             ),
         }
@@ -4004,9 +4021,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             raise ValueError(
                 f"geom_body must have shape ({self._cpu_model.ngeom},), got {values.shape}"
             )
-        if not np.issubdtype(values.dtype, np.integer) or np.issubdtype(
-            values.dtype, np.bool_
-        ):
+        if not np.issubdtype(values.dtype, np.integer) or np.issubdtype(values.dtype, np.bool_):
             raise TypeError("geom_body must contain integer body IDs")
         assignment = np.asarray(values, dtype=np.int32)
         if np.any((assignment < -1) | (assignment >= self._nbody)):
@@ -4685,9 +4700,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         rows = selected_servo_rows(env_ids, self._num_envs)
         values = {
             name: value
-            for name, value in zip(
-                FLOATING_ROOT_SERVO_GAINS, (kp_t, kd_t, kp_r, kd_r), strict=True
-            )
+            for name, value in zip(FLOATING_ROOT_SERVO_GAINS, (kp_t, kd_t, kp_r, kd_r), strict=True)
             if value is not None
         }
         if not values:
@@ -4764,9 +4777,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             else self._floating_root_servo_rows(env_indices, device)
         )
         count = self._num_envs if rows is None else rows.shape[0]
-        target = self._validate_torch_operand(
-            "floating-root servo target", pose, shape=(count, 7)
-        )
+        target = self._validate_torch_operand("floating-root servo target", pose, shape=(count, 7))
         if target.device != device:
             raise ValueError(f"floating-root servo target must live on {device}")
         self._validate_floating_root_servo_write(
@@ -4793,9 +4804,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             else self._floating_root_servo_rows(env_indices, device)
         )
         count = self._num_envs if rows is None else rows.shape[0]
-        values = self._validate_torch_operand(
-            "floating-root servo gains", gains, shape=(count, 4)
-        )
+        values = self._validate_torch_operand("floating-root servo gains", gains, shape=(count, 4))
         if values.device != device:
             raise ValueError(f"floating-root servo gains must live on {device}")
         self._validate_floating_root_servo_write(
@@ -6160,9 +6169,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         )
         if unsupported:
             raise NotImplementedError(f"mjwarp does not support reset terms: {sorted(unsupported)}")
-        validate_tensor_reset_payload(
-            randomization, device="cpu", allow_actuator_gain_masks=True
-        )
+        validate_tensor_reset_payload(randomization, device="cpu", allow_actuator_gain_masks=True)
         host_values = reset_payload_to_host_dict(randomization)
         num_reset = rows.size
         staged: dict[str, np.ndarray] = {}
@@ -6246,9 +6253,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 actuator_fields["actuator_gainprm"] = self._dr_actuator_gainprm.copy()
                 actuator_fields["actuator_biasprm"] = self._dr_actuator_biasprm.copy()
                 ids = np.flatnonzero(targets)
-                actuator_fields["actuator_gainprm"][rows[:, None], ids[None, :], 0] = kp[
-                    :, targets
-                ]
+                actuator_fields["actuator_gainprm"][rows[:, None], ids[None, :], 0] = kp[:, targets]
                 actuator_fields["actuator_biasprm"][rows[:, None], ids[None, :], 1] = -kp[
                     :, targets
                 ]
@@ -6554,9 +6559,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             if angular:
                 from unisim.utils import math as tensor_math
 
-                quat_columns = torch.as_tensor(
-                    quat_qpos_ids, dtype=torch.int64, device=qvel.device
-                )
+                quat_columns = torch.as_tensor(quat_qpos_ids, dtype=torch.int64, device=qvel.device)
                 quat = self._stable_tensor_field_view("qpos")[:, quat_columns]
                 values = tensor_math.quat_apply_inverse(quat, values)
             qvel[:, columns] += values

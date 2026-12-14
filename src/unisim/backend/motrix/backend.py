@@ -47,6 +47,7 @@ from unisim.dr.types import (
     require_op_body_ids,
     validate_tensor_reset_payload,
 )
+from unisim.perception.descriptors import select_body_names
 from unisim.scene import SceneCfg, require_scene_composition_support
 from unisim.scene.entity_state import (
     entity_state_snapshot,
@@ -76,6 +77,7 @@ except ImportError:
     _MotrixRenderClosedError = ()
 
 from ..base import (
+    BodyPoseSource,
     CameraCfg,
     HeightScanner,
     HostBridgeTransferPlan,
@@ -94,7 +96,7 @@ from ..base import (
     normalize_play_render_mode,
     unsupported_debug_overlay_error,
 )
-from ..ray_scene import ray_collision_from_mujoco_model, ray_scene_from_mujoco_model
+from ..body_pose import BodyPoseRows, identity_pose
 from ..reset_impact import ResetImpactIndex, bind_reset_impacts
 from .camera import (
     TrackingCamera,
@@ -103,6 +105,11 @@ from .camera import (
     tracking_camera_lookat,
 )
 from .playback import run_motrix_playback
+from .ray_scene import (
+    motrix_geometry_limits,
+    ray_collision_from_motrix_scene,
+    ray_scene_from_motrix_scene,
+)
 from .reset_writes import (
     MotrixResetWriteProgram,
     build_reset_write_program,
@@ -1175,10 +1182,10 @@ class MotrixBackend(SimBackend):
                             primary_runtime.joint_actuator_force_sensors,
                         )
                     ),
-                    joint_actuator_force_sensors=(
-                        primary_runtime.joint_actuator_force_sensors
+                    joint_actuator_force_sensors=(primary_runtime.joint_actuator_force_sensors),
+                    solver_type=str(primary_runtime.world.simulate_option.solver_type).removeprefix(
+                        "SolverType."
                     ),
-                    solver_type=str(primary_runtime.world.simulate_option.solver_type).removeprefix("SolverType."),
                 )
             except BaseException:
                 self._portable_runtimes = ()
@@ -1205,16 +1212,12 @@ class MotrixBackend(SimBackend):
                 model_file=plan.variants[primary_whole_runtime.variant].model_file,
                 frame_quat_sensor_names=tuple(primary_whole_runtime.frame_quat_sensor_names),
                 sensor_categories=dict(primary_whole_runtime.sensor_categories or {}),
-                joint_actuator_force_sensors=(
-                    primary_whole_runtime.joint_actuator_force_sensors
-                ),
-                solver_type=str(primary_whole_runtime.world.simulate_option.solver_type).removeprefix(
-                    "SolverType."
-                ),
+                joint_actuator_force_sensors=(primary_whole_runtime.joint_actuator_force_sensors),
+                solver_type=str(
+                    primary_whole_runtime.world.simulate_option.solver_type
+                ).removeprefix("SolverType."),
             )
-            self._portable_variant_assignment = np.asarray(
-                plan.assignment, dtype=np.int32
-            ).copy()
+            self._portable_variant_assignment = np.asarray(plan.assignment, dtype=np.int32).copy()
             self._portable_variant_model_files = tuple(
                 variant.model_file for variant in plan.variants
             )
@@ -1421,9 +1424,7 @@ class MotrixBackend(SimBackend):
                 and callable(getattr(joint, "set_armature_override", None))
                 for joint in self._model.joints
             )
-            self._supports_joint_frictionloss_override = bool(
-                self._joints_by_native_dof
-            ) and all(
+            self._supports_joint_frictionloss_override = bool(self._joints_by_native_dof) and all(
                 int(getattr(joint, "num_dof_vel", 1)) == 1
                 and callable(getattr(joint, "get_frictionloss_override", None))
                 and callable(getattr(joint, "set_frictionloss_override", None))
@@ -1451,9 +1452,7 @@ class MotrixBackend(SimBackend):
         free_root_bindings: list[_MotrixFreeRootForceBinding] = []
         if whole_model_variant_mode:
             if self._body_floatingbase is not None:
-                free_root_bindings.append(
-                    _MotrixFreeRootForceBinding(tuple(range(6)), -1)
-                )
+                free_root_bindings.append(_MotrixFreeRootForceBinding(tuple(range(6)), -1))
             vel_indices = (
                 self._actuator_joint_vel_indices
                 if self._actuator_joint_vel_indices is not None
@@ -1489,9 +1488,9 @@ class MotrixBackend(SimBackend):
         self._persistent_joint_f = np.zeros((self._num_envs, public_nv), dtype=self._np_dtype)
         self._free_root_joint_f_mask = np.zeros(public_nv, dtype=bool)
         for force_binding in free_root_bindings:
-            self._free_root_joint_f_mask[
-                np.asarray(force_binding.qvel_indices, dtype=np.intp)
-            ] = True
+            self._free_root_joint_f_mask[np.asarray(force_binding.qvel_indices, dtype=np.intp)] = (
+                True
+            )
         self._supports_generalized_force_injection = (
             bool(free_root_bindings)
             and self._supports_external_force
@@ -1551,18 +1550,15 @@ class MotrixBackend(SimBackend):
                 and callable(getattr(runtime.model, "set_gravity_override", None))
                 for runtime in self._portable_runtimes
             )
-            self._supports_position_actuator_gains = (
-                self._supports_position_actuator_gains
+            self._supports_position_actuator_gains = self._supports_position_actuator_gains and all(
+                int(runtime.model.num_actuators) == int(self.num_actuators)
                 and all(
-                    int(runtime.model.num_actuators) == int(self.num_actuators)
-                    and all(
-                        actuator.typ == "position"
-                        and callable(getattr(actuator, "set_kp_override", None))
-                        and callable(getattr(actuator, "set_damping_override", None))
-                        for actuator in runtime.model.actuators
-                    )
-                    for runtime in self._portable_runtimes
+                    actuator.typ == "position"
+                    and callable(getattr(actuator, "set_kp_override", None))
+                    and callable(getattr(actuator, "set_damping_override", None))
+                    for actuator in runtime.model.actuators
                 )
+                for runtime in self._portable_runtimes
             )
         if portable_mode:
             primary_runtime = runtimes[0]
@@ -1590,21 +1586,17 @@ class MotrixBackend(SimBackend):
                     link.get_center_of_mass_override(self._data),
                     dtype=np.float32,
                 ).reshape(native_rows, 3)[0]
-            self._default_body_inertia = np.zeros(
-                (int(self._model.num_links), 3), dtype=np.float32
-            )
-            self._default_body_iquat = np.zeros(
-                (int(self._model.num_links), 4), dtype=np.float32
-            )
+            self._default_body_inertia = np.zeros((int(self._model.num_links), 3), dtype=np.float32)
+            self._default_body_iquat = np.zeros((int(self._model.num_links), 4), dtype=np.float32)
             if self._supports_link_inertia_override:
                 # Principal defaults come from the construction inertia
                 # readback: canonical ascending moments plus the deterministic
                 # principal-axes quaternion (see ``_principal_inertia_rows``).
                 for link_id, link in self._links_by_id.items():
                     moments, axes = _principal_inertia_rows(
-                        np.asarray(
-                            link.get_inertia_override(self._data), dtype=np.float32
-                        ).reshape(native_rows, 6)
+                        np.asarray(link.get_inertia_override(self._data), dtype=np.float32).reshape(
+                            native_rows, 6
+                        )
                     )
                     self._default_body_inertia[link_id] = moments[0]
                     self._default_body_iquat[link_id] = axes[0]
@@ -1760,9 +1752,7 @@ class MotrixBackend(SimBackend):
             self._whole_model_default_actuator_kd = np.empty(
                 (self._num_envs, self.num_actuators), dtype=np.float32
             )
-            self._whole_model_default_gravity = np.empty(
-                (self._num_envs, 3), dtype=np.float32
-            )
+            self._whole_model_default_gravity = np.empty((self._num_envs, 3), dtype=np.float32)
             self._whole_model_geom_sizes = np.empty(
                 (self._num_envs, geom_count, 3), dtype=self._np_dtype
             )
@@ -1806,12 +1796,8 @@ class MotrixBackend(SimBackend):
                         for geom in runtime.model.geoms
                     ]
                 )
-                runtime.default_actuator_kp = np.zeros(
-                    (self.num_actuators,), dtype=np.float32
-                )
-                runtime.default_actuator_kd = np.zeros(
-                    (self.num_actuators,), dtype=np.float32
-                )
+                runtime.default_actuator_kp = np.zeros((self.num_actuators,), dtype=np.float32)
+                runtime.default_actuator_kd = np.zeros((self.num_actuators,), dtype=np.float32)
                 for actuator in runtime.position_actuators:
                     index = int(actuator.index)
                     runtime.default_actuator_kp[index] = _first_scalar(
@@ -2035,8 +2021,7 @@ class MotrixBackend(SimBackend):
                 unit="m/s^2",
                 frame="world",
                 reason=(
-                    "Effective imported gravity; authored MJCF option attributes are "
-                    "not re-parsed."
+                    "Effective imported gravity; authored MJCF option attributes are not re-parsed."
                 ),
             ),
             ConfigurationField(
@@ -2564,8 +2549,7 @@ class MotrixBackend(SimBackend):
                 public_geom_id += 1
         if missing_geoms:
             raise RuntimeError(
-                "Motrix native geom names differ from portable layout; "
-                f"missing={missing_geoms}"
+                f"Motrix native geom names differ from portable layout; missing={missing_geoms}"
             )
         extra_geom_ids = sorted(set(geoms_by_id) - claimed_native_geom_ids)
         if extra_geom_ids:
@@ -2899,11 +2883,7 @@ class MotrixBackend(SimBackend):
         fields: tuple[str, ...],
         local_rows: np.ndarray | None = None,
     ) -> dict[str, np.ndarray]:
-        data = (
-            runtime.data
-            if local_rows is None
-            else runtime.data[mtx.DisjointIndices(local_rows)]
-        )
+        data = runtime.data if local_rows is None else runtime.data[mtx.DisjointIndices(local_rows)]
         qpos_indices = (
             self._actuator_joint_pos_indices
             if self._actuator_joint_pos_indices is not None
@@ -2996,9 +2976,7 @@ class MotrixBackend(SimBackend):
             joint_sources = runtime.joint_actuator_force_sensors.get(name)
             if joint_sources is not None:
                 native_values = np.asarray(
-                    _read_joint_actuator_force_sensor(
-                        runtime.model, runtime.data, joint_sources
-                    ),
+                    _read_joint_actuator_force_sensor(runtime.model, runtime.data, joint_sources),
                     dtype=self._np_dtype,
                 )
             elif geom_pair is None:
@@ -3057,9 +3035,7 @@ class MotrixBackend(SimBackend):
             joint_sources = runtime.joint_actuator_force_sensors.get(name)
             if joint_sources is not None:
                 native_values = np.asarray(
-                    _read_joint_actuator_force_sensor(
-                        runtime.model, runtime.data, joint_sources
-                    ),
+                    _read_joint_actuator_force_sensor(runtime.model, runtime.data, joint_sources),
                     dtype=self._np_dtype,
                 )
             elif geom_pair is None:
@@ -3340,9 +3316,7 @@ class MotrixBackend(SimBackend):
         tail = native[np.asarray(indices, dtype=np.intp)]
         floating_base = self._body_floatingbase if runtime is None else runtime.body.floatingbase
         if floating_base is not None:
-            root = native[
-                ..., np.asarray(floating_base.dof_pos_indices, dtype=np.intp)
-            ].copy()
+            root = native[..., np.asarray(floating_base.dof_pos_indices, dtype=np.intp)].copy()
             root[..., 3:7] = self._xyzw_to_wxyz(root[..., 3:7])
             return np.concatenate((root, tail), axis=-1)
         # Fixed-base models prepend the static base link pose to the public
@@ -3830,60 +3804,113 @@ class MotrixBackend(SimBackend):
     def get_ray_scene_description(
         self, body_names: Sequence[str] | None = None
     ) -> "RaySceneDescription":
-        """Return detached ray geometry from the audited cold-path model."""
-        import mujoco
-
+        """Return detached ray geometry read from the compiled native scene."""
         self._require_portable_healthy("get_ray_scene_description")
-        model_file = self._ray_scene_model_file()
-        if not model_file:  # pragma: no cover - Motrix construction records a source path
-            raise RuntimeError("Motrix backend did not retain a ray-visible source model")
-        model = mujoco.MjModel.from_xml_path(model_file)
-        return ray_scene_from_mujoco_model(model, body_names=body_names)
+        self._require_ray_projection("get_ray_scene_description")
+        return ray_scene_from_motrix_scene(
+            self._model, link_names=self._pose_body_names(), body_names=body_names
+        )
 
     def get_ray_collision_description(
         self, body_names: Sequence[str] | None = None
     ) -> "RayCollisionDescription":
-        """Return detached collision geometry from the audited cold-path model."""
-        import mujoco
-
+        """Return detached collision geometry read from the compiled native scene."""
         self._require_portable_healthy("get_ray_collision_description")
-        model_file = self._ray_scene_model_file()
-        if not model_file:  # pragma: no cover - Motrix construction records a source path
-            raise RuntimeError("Motrix backend did not retain a ray-visible source model")
-        model = mujoco.MjModel.from_xml_path(model_file)
-        unsupported = sorted({int(code) for code in model.geom_type if int(code) in (1, 7)})
-        if unsupported:
-            raise NotImplementedError(
-                "Motrix ray collision geometry supports primitives only; "
-                f"source geom type codes {unsupported} (hfield/mesh) require "
-                "native introspection or the terrain projection follow-up"
-            )
-        return ray_collision_from_mujoco_model(model, body_names=body_names)
+        self._require_ray_projection("get_ray_collision_description")
+        return ray_collision_from_motrix_scene(
+            self._model, link_names=self._pose_body_names(), body_names=body_names
+        )
 
-    def _ray_scene_model_file(self) -> str:
-        """Select a source whose geometry exactly matches the native runtime."""
+    def _ray_projection_limits(self) -> dict[str, str]:
+        """Return the ray features this instance cannot project, each with its reason.
+
+        Motrix compiles the source, its fragments, and its terrain into one
+        native scene, which is what the projection reads. Only geometry that
+        differs per environment row, or that the compiled model does not
+        expose, fails closed.
+        """
         if self._portable_uniform_mesh_variants:
-            # One native SceneModel serves every row; mesh identity varies per row
-            # and is not expressible in one detached MuJoCo projection.
-            raise NotImplementedError(
-                "Motrix per-row mesh-variant ray scenes are not yet projected"
+            reason = (
+                "Motrix per-row mesh-variant ray scenes are not projected: mesh identity "
+                "varies per environment row and one detached scene cannot describe it"
             )
-        if self._scene.terrain is not None:
-            raise NotImplementedError(
-                "Motrix ray scenes do not yet project generated hfield terrain"
+            return {"ray_scene": reason, "ray_collision": reason}
+        if self._portable_variant_assignment is not None:
+            reason = (
+                "Motrix fixed-variant ray scenes are not projected: fixed variants can "
+                "change geometry per environment row and one detached scene cannot describe it"
             )
-        if self._scene.fragment_files:
-            raise NotImplementedError(
-                "Motrix ray scenes require attached fragments to be projected into the source"
-            )
-        if (
-            self._portable_variant_assignment is not None
-            and not self._portable_uniform_mesh_variants
-        ):
-            raise NotImplementedError(
-                "Motrix fixed-variant ray scenes require one native geometry layout"
-            )
-        return self._scene_model_file
+            return {"ray_scene": reason, "ray_collision": reason}
+        return motrix_geometry_limits(self._model)
+
+    def _require_ray_projection(self, operation: str) -> None:
+        reason = self._ray_projection_limits().get(
+            "ray_collision" if operation == "get_ray_collision_description" else "ray_scene"
+        )
+        if reason:
+            raise NotImplementedError(f"{operation}: {reason}")
+
+    def _pose_body_names(self) -> tuple[str, ...]:
+        """Return every public body the pose plane publishes at runtime, in public order.
+
+        Protected protocol of the pose plane and of the host-bridge plans:
+        the Motrix links, spelled as public body names.
+        """
+        if not self._portable_mode and self._body_id_to_name:
+            return tuple(str(name) for name in self._body_id_to_name.values())
+        if self._portable_mode:
+            layout = self.get_scene_layout()
+            namespaces: list[str] = []
+            for entity in layout.entities:
+                namespaces.extend(f"{entity.name}/{body_name}" for body_name in entity.body_names)
+            return tuple(namespaces)
+        return tuple(link.name for link in self._model.links)
+
+    def _body_pose_rows(self, body_names: Sequence[str] | None) -> BodyPoseRows:
+        """Resolve the pose axis into Motrix links and the constant world row.
+
+        Motrix has no world link: the world body of a public scene axis is the
+        identity frame every link pose is already expressed in, so it is a
+        constant row and every other body is read from the native link state.
+        """
+        self._require_portable_healthy("resolve body pose rows")
+        names = select_body_names(
+            ("world", *self._pose_body_names()), body_names, subject="body pose"
+        )
+        static = (identity_pose("world"),) if "world" in names else ()
+        return BodyPoseRows(body_names=names, static_poses=static)
+
+    def bind_body_pose(
+        self,
+        body_names: Sequence[str] | None = None,
+        *,
+        device: Any | None = None,
+        packet: HostBridgeTransferPlan | None = None,
+    ) -> BodyPoseSource:
+        """Bind the pose plane as one packed host-bridge packet block."""
+        self._require_portable_healthy("bind_body_pose")
+        return self._bind_packet_body_pose(
+            self._body_pose_rows(body_names), device=device, packet=packet
+        )
+
+    def _perception_limits(self) -> Mapping[str, str]:
+        """Return the perception features this instance cannot serve, with reasons."""
+        limits: dict[str, str] = {
+            "render_scene": (
+                "motrix has no visual-scene projection; its native camera and visual "
+                "introspection is an open follow-up of the perception co-design (#632)"
+            ),
+            "render_cameras": (
+                "motrix has no camera projection; its native camera and visual introspection "
+                "is an open follow-up of the perception co-design (#632)"
+            ),
+            "ray_collision.mesh": (
+                "motrixsim exposes no mesh vertex or face introspection, so a collision mesh "
+                "fails closed; planes, primitives, and heightfields are projected"
+            ),
+        }
+        limits.update(self._ray_projection_limits())
+        return limits
 
     def get_entity_names(self) -> tuple[str, ...]:
         return tuple(entity.name for entity in self.get_scene_layout().entities)
@@ -4068,9 +4095,7 @@ class MotrixBackend(SimBackend):
                     ctrl[runtime.rows], dtype=self._np_dtype
                 )
 
-    def _stage_free_root_joint_f(
-        self, link: Any, data: Any, values: np.ndarray
-    ) -> None:
+    def _stage_free_root_joint_f(self, link: Any, data: Any, values: np.ndarray) -> None:
         quaternion = self._xyzw_to_wxyz(np.asarray(link.get_rotation(data), dtype=np.float32))
         force = np_quat_apply_inverse(quaternion, values[:, :3]).astype(np.float32)
         torque = np.ascontiguousarray(values[:, 3:6], dtype=np.float32)
@@ -4092,9 +4117,7 @@ class MotrixBackend(SimBackend):
             for force_binding in self._free_root_force_bindings:
                 columns = np.asarray(force_binding.qvel_indices, dtype=np.intp)
                 for runtime in self._portable_runtimes:
-                    native_id = int(
-                        runtime.binding.public_to_native_body[force_binding.body_id]
-                    )
+                    native_id = int(runtime.binding.public_to_native_body[force_binding.body_id])
                     link = runtime.binding.links_by_id[native_id]
                     values = self._persistent_joint_f[runtime.rows][:, columns]
                     self._stage_free_root_joint_f(link, runtime.data, values)
@@ -4469,12 +4492,8 @@ class MotrixBackend(SimBackend):
             default = self._motrix_qpos_to_mujoco(
                 np.asarray(runtime.model.compute_init_dof_pos(), dtype=self._np_dtype)
             )
-        full_qpos = np.broadcast_to(
-            default, (qpos.shape[0], int(runtime.model.num_dof_pos))
-        ).copy()
-        full_qvel = np.zeros(
-            (qvel.shape[0], int(runtime.model.num_dof_vel)), dtype=self._np_dtype
-        )
+        full_qpos = np.broadcast_to(default, (qpos.shape[0], int(runtime.model.num_dof_pos))).copy()
+        full_qvel = np.zeros((qvel.shape[0], int(runtime.model.num_dof_vel)), dtype=self._np_dtype)
         floating_base = runtime.body.floatingbase
         if floating_base is not None:
             full_qpos[:, np.asarray(floating_base.dof_pos_indices, dtype=np.intp)] = qpos[:, :7]
@@ -5586,9 +5605,7 @@ class MotrixBackend(SimBackend):
             values = np.asarray(gravity_field, dtype=np.float32)
             gravity_expected = (rows.size, 3)
             if values.shape != gravity_expected:
-                raise ValueError(
-                    f"gravity must have shape {gravity_expected}, got {values.shape}"
-                )
+                raise ValueError(f"gravity must have shape {gravity_expected}, got {values.shape}")
             if not np.isfinite(values).all():
                 raise ValueError("gravity must contain only finite values")
             gravity = values.copy()
@@ -5863,8 +5880,7 @@ class MotrixBackend(SimBackend):
             dof_indices = np.asarray(floating.dof_vel_indices, dtype=np.intp)
             if dof_indices.shape[0] != 6:
                 raise RuntimeError(
-                    "Motrix floating base must expose 6 DoF velocities, got "
-                    f"{dof_indices.shape[0]}"
+                    f"Motrix floating base must expose 6 DoF velocities, got {dof_indices.shape[0]}"
                 )
             try:
                 for runtime in self._portable_runtimes:
@@ -5874,17 +5890,13 @@ class MotrixBackend(SimBackend):
                     local_active = runtime.local_rows(active)
                     dof_vel = np.asarray(runtime.data.dof_vel, dtype=np.float32).copy()
                     if linear_delta is not None:
-                        dof_vel[np.ix_(local_active, dof_indices[:3])] += linear_delta[
-                            active, 0, :
-                        ]
+                        dof_vel[np.ix_(local_active, dof_indices[:3])] += linear_delta[active, 0, :]
                     if angular_delta is not None:
                         link = runtime.binding.links_by_id[int(self._body_link.index)]
                         quat_wxyz = self._xyzw_to_wxyz(
                             np.asarray(link.get_rotation(runtime.data), dtype=np.float32)
                         )[local_active]
-                        body_delta = np_quat_apply_inverse(
-                            quat_wxyz, angular_delta[active, 0, :]
-                        )
+                        body_delta = np_quat_apply_inverse(quat_wxyz, angular_delta[active, 0, :])
                         dof_vel[np.ix_(local_active, dof_indices[3:])] += body_delta
                     runtime.data.set_dof_vel(np.ascontiguousarray(dof_vel))
             except BaseException:
@@ -6240,9 +6252,7 @@ class MotrixBackend(SimBackend):
                 # does not reliably publish into this disjoint-mode view shape.
                 selected_shape = (selected.size, *out_pos.shape[1:])
                 selected_pos = np.empty(selected_shape, dtype=out_pos.dtype)
-                selected_quat = np.empty(
-                    (selected.size, *out_quat.shape[1:]), dtype=out_quat.dtype
-                )
+                selected_quat = np.empty((selected.size, *out_quat.shape[1:]), dtype=out_quat.dtype)
                 selected_lin_vel = np.empty(selected_shape, dtype=out_lin_vel.dtype)
                 selected_ang_vel = np.empty(selected_shape, dtype=out_ang_vel.dtype)
                 self._fused_body_state_into(
@@ -6415,9 +6425,7 @@ class MotrixBackend(SimBackend):
             return
         if not self._refreshed_sensor_values:
             self._refreshed_sensor_values = {
-                name: np.zeros(
-                    (self._num_envs, self._sensor_widths[name]), dtype=self._np_dtype
-                )
+                name: np.zeros((self._num_envs, self._sensor_widths[name]), dtype=self._np_dtype)
                 for name in names
             }
         cursor = 0
@@ -6465,9 +6473,7 @@ class MotrixBackend(SimBackend):
         if self._portable_mode or self._whole_model_variant_mode:
             self._require_portable_healthy("sensor refresh")
             suspended_portable = (
-                self._suspend_portable_body_wrenches(selected)
-                if self._portable_mode
-                else ({}, {})
+                self._suspend_portable_body_wrenches(selected) if self._portable_mode else ({}, {})
             )
             try:
                 for runtime in (*self._portable_runtimes, *self._whole_model_runtimes):
@@ -7762,11 +7768,15 @@ class MotrixBackend(SimBackend):
         ``set_principal_inertia_override``.
         """
         for link_id, link in links_by_id.items():
-            moments = default_inertia[link_id][None, :] if body_inertia is None else (
-                body_inertia[:, link_id, :]
+            moments = (
+                default_inertia[link_id][None, :]
+                if body_inertia is None
+                else (body_inertia[:, link_id, :])
             )
-            axes_wxyz = default_iquat[link_id][None, :] if body_iquat is None else (
-                body_iquat[:, link_id, :]
+            axes_wxyz = (
+                default_iquat[link_id][None, :]
+                if body_iquat is None
+                else (body_iquat[:, link_id, :])
             )
             # MotrixSim consumes [x, y, z, w] principal axes; public tables are wxyz.
             axes_xyzw = np.ascontiguousarray(axes_wxyz[..., [1, 2, 3, 0]], dtype=np.float32)

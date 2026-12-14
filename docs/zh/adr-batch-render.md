@@ -42,7 +42,7 @@ tensor profile 沿用 ray tensor 生命周期。`update_pose_tensor()` alias 一
 
 ### 已声明的插件身份不等于已发布的插件
 
-`BATCH_RENDERER_SPECS` 以状态 `planned` 声明 `uniraster`。基础包记录并分发插件边界，但在插件包发布并验证之前，它不声称该渲染器已经存在。该状态在接纳此插件的 UniSim 变更中变为 `available`。
+`BATCH_RENDERER_SPECS` 以状态 `available` 声明 `uniraster`，由[感知 co-design](adr-perception-codesign.md)（#632）提升；缺失的包仍以可操作的依赖诊断 fail closed。基础包记录并分发插件边界，本身不声称渲染保真度，后者仍是该插件的验收项。
 
 ## 影响
 

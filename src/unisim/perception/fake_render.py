@@ -302,9 +302,7 @@ class FakeBatchRenderer(TensorPoseSource, BatchRenderer):
                     or None
                 ),
                 allowed_geom_ids=(
-                    tuple(
-                        index for index in range(scene.num_geoms) if index not in hidden_geoms
-                    )
+                    tuple(index for index in range(scene.num_geoms) if index not in hidden_geoms)
                     if hidden_geoms
                     else None
                 ),
@@ -340,7 +338,7 @@ class FakeBatchRenderer(TensorPoseSource, BatchRenderer):
         for slots in np.array_split(np.arange(rows.size), chunk_count):
             self._sync_caster(rows[slots], origins[slots])
             for camera_index, camera in enumerate(cameras):
-                rgbd[slots, camera_index] = self._render_camera(camera, rows[slots])
+                rgbd[slots, camera_index] = self._render_camera(camera, rows[slots], origins[slots])
         return rgbd
 
     def _sync_caster(self, rows: np.ndarray, origins: np.ndarray) -> None:
@@ -363,15 +361,21 @@ class FakeBatchRenderer(TensorPoseSource, BatchRenderer):
             )
         )
 
-    def _render_camera(self, camera: _BoundCamera, rows: np.ndarray) -> np.ndarray:
-        """Trace every pixel ray of one camera for the selected rows."""
+    def _render_camera(
+        self, camera: _BoundCamera, rows: np.ndarray, origins: np.ndarray
+    ) -> np.ndarray:
+        """Trace every pixel ray of one camera for the selected rows.
+
+        A fixed camera belongs to its environment frame, so it moves with the
+        environment origin like the static geometry does.
+        """
         scene = self._require_materialized()
         count = rows.size
         image = (count, self._height, self._width, 4)
         if count == 0:
             return np.zeros(image, dtype=np.float32)
         spec = camera.spec
-        mount_pos = np.zeros((count, 3), dtype=np.float64)
+        mount_pos = origins
         mount_quat = np.broadcast_to(_IDENTITY_QUAT, (count, 4))
         if camera.body_id >= 0:
             mount_pos = self._body_pos[rows, camera.body_id]

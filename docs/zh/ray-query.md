@@ -38,7 +38,7 @@ code/名称映射。
 
 `RaySceneDescription` 携带 `geom_types`、`geom_sizes` `(n, 3)`、 `geom_local_pos` `(n, 3)`、`geom_local_quat` `(n, 4)`（单位 `wxyz`）和 `geom_body_ids` `(n,)`，外加显式的 `num_bodies`。`body_names` 是公开 body 轴；匿名 MuJoCo body 会获得稳定的 `body_<i>` alias。可选 body-name 选择会重排该轴并 remap geom body ID。Geom 在所属 body 的局部坐标系中表达，尺寸遵循 MuJoCo 基元约定。所有数组在构造 时校验、拷贝并写保护。
 
-MuJoCo family 后端通过 `SimBackend.get_ray_scene_description(body_names=None)` 提供 场景，并用 `geom_type` 映射原生 code。投影仅保留 `contype` 或 `conaffinity` 非零的 geom。model 与 asset 解析仅发生在冷路径；ray 热路径不会解析 model 或刷新 descriptor。 Motrix 投影仅覆盖编译几何与原生 runtime 完全一致的已审计 source。
+MuJoCo family 后端通过 `SimBackend.get_ray_scene_description(body_names=None)` 提供 场景，并用 `geom_type` 映射原生 code。投影仅保留 `contype` 或 `conaffinity` 非零的 geom。model 与 asset 解析仅发生在冷路径；ray 热路径不会解析 model 或刷新 descriptor。 Motrix 通过同一套投影读取其编译后的 `SceneModel`：plane、primitive 与 heightfield 均可投影，mesh、SDF geom 与逐行 variant 几何在 capability 层 fail closed。每个后端都通过 `SimBackend.get_perception_capabilities()` 声明自己提供的能力；见[感知 co-design](perception-codesign.md)。
 
 `SimBackend.get_ray_collision_description(body_names=None)` 返回 companion `RayCollisionDescription`，包含 `geom_names`、source-qualified `geom_tags`、去重后的 `MeshDescription` asset、`geom_mesh_ids` 和可选无环 `body_parent_ids`。Geom 实例与 mesh asset 分别拥有 identity，且只在同一 descriptor/materialization 生命周期内稳定； rebuild 会使旧 identity 失效。Portable caller 通过 `collision=...` 传入 companion 并 materialize `collision.scene`，不需要 backend-specific builder。
 

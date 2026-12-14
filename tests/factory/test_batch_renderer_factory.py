@@ -16,12 +16,12 @@ FAKE = {"num_envs": 1, "num_cameras": 1, "width": 8, "height": 8}
 
 
 @pytest.fixture
-def released_uniraster(monkeypatch) -> None:
-    """Dispatch the declared UniRaster identity as if its plugin were released."""
+def planned_uniraster(monkeypatch) -> None:
+    """Dispatch a declared renderer whose plugin package is not released."""
     monkeypatch.setattr(
         unisim.perception.batch_render,
         "BATCH_RENDERER_SPECS",
-        (unisim.PluginSpec("uniraster", "uniraster", "available"),),
+        (unisim.PluginSpec("uniraster", "uniraster", "planned"),),
     )
 
 
@@ -36,12 +36,26 @@ def _camera() -> unisim.CameraSpec:
     )
 
 
-def test_manifest_declares_the_uniraster_identity_as_planned():
+def test_manifest_declares_the_uniraster_identity_as_available():
     (spec,) = unisim.BATCH_RENDERER_SPECS
-    assert (spec.name, spec.package, spec.status) == ("uniraster", "uniraster", "planned")
+    assert (spec.name, spec.package, spec.status) == ("uniraster", "uniraster", "available")
     assert unisim.batch_renderer_spec("uniraster") is spec
     with pytest.raises(KeyError, match="unknown UniSim batch renderer"):
         unisim.batch_renderer_spec("nope")
+
+
+def test_plugin_discovery_reports_the_creation_blocker_without_importing(monkeypatch):
+    description = unisim.describe_plugin(
+        unisim.batch_renderer_spec("uniraster"), kind="batch renderer"
+    )
+    assert description.name == "uniraster"
+    assert description.contract_version == unisim.PERCEPTION_CONTRACT_VERSION == 1
+    assert "uniraster" not in sys.modules
+    if description.installed_version is None:
+        assert not description.creatable
+        assert "which is not installed" in (description.blocker or "")
+    else:
+        assert description.blocker is None
 
 
 def test_factory_builds_fake_renderer_with_the_requested_shape():
@@ -60,7 +74,7 @@ def test_factory_rejects_unknown_renderer():
         unisim.create_batch_renderer("nope")
 
 
-def test_planned_renderer_fails_closed_before_any_import(monkeypatch):
+def test_planned_renderer_fails_closed_before_any_import(monkeypatch, planned_uniraster):
     # The factory would import and accept this plugin if it got that far.
     module = types.ModuleType("uniraster")
     module.create_batch_renderer = lambda **kwargs: FakeBatchRenderer(
@@ -68,6 +82,39 @@ def test_planned_renderer_fails_closed_before_any_import(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, "uniraster", module)
     with pytest.raises(BackendError, match="status 'planned'"):
+        unisim.create_batch_renderer("uniraster", **FAKE)
+
+
+def _uniraster_module(monkeypatch, **attributes) -> types.ModuleType:
+    module = types.ModuleType("uniraster")
+    module.create_batch_renderer = lambda **kwargs: FakeBatchRenderer(
+        kwargs["num_envs"], kwargs["num_cameras"], kwargs["width"], kwargs["height"]
+    )
+    for name, value in attributes.items():
+        setattr(module, name, value)
+    monkeypatch.setitem(sys.modules, "uniraster", module)
+    return module
+
+
+def test_plugin_declaring_the_perception_contract_version_is_created(monkeypatch):
+    _uniraster_module(
+        monkeypatch,
+        **{unisim.PERCEPTION_CONTRACT_VERSION_ATTRIBUTE: unisim.PERCEPTION_CONTRACT_VERSION},
+    )
+    renderer = unisim.create_batch_renderer("uniraster", **FAKE)
+    assert isinstance(renderer, unisim.BatchRenderer)
+
+
+def test_plugin_without_a_contract_version_declaration_is_accepted_with_a_warning(monkeypatch):
+    _uniraster_module(monkeypatch)
+    with pytest.warns(DeprecationWarning, match=unisim.PERCEPTION_CONTRACT_VERSION_ATTRIBUTE):
+        unisim.create_batch_renderer("uniraster", **FAKE)
+
+
+@pytest.mark.parametrize("declared", [0, 2, "1", True])
+def test_plugin_built_against_another_contract_version_fails_closed(monkeypatch, declared):
+    _uniraster_module(monkeypatch, **{unisim.PERCEPTION_CONTRACT_VERSION_ATTRIBUTE: declared})
+    with pytest.raises(BackendError, match="perception contract version"):
         unisim.create_batch_renderer("uniraster", **FAKE)
 
 
@@ -82,7 +129,6 @@ def test_planned_renderer_fails_closed_before_any_import(monkeypatch):
 )
 def test_factory_validates_output_shape_before_plugin_import(
     monkeypatch,
-    released_uniraster,
     overrides: dict[str, object],
     error: type[Exception],
     match: str,
@@ -93,19 +139,19 @@ def test_factory_validates_output_shape_before_plugin_import(
         unisim.create_batch_renderer("uniraster", **{**FAKE, **overrides})
 
 
-def test_uniraster_fails_closed_without_package(monkeypatch, released_uniraster):
+def test_uniraster_fails_closed_without_package(monkeypatch):
     monkeypatch.setitem(sys.modules, "uniraster", None)
     with pytest.raises(OptionalDependencyError, match="uniraster"):
         unisim.create_batch_renderer("uniraster", **FAKE)
 
 
-def test_uniraster_fails_closed_without_entry_point(monkeypatch, released_uniraster):
+def test_uniraster_fails_closed_without_entry_point(monkeypatch):
     monkeypatch.setitem(sys.modules, "uniraster", types.ModuleType("uniraster"))
     with pytest.raises(OptionalDependencyError, match="create_batch_renderer"):
         unisim.create_batch_renderer("uniraster", **FAKE)
 
 
-def test_uniraster_dispatch_uses_plugin_factory(monkeypatch, released_uniraster):
+def test_uniraster_dispatch_uses_plugin_factory(monkeypatch):
     module = types.ModuleType("uniraster")
     seen = {}
 
@@ -130,7 +176,7 @@ def test_uniraster_dispatch_uses_plugin_factory(monkeypatch, released_uniraster)
     }
 
 
-def test_plugin_factory_must_return_a_batch_renderer(monkeypatch, released_uniraster):
+def test_plugin_factory_must_return_a_batch_renderer(monkeypatch):
     module = types.ModuleType("uniraster")
     module.create_batch_renderer = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "uniraster", module)
@@ -139,7 +185,7 @@ def test_plugin_factory_must_return_a_batch_renderer(monkeypatch, released_unira
 
 
 @pytest.mark.parametrize("attribute", ["num_envs", "num_cameras", "width", "height"])
-def test_plugin_factory_must_honor_the_requested_shape(monkeypatch, released_uniraster, attribute):
+def test_plugin_factory_must_honor_the_requested_shape(monkeypatch, attribute):
     module = types.ModuleType("uniraster")
 
     def plugin_factory(**kwargs):

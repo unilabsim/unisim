@@ -3,10 +3,11 @@
 The ray-collision and render projections differ only in what they select and
 in the body each geom attaches to. Everything else -- body aliases, geom
 kinds, the native geom tables, geom names and tags, mesh and heightfield
-assets, and named-model lookups -- is read here once. A model is duck-typed
-through its public arrays. Mesh assets go through the shared ``geom_mesh``
-extraction, which loads the optional MuJoCo package on this cold path; nothing
-here imports an engine SDK at module import.
+assets, and named-model lookups -- is read here once. The body-pose plane
+resolves its body axis through the same aliases and the same body tree. A
+model is duck-typed through its public arrays. Mesh assets go through the
+shared ``geom_mesh`` extraction, which loads the optional MuJoCo package on
+this cold path; nothing here imports an engine SDK at module import.
 """
 
 from __future__ import annotations
@@ -17,9 +18,18 @@ from typing import Any, Literal, NoReturn
 
 import numpy as np
 
-from ..perception.descriptors import MUJOCO_HFIELD_TYPE, GeomType, MeshDescription, geom_type
+from ..perception.descriptors import (
+    MUJOCO_HFIELD_TYPE,
+    GeomType,
+    MeshDescription,
+    close_heightfield_solid,
+    geom_type,
+    heightfield_surface,
+    select_body_names,
+)
 from ..utils.math import np_quat_apply, np_quat_mul
 from ..visualization.mujoco_geom import geom_mesh
+from .body_pose import BodyPoseRows, StaticBodyPose, identity_pose
 
 #: Triangle form of a heightfield: the ``surface`` an image shows, or the
 #: ``solid`` a ray intersects, closed with a skirt and its base.
@@ -39,6 +49,63 @@ def body_aliases(model: Any) -> list[str]:
         aliases.append(alias)
         occupied.add(alias)
     return aliases
+
+
+def requested_body_names(
+    model: Any, body_names: Sequence[str] | None, *, subject: str
+) -> tuple[str, ...]:
+    """Return the public body aliases one projection selects, in request order.
+
+    ``None`` selects every body in model order. A selection must be a
+    non-empty, duplicate-free sequence of known public aliases.
+    """
+    return select_body_names(body_aliases(model), body_names, subject=subject)
+
+
+def body_pose_rows(
+    model: Any,
+    body_names: Sequence[str] | None,
+    *,
+    tracked_names: Sequence[str],
+    variants: bool,
+) -> BodyPoseRows:
+    """Resolve a public body axis into rows physics poses and rows that never move.
+
+    A tracked body is a runtime row. The world body, and any body with no
+    jointed or mocap body at or above it, keeps its authored world pose and is
+    a constant row: physics cannot move it, so no runtime publication is
+    spent on it. Under fixed variants such a body may sit at a different
+    offset per environment, so an untracked static body fails closed there.
+    A body that physics poses but the backend does not track fails closed with
+    the fix, because a pose plane must never publish a stale pose.
+    """
+    requested = requested_body_names(model, body_names, subject="body pose")
+    tracked = set(tracked_names)
+    native_of = {alias: index for index, alias in enumerate(body_aliases(model))}
+    tree = BodyTree(model)
+    static: list[StaticBodyPose] = []
+    for name in requested:
+        if name in tracked:
+            continue
+        native = native_of[name]
+        if native == 0:
+            static.append(identity_pose(name))
+        elif tree.nearest_mover(native) >= 0:
+            raise NotImplementedError(
+                f"body pose axis requests {name!r}, which physics poses but this backend does "
+                "not track; construct the backend with body_state_required=True and include "
+                "every posed body in tracked_body_names, or give an unnamed body a name"
+            )
+        elif variants:
+            raise NotImplementedError(
+                f"body pose axis requests static body {name!r}, which this backend does not "
+                "track; under fixed variants its offset can differ per environment, so include "
+                "it in tracked_body_names"
+            )
+        else:
+            pos, quat = tree.transform(native, 0)
+            static.append(StaticBodyPose(body_name=name, pos=pos, quat=quat))
+    return BodyPoseRows(body_names=requested, static_poses=tuple(static))
 
 
 def named_index(model: Any, kind: str, name: str) -> int:
@@ -71,11 +138,17 @@ def _require_asset(model: Any, geom_id: int, native_type: int) -> NoReturn:
 
 
 def geom_tags(model: Any, geom_ids: Sequence[int] | np.ndarray) -> tuple[tuple[str, ...], ...]:
-    """Return the opaque geom-group tag of each selected geom."""
+    """Return the source-qualified group tag of each selected geom.
+
+    A model may spell its own tag through ``geom_tag(index)``; otherwise the
+    tag is the MuJoCo geom group.
+    """
+    ids = np.asarray(geom_ids, dtype=np.intp)
+    tag_of = getattr(model, "geom_tag", None)
+    if tag_of is not None:
+        return tuple((str(tag_of(int(geom_id))),) for geom_id in ids)
     groups = np.asarray(model.geom_group, dtype=np.intp)
-    return tuple(
-        (f"mujoco:geom_group:{int(groups[int(geom_id)])}",) for geom_id in np.asarray(geom_ids)
-    )
+    return tuple((f"mujoco:geom_group:{int(groups[int(geom_id)])}",) for geom_id in ids)
 
 
 @dataclass(frozen=True)
@@ -130,9 +203,14 @@ def geom_table(model: Any, geom_ids: Sequence[int] | np.ndarray) -> GeomTable:
 
 
 def mesh_asset_id(model: Any, kind: str, data_id: int) -> str:
-    """Return the stable public identity of one mesh or heightfield asset."""
+    """Return the stable public identity of one mesh or heightfield asset.
+
+    The identity is qualified by the model's ``asset_source``, which is
+    ``mujoco`` unless the model names its own engine.
+    """
     name = model.mesh(data_id).name if kind == "mesh" else model.hfield(data_id).name
-    return f"mujoco:{kind}:{name if name else data_id}"
+    source = getattr(model, "asset_source", "mujoco")
+    return f"{source}:{kind}:{name if name else data_id}"
 
 
 def positive_area_faces(points: np.ndarray, triangles: np.ndarray) -> np.ndarray:
@@ -151,11 +229,8 @@ def hfield_triangles(
 
     The surface is the top grid with faces wound upward. ``solid`` closes it
     into the solid ``mj_ray`` intersects: a skirt down to the base plane along
-    the boundary and, for a heightfield with a base depth, the base box. The
-    closed-solid strategy is adapted from MuJoCo-LiDAR's MIT-licensed heightfield
-    mesh builder; see NOTICE for attribution.
+    the boundary and, for a heightfield with a base depth, the base box.
     """
-
     nrow = int(model.hfield_nrow[hfield_id])
     ncol = int(model.hfield_ncol[hfield_id])
     address = int(model.hfield_adr[hfield_id])
@@ -167,103 +242,13 @@ def hfield_triangles(
     )
     x = np.linspace(-half_x, half_x, ncol, dtype=np.float32)
     y = np.linspace(-half_y, half_y, nrow, dtype=np.float32)
-    grid_x, grid_y = np.meshgrid(x, y)
     surface_z = (heights * elevation_scale).astype(np.float32)
-    points = np.stack((grid_x, grid_y, surface_z), axis=-1).reshape(-1, 3)
-
-    cells = np.arange((nrow - 1) * (ncol - 1), dtype=np.int64).reshape(nrow - 1, ncol - 1)
-    row = cells // (ncol - 1)
-    column = cells % (ncol - 1)
-    lower_left = row * ncol + column
-    lower_right = lower_left + 1
-    upper_left = lower_left + ncol
-    upper_right = upper_left + 1
-    # Both faces wind counter-clockwise seen from above, so their normal is +z.
-    triangles = np.stack(
-        (
-            np.stack((lower_left, lower_right, upper_right), axis=-1),
-            np.stack((lower_left, upper_right, upper_left), axis=-1),
-        ),
-        axis=2,
-    ).reshape(-1, 3)
-
+    points, triangles = heightfield_surface(x, y, surface_z)
     if not solid:
         return points, triangles
-
-    additional_points: list[tuple[float, float, float]] = []
-    additional_triangles: list[tuple[int, int, int]] = []
-
-    def add_vertex(x_value: float, y_value: float, z_value: float) -> int:
-        additional_points.append((x_value, y_value, z_value))
-        return len(points) + len(additional_points) - 1
-
-    boundary_edges: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
-    for column_index in range(ncol - 1):
-        boundary_edges.extend(
-            (
-                (
-                    (float(x[column_index]), -half_y, float(surface_z[0, column_index])),
-                    (float(x[column_index + 1]), -half_y, float(surface_z[0, column_index + 1])),
-                ),
-                (
-                    (float(x[column_index]), half_y, float(surface_z[-1, column_index])),
-                    (float(x[column_index + 1]), half_y, float(surface_z[-1, column_index + 1])),
-                ),
-            )
-        )
-    for row_index in range(nrow - 1):
-        boundary_edges.extend(
-            (
-                (
-                    (-half_x, float(y[row_index]), float(surface_z[row_index, 0])),
-                    (-half_x, float(y[row_index + 1]), float(surface_z[row_index + 1, 0])),
-                ),
-                (
-                    (half_x, float(y[row_index]), float(surface_z[row_index, -1])),
-                    (half_x, float(y[row_index + 1]), float(surface_z[row_index + 1, -1])),
-                ),
-            )
-        )
-    for first, second in boundary_edges:
-        if first[2] == 0.0 and second[2] == 0.0:
-            continue
-        first_top = add_vertex(*first)
-        second_top = add_vertex(*second)
-        first_base = add_vertex(first[0], first[1], 0.0)
-        second_base = add_vertex(second[0], second[1], 0.0)
-        additional_triangles.extend(
-            ((first_base, second_base, second_top), (first_base, second_top, first_top))
-        )
-
-    if base_depth > 0.0:
-        corners = ((-half_x, -half_y), (half_x, -half_y), (half_x, half_y), (-half_x, half_y))
-        top_ring = [add_vertex(x_value, y_value, 0.0) for x_value, y_value in corners]
-        bottom_ring = [add_vertex(x_value, y_value, -base_depth) for x_value, y_value in corners]
-        top0, top1, top2, top3 = top_ring
-        bottom0, bottom1, bottom2, bottom3 = bottom_ring
-        additional_triangles.extend(
-            (
-                (top0, top1, top2),
-                (top0, top2, top3),
-                (bottom0, bottom2, bottom1),
-                (bottom0, bottom3, bottom2),
-                (bottom0, bottom1, top1),
-                (bottom0, top1, top0),
-                (bottom1, bottom2, top2),
-                (bottom1, top2, top1),
-                (bottom2, bottom3, top3),
-                (bottom2, top3, top2),
-                (bottom3, bottom0, top0),
-                (bottom3, top0, top3),
-            )
-        )
-
-    if additional_points:
-        points = np.concatenate((points, np.asarray(additional_points, dtype=np.float32)))
-        triangles = np.concatenate(
-            (triangles, np.asarray(additional_triangles, dtype=np.int64))
-        )
-    return points, triangles
+    return close_heightfield_solid(
+        points, triangles, x=x, y=y, surface_z=surface_z, base_depth=base_depth
+    )
 
 
 def mesh_assets(
@@ -290,9 +275,7 @@ def mesh_assets(
         asset_id = mesh_asset_id(model, asset_kind, data_id)
         if asset_id not in asset_indices:
             if is_heightfield:
-                points, triangles = hfield_triangles(
-                    model, data_id, solid=heightfields == "solid"
-                )
+                points, triangles = hfield_triangles(model, data_id, solid=heightfields == "solid")
             else:
                 extracted = geom_mesh(model, geom_id)
                 if extracted is None:
@@ -302,9 +285,7 @@ def mesh_assets(
             triangles = positive_area_faces(points, triangles)
             asset_indices[asset_id] = len(meshes)
             meshes.append(
-                MeshDescription(
-                    asset_id=asset_id, points=points, indices=triangles.reshape(-1)
-                )
+                MeshDescription(asset_id=asset_id, points=points, indices=triangles.reshape(-1))
             )
         geom_mesh_ids[index] = asset_indices[asset_id]
     return tuple(meshes), geom_mesh_ids
@@ -351,6 +332,7 @@ __all__ = [
     "GeomTable",
     "HeightfieldShape",
     "body_aliases",
+    "body_pose_rows",
     "geom_alias",
     "geom_table",
     "geom_tags",
@@ -359,4 +341,5 @@ __all__ = [
     "mesh_assets",
     "named_index",
     "positive_area_faces",
+    "requested_body_names",
 ]

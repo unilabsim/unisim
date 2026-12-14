@@ -22,6 +22,7 @@ from .mujoco_projection import (
     geom_tags,
     mesh_assets,
     named_index,
+    requested_body_names,
 )
 
 
@@ -51,25 +52,11 @@ def _selected_mujoco_axes(
 ) -> tuple[tuple[str, ...], np.ndarray, np.ndarray, np.ndarray]:
     """Resolve public body aliases, native IDs, and the retained collision geom order."""
 
-    aliases = body_aliases(model)
-    alias_to_native = {alias: index for index, alias in enumerate(aliases)}
+    selected_names = requested_body_names(model, body_names, subject="ray")
     if body_names is None:
-        selected_names = tuple(aliases)
         selected_ids = np.arange(model.nbody, dtype=np.intp)
     else:
-        if isinstance(body_names, (str, bytes)) or not isinstance(body_names, Sequence):
-            raise TypeError("ray body_names must be a sequence of strings or None")
-        requested = tuple(body_names)
-        if not requested:
-            raise ValueError("ray body_names cannot be empty")
-        if any(not isinstance(name, str) or not name for name in requested):
-            raise TypeError("ray body_names must contain non-empty strings")
-        if len(set(requested)) != len(requested):
-            raise ValueError(f"ray body_names must be unique: {requested}")
-        unknown = [name for name in requested if name not in alias_to_native]
-        if unknown:
-            raise KeyError(f"ray body_names are missing from the scene: {unknown}")
-        selected_names = requested
+        alias_to_native = {alias: index for index, alias in enumerate(body_aliases(model))}
         selected_ids = np.asarray([alias_to_native[name] for name in selected_names], dtype=np.intp)
 
     native_to_selected = np.full(model.nbody, -1, dtype=np.intp)

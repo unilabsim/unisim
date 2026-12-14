@@ -24,7 +24,14 @@ from .capabilities.validation import (
     validate_semantic_requirements,
 )
 from .errors import BackendError, OptionalDependencyError
-from .manifest import REFERENCE_PLUGIN, PluginSpec, adapter_spec
+from .manifest import (
+    PERCEPTION_CONTRACT_VERSION,
+    PERCEPTION_CONTRACT_VERSION_ATTRIBUTE,
+    REFERENCE_PLUGIN,
+    PluginSpec,
+    adapter_spec,
+    plugin_blocker,
+)
 from .perception.batch_render import BatchRenderer, batch_renderer_spec
 from .perception.fake_ray import FakeRayCaster
 from .perception.fake_render import FakeBatchRenderer
@@ -200,9 +207,7 @@ def _create_backend(
     newton_njmax = kwargs.pop("newton_njmax", None)
     newton_capacity_check_steps = kwargs.pop("newton_capacity_check_steps", 1)
     newton_use_cuda_graph = kwargs.pop("newton_use_cuda_graph", False)
-    newton_deferred_contact_publication = kwargs.pop(
-        "newton_deferred_contact_publication", False
-    )
+    newton_deferred_contact_publication = kwargs.pop("newton_deferred_contact_publication", False)
     superdex_num_workers = kwargs.pop("superdex_num_workers", 0)
     superdex_execution_mode = kwargs.pop("superdex_execution_mode", "batch")
     superdex_effort_limits = kwargs.pop("superdex_effort_limits", None)
@@ -553,6 +558,31 @@ def plugin_signature(family: PluginFamily[Any]) -> str:
     return f"{', '.join(f'{name}=...' for name in family.fixed_shape)}, **kwargs"
 
 
+def _check_perception_contract(module: Any, spec: PluginSpec, kind: str) -> None:
+    """Fail closed on a plugin built against another perception contract version.
+
+    A plugin package that declares no version is accepted with a
+    ``DeprecationWarning``; UniSim 3.0 requires the declaration.
+    """
+    declared = getattr(module, PERCEPTION_CONTRACT_VERSION_ATTRIBUTE, None)
+    if declared is None:
+        warnings.warn(
+            f"{kind} package '{spec.package}' does not declare "
+            f"{PERCEPTION_CONTRACT_VERSION_ATTRIBUTE}; UniSim 3.0 will require it to declare "
+            "the perception contract version it was built against",
+            DeprecationWarning,
+            stacklevel=4,
+        )
+        return
+    if type(declared) is not int or declared != PERCEPTION_CONTRACT_VERSION:
+        raise BackendError(
+            f"{kind} package '{spec.package}' declares {PERCEPTION_CONTRACT_VERSION_ATTRIBUTE} "
+            f"= {declared!r}, but this UniSim serves perception contract version "
+            f"{PERCEPTION_CONTRACT_VERSION}; install matching versions of the plugin and "
+            "unisim-core"
+        )
+
+
 def create_plugin(
     family: PluginFamily[T], plugin_type: str, shape: dict[str, Any], kwargs: dict[str, Any]
 ) -> T:
@@ -574,11 +604,10 @@ def create_plugin(
         spec = family.lookup(plugin_type)
     except KeyError:
         raise ValueError(f"unknown UniSim {family.kind}: {plugin_type!r}") from None
-    if spec.status != "available":
-        raise BackendError(
-            f"{family.kind} '{plugin_type}' is declared with status {spec.status!r}; "
-            "its plugin package is not released and it cannot be created"
-        )
+    blocker = plugin_blocker(spec, kind=family.kind)
+    if blocker is not None:
+        error_type = BackendError if spec.status != "available" else OptionalDependencyError
+        raise error_type(blocker)
     try:
         module = importlib.import_module(spec.package)
     except ImportError as error:
@@ -586,6 +615,7 @@ def create_plugin(
             f"{family.kind} '{plugin_type}' requires the optional package "
             f"'{spec.package}', which is not installed; install it to use this {family.kind}"
         ) from error
+    _check_perception_contract(module, spec, family.kind)
     plugin_factory: Callable[..., T] | None = getattr(module, family.entry_point, None)
     if not callable(plugin_factory):
         raise OptionalDependencyError(

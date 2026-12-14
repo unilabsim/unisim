@@ -15,7 +15,7 @@ pytest.importorskip("mujoco")
 
 from tests.adapters.motrix.test_portable_batch_parity import _fixed_variant_scene
 from tests.adapters.motrix.test_portable_entities import _scene
-from unisim import MotrixBackend
+from unisim import MotrixBackend, SupportLevel, UnsupportedCapabilityError
 from unisim.backend.base import (
     TensorDataPlane,
     TensorExecution,
@@ -29,6 +29,7 @@ from unisim.dr.types import (
     ModelSourceDescriptor,
     TensorResetRandomizationPayload,
 )
+from unisim.perception import GeomType, require_perception_support
 from unisim.scene import SceneCfg, TerrainSceneCfg
 from unisim.scene.entities import EntityInitialState, SceneEntitySpec
 from unisim.terrain.generator import (
@@ -130,8 +131,8 @@ def _flat_terrain() -> SubTerrainCfg:
     return FlatTerrain()
 
 
-def test_ray_scene_projection_fails_closed_on_runtime_only_geometry(tmp_path: Path) -> None:
-    """Generated hfields exist only in the native model, so do not project a partial source."""
+def test_ray_projection_reads_generated_terrain_from_the_native_scene(tmp_path: Path) -> None:
+    """Generated terrain exists only in the compiled model, which the projection reads."""
     model_path = tmp_path / "terrain-model.xml"
     model_path.write_text(MODEL, encoding="utf-8")
     scene = SceneCfg(
@@ -147,37 +148,78 @@ def test_ray_scene_projection_fails_closed_on_runtime_only_geometry(tmp_path: Pa
     backend = MotrixBackend(scene, num_envs=1, sim_dt=0.002)
     try:
         assert backend._model.num_geoms == 3
-        with pytest.raises(NotImplementedError, match="generated hfield terrain"):
+        capabilities = backend.get_perception_capabilities()
+        assert capabilities.get("perception.ray_collision").support is SupportLevel.EXACT
+        assert (
+            capabilities.get("perception.ray_collision.heightfield").support is SupportLevel.EXACT
+        )
+        # A heightfield is a mesh asset, which only the collision projection carries.
+        with pytest.raises(NotImplementedError, match="heightfield is a mesh asset"):
             backend.get_ray_scene_description()
-        with pytest.raises(NotImplementedError, match="generated hfield terrain"):
-            backend.get_ray_collision_description()
+        collision = backend.get_ray_collision_description()
+        assert collision.scene.body_names == ("world", "base", "link")
+        assert collision.geom_names == ("floor", "base_geom", "link_geom")
+        assert collision.scene.geom_types == (GeomType.MESH, GeomType.SPHERE, GeomType.SPHERE)
+        np.testing.assert_array_equal(collision.geom_mesh_ids, [0, -1, -1])
+        assert collision.geom_tags == (
+            ("motrix:collision_group:4294967295",),
+            ("motrix:collision_group:1",),
+            ("motrix:collision_group:1",),
+        )
+        (terrain,) = collision.meshes
+        assert terrain.asset_id.startswith("motrix:hfield:")
+        compiled = backend._model.get_hfield(0)
+        heights = np.asarray(compiled.height_matrix)
+        bound = np.asarray(compiled.bound, dtype=np.float64)
+        top = terrain.points[: heights.size]
+        np.testing.assert_allclose(top[:, 2].reshape(heights.shape), heights, atol=1e-7)
+        np.testing.assert_allclose([top[:, 0].min(), top[:, 0].max()], bound[[0, 3]], atol=1e-7)
+        np.testing.assert_allclose([top[:, 1].min(), top[:, 1].max()], bound[[1, 4]], atol=1e-7)
+        # The solid closes at the engine's own base, not at a re-parsed source depth.
+        np.testing.assert_allclose(terrain.points[:, 2].min(), bound[2])
     finally:
         backend.close()
 
 
-def test_ray_collision_projection_fails_closed_on_source_hfield(
-    backend: MotrixBackend, tmp_path: Path
-) -> None:
-    """Motrix hfield normalization differs from MuJoCo; do not project a mismatch."""
-
+def test_ray_projection_reads_source_heightfield_as_motrix_compiled_it(tmp_path: Path) -> None:
+    """Motrix renormalizes and flips heightfield rows; the compiled heights are the world."""
     model_path = tmp_path / "source-hfield.xml"
     model_path.write_text(
         """<mujoco model='source-hfield'>
           <asset>
-            <hfield name='terrain' nrow='2' ncol='2' size='1 1 0.1 0.2'/>
+            <hfield name='terrain' nrow='3' ncol='4' size='2 1 0.5 0.2'
+                    elevation='0 0.1 0.2 0.3 0.4 0.5 0.6 0.2 0.4 0.1 0.3 0.5'/>
           </asset>
           <worldbody>
-            <geom type='hfield' hfield='terrain'/>
+            <geom name='terrain' type='hfield' hfield='terrain'/>
+            <body name='base' pos='0 0 1'>
+              <freejoint name='root'/>
+              <inertial pos='0 0 0' mass='1' diaginertia='.2 .2 .2'/>
+              <geom name='base_geom' type='sphere' size='.08'/>
+            </body>
           </worldbody>
         </mujoco>""",
         encoding="utf-8",
     )
-    backend._scene_model_file = str(model_path)
-    with pytest.raises(NotImplementedError, match="primitives only"):
-        backend.get_ray_collision_description()
+    backend = MotrixBackend(SceneCfg(str(model_path)), num_envs=1, sim_dt=0.002)
+    try:
+        compiled = backend._model.get_hfield(0)
+        heights = np.asarray(compiled.height_matrix)
+        collision = backend.get_ray_collision_description()
+        (terrain,) = collision.meshes
+        top = terrain.points[: heights.size]
+        np.testing.assert_allclose(top[:, 2].reshape(heights.shape), heights, atol=1e-7)
+        assert np.ptp(heights) > 0.1
+        np.testing.assert_array_equal(collision.geom_mesh_ids, [0, -1])
+        np.testing.assert_array_equal(collision.body_parent_ids, [-1, 0])
+    finally:
+        backend.close()
 
 
-def test_ray_collision_projection_fails_closed_on_source_mesh(tmp_path: Path) -> None:
+def test_ray_projection_fails_closed_on_mesh_the_native_model_cannot_expose(
+    tmp_path: Path,
+) -> None:
+    """A collision mesh fails both projections and is declared before any call."""
     model_path = tmp_path / "source-mesh.xml"
     model_path.write_text(
         """<mujoco model='source-mesh'>
@@ -198,8 +240,21 @@ def test_ray_collision_projection_fails_closed_on_source_mesh(tmp_path: Path) ->
     )
     backend = MotrixBackend(SceneCfg(str(model_path)), num_envs=1, sim_dt=0.002)
     try:
-        with pytest.raises(NotImplementedError, match="primitives only"):
-            backend.get_ray_collision_description()
+        for project in (
+            backend.get_ray_collision_description,
+            backend.get_ray_scene_description,
+        ):
+            with pytest.raises(NotImplementedError, match="no mesh vertex or face introspection"):
+                project()
+        capabilities = backend.get_perception_capabilities()
+        for feature in ("perception.ray_scene", "perception.ray_collision"):
+            declaration = capabilities.get(feature)
+            assert declaration.support is SupportLevel.UNSUPPORTED
+            assert "mesh" in declaration.reason
+        with pytest.raises(UnsupportedCapabilityError, match="ray_collision"):
+            require_perception_support(capabilities, "ray_collision", "body_pose")
+        # The pose plane does not read geometry and stays served.
+        assert backend.bind_body_pose().body_names == ("world", "base")
     finally:
         backend.close()
 
@@ -988,9 +1043,7 @@ def test_fixed_variant_tensor_lifecycle_publishes_canonical_rows(tmp_path: Path)
         passive_geom = layout.get_geom_ids(("passive/base_geom",))[0]
         variant_sizes = backend._portable_variant_geom_sizes
         assert variant_sizes is not None
-        np.testing.assert_allclose(
-            variant_sizes[:, passive_geom, 0], [0.06, 0.12], rtol=2e-7
-        )
+        np.testing.assert_allclose(variant_sizes[:, passive_geom, 0], [0.06, 0.12], rtol=2e-7)
 
         sensor_name = "track_pos_b_passive/base"
         direct_state = backend.get_state_views(device="cpu")
@@ -1047,9 +1100,7 @@ def test_fixed_variant_tensor_lifecycle_publishes_canonical_rows(tmp_path: Path)
             after[sensor_name][selected_rows],
             backend.get_sensor_view(sensor_name, device="cpu")[selected_rows],
         )
-        expected_poses = backend._host_get_body_state_w(
-            backend.get_body_ids(("passive/base",))
-        )
+        expected_poses = backend._host_get_body_state_w(backend.get_body_ids(("passive/base",)))
         assert after_poses.pos_w is not None
         torch.testing.assert_close(
             after_poses.pos_w[selected_rows],
@@ -1059,14 +1110,10 @@ def test_fixed_variant_tensor_lifecycle_publishes_canonical_rows(tmp_path: Path)
             torch.testing.assert_close(after[name][untouched], before[name][untouched])
         assert after_poses.pos_w is not None
         assert before_poses.pos_w is not None
-        torch.testing.assert_close(
-            after_poses.pos_w[untouched], before_poses.pos_w[untouched]
-        )
+        torch.testing.assert_close(after_poses.pos_w[untouched], before_poses.pos_w[untouched])
         assert after_poses.quat_w is not None
         assert before_poses.quat_w is not None
-        torch.testing.assert_close(
-            after_poses.quat_w[untouched], before_poses.quat_w[untouched]
-        )
+        torch.testing.assert_close(after_poses.quat_w[untouched], before_poses.quat_w[untouched])
 
         baseline_mass = torch.from_numpy(
             np.array(backend.get_reset_term_default("body_mass"), dtype=np.float32, copy=True)
@@ -1122,9 +1169,7 @@ def test_fixed_variant_tensor_step_matches_independent_runtimes(tmp_path: Path) 
                     add_body_sensors=True,
                 )
             )
-        controls = torch.asarray(
-            [[0.31], [-0.12], [0.27], [0.44]], dtype=torch.float32
-        )
+        controls = torch.asarray([[0.31], [-0.12], [0.27], [0.44]], dtype=torch.float32)
         batch.step_tensor(controls, nsteps=3)
         for row, single in enumerate(singles):
             single.step_tensor(controls[row : row + 1], nsteps=3)
@@ -1146,9 +1191,7 @@ def test_fixed_variant_tensor_step_matches_independent_runtimes(tmp_path: Path) 
                 rtol=2e-6,
                 atol=2e-6,
             )
-        np.testing.assert_array_equal(
-            batch._portable_current_controls(), controls.numpy()
-        )
+        np.testing.assert_array_equal(batch._portable_current_controls(), controls.numpy())
     finally:
         for single in singles:
             single.close()
@@ -1386,5 +1429,12 @@ def test_packed_body_pose_request_fails_closed(backend: MotrixBackend) -> None:
         TensorIOSpec(**{**valid, "body_fields": ()})
     with pytest.raises(ValueError, match="only body fields pos_w and quat_w"):
         TensorIOSpec(**{**valid, "body_fields": ("lin_vel_w",)})
-    with pytest.raises(KeyError, match="missing from the tracked namespace"):
+    with pytest.raises(KeyError, match="missing from the scene"):
         backend.bind_host_bridge_io(TensorIOSpec(**{**valid, "body_names": ("missing",)}))
+    # The world body is a constant row of the pose block, not a tracked body.
+    plan = backend.bind_host_bridge_io(TensorIOSpec(**{**valid, "body_names": ("world", "base")}))
+    plan.read_state_sensors()
+    views = plan.get_body_pose_views()
+    np.testing.assert_array_equal(views.pos_w[:, 0].detach().numpy(), 0.0)
+    np.testing.assert_array_equal(views.quat_w[:, 0].detach().numpy(), [[1.0, 0.0, 0.0, 0.0]] * 3)
+    plan.close()
