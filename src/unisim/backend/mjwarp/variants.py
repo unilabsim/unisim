@@ -707,25 +707,40 @@ def _ensure_mesh_hulls(canonical_spec: Any, canonical: Any, mesh_ids: np.ndarray
     if not missing.size:
         return canonical
 
-    # CONVEX makes the compiler generate the same collision hull as a
-    # collision-enabled holder geom, including for an otherwise unreferenced
-    # mesh. Restore every unrelated array because this temporary asset mode can
-    # also change mesh-derived body inertia.
+    # CONVEX allocates collision-hull buffers for otherwise unreferenced meshes
+    # without changing the public model layout, but rotates mesh data into its
+    # own inertia frame. Build the retained hulls separately with collision
+    # holders and each mesh's declared inertia, then restore every non-hull array.
     hull_spec = canonical_spec.copy()
+    mesh_inertia_spec = canonical_spec.copy()
+    holder = mesh_inertia_spec.worldbody.add_body()
     for mesh_id in missing:
-        hull_spec.meshes[int(mesh_id)].inertia = mujoco.mjtMeshInertia.mjMESH_INERTIA_CONVEX
+        mesh_id = int(mesh_id)
+        hull_spec.meshes[mesh_id].inertia = mujoco.mjtMeshInertia.mjMESH_INERTIA_CONVEX
+        holder.add_geom(
+            type=mujoco.mjtGeom.mjGEOM_MESH,
+            meshname=mesh_inertia_spec.meshes[mesh_id].name,
+            contype=1,
+            conaffinity=1,
+        )
     hull_model = hull_spec.compile()
+    mesh_inertia_model = mesh_inertia_spec.compile()
     if (
         int(hull_model.nmesh) != int(canonical.nmesh)
         or int(hull_model.ngeom) != int(canonical.ngeom)
         or not np.array_equal(hull_model.mesh_vertadr, canonical.mesh_vertadr)
+        or int(mesh_inertia_model.nmesh) != int(canonical.nmesh)
+        or not np.array_equal(mesh_inertia_model.mesh_vertadr, canonical.mesh_vertadr)
     ):
         raise RuntimeError("temporary mesh-hull compilation changed the canonical asset layout")
 
     for name in dir(canonical):
-        if name.startswith(("_", "mesh_graph", "mesh_poly")):
+        if name.startswith("_"):
             continue
-        values = getattr(canonical, name)
+        source = (
+            mesh_inertia_model if name.startswith(("mesh_graph", "mesh_poly")) else canonical
+        )
+        values = getattr(source, name)
         if not isinstance(values, np.ndarray):
             continue
         target = getattr(hull_model, name)
@@ -743,7 +758,7 @@ def _ensure_mesh_hulls(canonical_spec: Any, canonical: Any, mesh_ids: np.ndarray
     if invalid.size:
         raise ValueError(
             "MuJoCo did not build convex-hull data for pooled meshes "
-            f"{invalid.tolist()} in CONVEX inertia mode"
+            f"{invalid.tolist()} in their declared inertia modes"
         )
     return hull_model
 

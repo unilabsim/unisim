@@ -73,6 +73,8 @@ Equivalent raw commands are `uv sync --locked --extra mujoco`, `uv run ruff chec
 
 `make test-no-sync` (or `uv run --no-sync pytest -q`) is useful after changing an external runtime while preserving the active environment.  Do not put engine installation or downloads in the base test path.
 
+By default, create worktrees under `.wt/` inside the repository directory (for example `unisim/.wt/<name>`), not in a sibling directory.  `.wt/` is git-ignored.
+
 ## Testing and style
 
 - `pytest` is configured to collect from `tests/`; engine-specific numerical tests use `pytest.importorskip`.  The adapter-manifest tests resolve the MuJoCo public class, so the normal `make sync` MuJoCo extra is required for the complete suite.
