@@ -1262,9 +1262,19 @@ class MotrixBackend(SimBackend):
         self._sensor_categories: dict[str, str] = dict(scene_context.sensor_categories or {})
         if not portable_mode:
             self._frame_quat_sensor_names = frozenset(scene_context.frame_quat_sensor_names)
-        self._body_id_to_name = {  # type: ignore[assignment]
-            link.index: link.name for link in self._model.links if link.name
+        # Public names of the native links: a named link keeps its name and an
+        # unnamed one takes the alias the MuJoCo-family projections give it,
+        # so the pose plane and the ray scene share one body axis for every
+        # scene. A real name wins over the alias of another link.
+        self._link_public_names: tuple[str, ...] = tuple(
+            str(link.name) if link.name else f"body_{int(link.index) + 1}"
+            for link in self._model.links
+        )
+        self._link_index_by_public_name: dict[str, int] = {
+            str(link.name): int(link.index) for link in self._model.links if link.name
         }
+        for name, link in zip(self._link_public_names, self._model.links, strict=True):
+            self._link_index_by_public_name.setdefault(name, int(link.index))
 
         self._model.options.timestep = sim_dt
         if max_iterations is not None:
@@ -3401,7 +3411,9 @@ class MotrixBackend(SimBackend):
             )
         ids: list[int] = []
         for name in names:
-            bid = self._model.get_link_index(name)
+            bid = self._link_index_by_public_name.get(str(name))
+            if bid is None:
+                bid = self._model.get_link_index(name)
             if bid is None or bid < 0:
                 raise ValueError(f"Body '{name}' not found in Motrix model")
             ids.append(int(bid))
@@ -3853,18 +3865,17 @@ class MotrixBackend(SimBackend):
     def _pose_body_names(self) -> tuple[str, ...]:
         """Return every public body the pose plane publishes at runtime, in public order.
 
-        Protected protocol of the pose plane and of the host-bridge plans:
-        the Motrix links, spelled as public body names.
+        Protected protocol of the pose plane and of the host-bridge plans: the
+        Motrix links, spelled as public body names, one per link in
+        link-index order.
         """
-        if not self._portable_mode and self._body_id_to_name:
-            return tuple(str(name) for name in self._body_id_to_name.values())
-        if self._portable_mode:
-            layout = self.get_scene_layout()
-            namespaces: list[str] = []
-            for entity in layout.entities:
-                namespaces.extend(f"{entity.name}/{body_name}" for body_name in entity.body_names)
-            return tuple(namespaces)
-        return tuple(link.name for link in self._model.links)
+        if not self._portable_mode:
+            return self._link_public_names
+        layout = self.get_scene_layout()
+        namespaces: list[str] = []
+        for entity in layout.entities:
+            namespaces.extend(f"{entity.name}/{body_name}" for body_name in entity.body_names)
+        return tuple(namespaces)
 
     def _body_pose_rows(self, body_names: Sequence[str] | None) -> BodyPoseRows:
         """Resolve the pose axis into Motrix links and the constant world row.

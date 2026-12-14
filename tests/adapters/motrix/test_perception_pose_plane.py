@@ -26,6 +26,7 @@ from unisim.perception import (  # noqa: E402
     CONTRACT_BODIES,
     CONTRACT_QPOS,
     CONTRACT_SCENE_XML,
+    PerceptionStack,
     contract_pose,
     require_perception_support,
 )
@@ -112,6 +113,64 @@ def test_pose_plane_publishes_the_contract_bodies(backend: MotrixBackend) -> Non
     for column, name in enumerate(CONTRACT_BODIES):
         np.testing.assert_allclose(positions[:, column], expected[name][0], atol=2e-5)
         np.testing.assert_allclose(quaternions[:, column], expected[name][1], atol=2e-5)
+
+
+def test_an_unnamed_link_takes_its_alias_on_the_shared_body_axis(tmp_path: Path) -> None:
+    """Ray and pose agree on the body axis of every scene, with or without link names."""
+    model_path = tmp_path / "unnamed.xml"
+    model_path.write_text(
+        CONTRACT_SCENE_XML.replace('<body name="table"', "<body"), encoding="utf-8"
+    )
+    backend = MotrixBackend(SceneCfg(str(model_path)), num_envs=COUNT, sim_dt=0.002)
+    try:
+        collision = backend.get_ray_collision_description()
+        # Body 0 is the world and link i is body i + 1: the unnamed table
+        # keeps its position on the axis under the alias of the MuJoCo family.
+        assert collision.scene.body_names == ("world", "body_1", "base")
+        assert backend.get_body_ids(("body_1", "base")).tolist() == [0, 1]
+        source = backend.bind_body_pose(None, device="cpu")
+        try:
+            assert source.body_names == collision.scene.body_names
+        finally:
+            source.close()
+        # The frozen pose and ray answers hold under the alias: the table row is
+        # the authored quarter turn, and the pad is where env 1 slid it.
+        set_qpos, _reset = _state_callables(backend)
+        stack = PerceptionStack(
+            backend,
+            ray_caster=lambda collision: FakeRayCaster(
+                num_envs=COUNT, num_rays=3, collision=collision
+            ),
+            device="cpu",
+        )
+        try:
+            set_qpos(CONTRACT_QPOS)
+            view = stack.publish()
+            expected = contract_pose(CONTRACT_QPOS)
+            for column, name in ((1, "table"), (2, "base")):
+                np.testing.assert_allclose(
+                    view.pos_w.numpy()[:, column], expected[name][0], atol=2e-5
+                )
+                np.testing.assert_allclose(
+                    view.quat_w.numpy()[:, column], expected[name][1], atol=2e-5
+                )
+            result = stack.ray_caster.trace_tensor(
+                torch.tensor(
+                    [[[0.5, 0.0, 3.0], [-3.0, 3.0, 3.0], [-0.35, 0.0, 3.0]]] * COUNT,
+                    dtype=torch.float32,
+                ),
+                torch.tensor([[[0.0, 0.0, -1.0]] * 3] * COUNT, dtype=torch.float32),
+                6.0,
+            )
+        finally:
+            stack.close()
+        np.testing.assert_allclose(
+            result.distance.numpy(),
+            [[2.48, 3.0, 3.0], [2.48, 3.0, 2.65], [2.48, 3.0, 3.0], [2.48, 3.0, 3.0]],
+            atol=2e-4,
+        )
+    finally:
+        backend.close()
 
 
 def test_capabilities_declare_the_motrix_gaps_before_any_call(backend: MotrixBackend) -> None:

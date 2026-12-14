@@ -157,7 +157,7 @@ def unsupported_geometry_reason(scene_model: Any) -> str | None:
     details = "; ".join(
         f"geom {label} ({shape}): {_unsupported_reason(shape)}" for label, shape in unsupported
     )
-    return f"{UNSUPPORTED_GEOMETRY}: {details}"
+    return f"{UNSUPPORTED_GEOMETRY} {details}"
 
 
 def motrix_geometry_limits(scene_model: Any) -> dict[str, str]:
