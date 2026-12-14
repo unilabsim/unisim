@@ -329,6 +329,43 @@ def test_joint_variant_install_survives_set_const_on_cuda(tmp_path: Path) -> Non
     )
 
 
+@pytest.mark.parametrize("num_envs", [1, 2, 3])
+def test_dataid_installation_preserves_missing_mesh_batch_specialization(
+    monkeypatch: pytest.MonkeyPatch, num_envs: int
+) -> None:
+    monkeypatch.setattr(_variants, "VARIANT_FIELDS", ())
+    dataids = np.asarray([[0, -1, 0]], dtype=np.int32)
+    matids = np.asarray([[0, -1, -1]], dtype=np.int32)
+    realization = FixedVariantRealization(
+        canonical_model=SimpleNamespace(ngeom=3),
+        source_indices=(0,),
+        fields={},
+        geom_dataid=dataids,
+        geom_matid=matids,
+        playback_model_files=("variant",),
+    )
+    device_model = SimpleNamespace(
+        geom_dataid=warp.array(np.zeros((1, 3), dtype=np.int32), device="cpu"),
+        geom_matid=warp.array(np.zeros((1, 3), dtype=np.int32), device="cpu"),
+    )
+
+    install_fixed_variant_fields(
+        warp, device_model, realization, np.zeros(num_envs, dtype=np.int32)
+    )
+
+    expected_dataid_rows = max(num_envs, 2)
+    assert device_model.geom_dataid.shape == (expected_dataid_rows, 3)
+    assert device_model.geom_dataid.is_contiguous
+    assert device_model.geom_dataid.strides == (3 * np.int32().itemsize, np.int32().itemsize)
+    np.testing.assert_array_equal(
+        device_model.geom_dataid.numpy(), np.repeat(dataids, expected_dataid_rows, axis=0)
+    )
+    assert device_model.geom_matid.shape == (num_envs, 3)
+    np.testing.assert_array_equal(
+        device_model.geom_matid.numpy(), np.repeat(matids, num_envs, axis=0)
+    )
+
+
 def test_every_derived_refresh_restores_fixed_variant_invweight() -> None:
     expected = np.asarray([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
     expected_body = np.asarray([[5.0, 6.0], [7.0, 8.0]], dtype=np.float32)
