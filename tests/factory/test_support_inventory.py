@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from unisim import ADAPTER_SPECS, SupportLevel, get_adapter_capabilities
-from unisim.support import FEATURES
+from unisim.capabilities.inventory import FEATURES
 
 ROOT = Path(__file__).resolve().parents[2]
 

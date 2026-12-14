@@ -79,8 +79,8 @@ from unisim.dr.types import (
     _validate_reset_term,
     validate_tensor_reset_payload,
 )
-from unisim.entities import SceneResetRequest
-from unisim.progress import progress_enabled
+from unisim.scene.entities import SceneResetRequest
+from unisim.utils.progress import progress_enabled
 
 from .dependencies import build_worker_env, resolve_isaacsim_runtime
 from .physx_solver import PHYSX_SOLVER_AUTHORED_FIELDS, PhysxSolverConfig, solver_value_matches
@@ -1263,9 +1263,6 @@ class IsaacSimBackend(MjcfSubprocessBackend):
             for entity in layout.entities
             for body_name, body_id in zip(entity.body_names, entity.body_ids)
         }
-        self._cuda_sensor_spec_names = frozenset(
-            descriptor["name"] for descriptor in sensor_descriptors
-        )
         self._cuda_sensor_aliases = self._cuda_sensor_aliases_from_descriptors(sensor_descriptors)
         return arena
 

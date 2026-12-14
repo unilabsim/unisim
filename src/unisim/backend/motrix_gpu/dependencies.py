@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from importlib import metadata
 from typing import Any
 
-from unisim.optional import OptionalDependencyError
+from unisim.errors import OptionalDependencyError
 
 
 class MotrixGpuDependencyError(OptionalDependencyError):

@@ -33,8 +33,8 @@ from unisim.backend.isaacgym.tensor import (
     torch_from_cuda_pointer,
 )
 from unisim.backend.subprocess_ipc import cuda_ipc, protocol
+from unisim.capabilities.inventory import _assert_tensor_platform_capabilities
 from unisim.dr.types import TensorResetRandomizationPayload
-from unisim.support import _assert_tensor_platform_capabilities
 
 
 def _fake_gpu_backend() -> IsaacGymBackend:

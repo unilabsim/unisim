@@ -7,6 +7,8 @@ from typing import Any
 import numpy as np
 import warp as wp
 
+from unisim.backend.graph_capture import CaptureSafeRelease
+
 
 class MjwarpCapacityError(RuntimeError):
     """Raised when MJWarp reports a solver or collision overflow."""
@@ -92,15 +94,17 @@ class SolverCapacityMonitor:
         self._always = wp.ones(1, dtype=wp.int32, device=data.qpos.device)
         self.overflow = wp.zeros(data.nworld, dtype=wp.int32, device=data.qpos.device)
         self.nacon = wp.zeros(data.nworld, dtype=wp.int32, device=data.qpos.device)
+        self._pinned_storage_owners: list[CaptureSafeRelease] = []
         self._overflow_storage, self._overflow_host = self._pinned(data.overflow)
         self._current_overflow_storage, self._current_overflow_host = self._pinned(data.overflow)
         self._nacon_storage, self._nacon_host = self._pinned(self.nacon)
         self._nefc_storage, self._nefc_host = self._pinned(data.nefc)
         self._total_storage, self._total_host = self._pinned(data.nacon)
 
-    @staticmethod
-    def _pinned(source: Any) -> tuple[Any, np.ndarray]:
+    def _pinned(self, source: Any) -> tuple[Any, np.ndarray]:
+        """Allocate page-locked staging whose release stays out of a capture."""
         storage = wp.empty(source.shape, dtype=source.dtype, device="cpu", pinned=True)
+        self._pinned_storage_owners.append(CaptureSafeRelease(storage))
         return storage, storage.numpy()
 
     @property

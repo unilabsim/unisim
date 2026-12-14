@@ -18,12 +18,12 @@ ray-query 插件契约保持两个 profile，并在边界上保持 backend-priva
 
 ```text
 bind_pose_layout(body_names)
-  → update_pose_tensor(RayPoseTensorView)
+  → update_pose_tensor(PoseTensorView)
   → trace_tensor(...)
   → RayTraceTensorResult
 ```
 
-公开 tensor 类型为 `RayPoseTensorView`、`RayTraceTensorResult`，以及 `RayCasterCapabilities` 的 tensor 字段。Torch 仍是惰性运行时依赖：导入 `unisim` 或 caster 包不得 eager-import Torch、Warp 或引擎 SDK。`MjModel`、`MjData`、`mjwarp.Data`、`SceneData`、原生 model、Warp array、指针、stream 或 event 都不得跨过边界。
+公开 tensor 类型为 `PoseTensorView`、`RayTraceTensorResult`，以及 `RayCasterCapabilities` 的 tensor 字段。Torch 仍是惰性运行时依赖：导入 `unisim` 或 caster 包不得 eager-import Torch、Warp 或引擎 SDK。`MjModel`、`MjData`、`mjwarp.Data`、`SceneData`、原生 model、Warp array、指针、stream 或 event 都不得跨过边界。
 
 Pose source 归调用方所有。调用方传入按 `body_names` 命名的全 batch float32 Torch view：position 形状为 `(E, B, 3)`，单位四元数形状为 `(E, B, 4)`，使用公开 `wxyz` 顺序。完全 contiguous 的存储有效；packed packet 列 view 在最后一维 stride 为 1、且所有 stride 为正、不重叠时同样有效。caster 仅在一次 update 的生命周期内 alias 该存储；它不复制、不重排、不转置、不静默调用 `.contiguous()`、不延长 source 生命周期，也不把该 tensor 保留为下一次 source。bind 阶段一次性解析不可变名称布局。第二次 bind、body 缺失、顺序错误、设备错误、dtype 错误或不支持的存储模式都 fail closed。
 

@@ -7,7 +7,7 @@ import pytest
 
 from tests.contract.test_worker_scene_host import backend
 from unisim.backend.isaacgym.backend import IsaacGymBackend
-from unisim.scene_layout import CompiledSceneLayout, EntityLayout, JointLayout
+from unisim.scene.layout import CompiledSceneLayout, EntityLayout, JointLayout
 
 
 def test_repeated_queries_do_not_walk_layout_or_alias_shared_memory(tmp_path, monkeypatch):

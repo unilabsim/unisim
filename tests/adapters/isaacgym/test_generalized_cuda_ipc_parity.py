@@ -41,13 +41,13 @@ from unisim.backend.isaacgym.tensor import (
 )
 from unisim.backend.subprocess_ipc import cuda_ipc
 from unisim.dr.types import FixedVariantLayout, FixedVariantPlan, ModelSourceDescriptor
-from unisim.entities import (
+from unisim.scene import SceneCfg
+from unisim.scene.entities import (
     EntityInitialState,
     EntityVariantBinding,
     SceneEntitySpec,
 )
-from unisim.scene import SceneCfg
-from unisim.scene_layout import CompiledSceneLayout
+from unisim.scene.layout import CompiledSceneLayout
 
 SIM_DT = 0.001
 CONTROL_SUBSTEPS = 3
@@ -929,7 +929,7 @@ def _control_trajectory(num_envs: int) -> np.ndarray:
 
 
 def test_reference_scene_preserves_synthetic_worker_public_layout(tmp_path: Path) -> None:
-    from unisim.mjcf_compiler import compose_scene
+    from unisim.scene.mjcf_compiler import compose_scene
 
     payload = scene_payload(tmp_path / "worker-assets")
     references = _reference_sources(tmp_path / "reference-assets")

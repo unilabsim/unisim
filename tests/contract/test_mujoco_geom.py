@@ -377,7 +377,7 @@ class NoMujoco(importlib.abc.MetaPathFinder):
         return None
 
 sys.meta_path.insert(0, NoMujoco())
-from unisim.optional import OptionalDependencyError
+from unisim.errors import OptionalDependencyError
 from unisim.visualization.mujoco_geom import geom_mesh
 assert 'mujoco' not in sys.modules
 try:

@@ -6,7 +6,7 @@ import io
 
 import pytest
 
-from unisim.progress import ProgressBar, progress_enabled
+from unisim.utils.progress import ProgressBar, progress_enabled
 
 
 def test_progress_disabled_for_non_tty_stream(monkeypatch: pytest.MonkeyPatch):

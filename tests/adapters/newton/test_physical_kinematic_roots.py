@@ -14,14 +14,14 @@ warp = pytest.importorskip("warp")
 
 from unisim.backend.newton.backend import NewtonBackend
 from unisim.dr.types import ModelSourceDescriptor
-from unisim.entities import (
+from unisim.scene import SceneCfg
+from unisim.scene.entities import (
     EntityInitialState,
     EntityStatePatch,
     SceneEntitySpec,
     SceneResetRequest,
 )
-from unisim.mjcf_compiler import compose_scene
-from unisim.scene import SceneCfg
+from unisim.scene.mjcf_compiler import compose_scene
 
 
 @pytest.fixture(scope="module", autouse=True)

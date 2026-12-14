@@ -15,18 +15,35 @@ import types
 from pathlib import Path
 from unittest.mock import patch
 
-from unisim import get_adapter_capabilities, inspection
+import unisim.capabilities.inspection as inspection
+from unisim import get_adapter_capabilities
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def historical_module(revision: str, filename: str):
+def historical_module(revision: str, filename: str, *moved_to: str):
+    """Load ``src/unisim/<filename>.py`` as it was at ``revision``.
+
+    ``moved_to`` names later locations of the same file, so a baseline taken
+    on either side of a package reorganization resolves.
+    """
+    candidates = (f"src/unisim/{filename}.py", *(f"src/unisim/{other}" for other in moved_to))
+    for path in candidates:
+        if subprocess.run(
+            ["git", "cat-file", "-e", f"{revision}:{path}"], cwd=ROOT, check=False
+        ).returncode == 0:
+            break
+    else:
+        raise FileNotFoundError(f"none of {candidates} exists at {revision}")
     source = subprocess.check_output(
-        ["git", "show", f"{revision}:src/unisim/{filename}.py"], cwd=ROOT, text=True,
+        ["git", "show", f"{revision}:{path}"], cwd=ROOT, text=True,
     )
+    # Relative imports of the historical file resolve against the package it
+    # belonged to at that revision.
+    package = Path(path).parent.relative_to("src/unisim").parts
     name = "unisim._ablation_" + filename
     module = types.ModuleType(name)
-    module.__package__ = "unisim"
+    module.__package__ = ".".join(("unisim", *package))
     sys.modules[name] = module
     exec(compile(source, f"{revision}/{filename}.py", "exec"), module.__dict__)
     return module
@@ -105,8 +122,10 @@ def main():
     parser.add_argument("--mujoco", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    baseline = historical_module(args.baseline, "inspection")
-    old_capabilities = historical_module(args.baseline, "capabilities")
+    baseline = historical_module(args.baseline, "inspection", "capabilities/inspection.py")
+    old_capabilities = historical_module(
+        args.baseline, "capabilities", "capabilities/declarations.py"
+    )
     values = {"body_inertia": {"names": [f"b{i}" for i in range(512)],
                               "per_env_values": [[[.1, .2, .3] for _ in range(512)]
                                                  for _ in range(32)]}}

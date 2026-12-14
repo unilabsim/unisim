@@ -66,8 +66,8 @@ def _case() -> str:
 
 def _mapped_scene(fixtures: Any) -> Any:
     from unisim.dr.types import ModelSourceDescriptor
-    from unisim.entities import EntityInitialState, SceneEntitySpec
     from unisim.scene import SceneCfg
+    from unisim.scene.entities import EntityInitialState, SceneEntitySpec
 
     return SceneCfg(
         entity_assets=(

@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from unisim.backend.fake import FakeBackend
 from unisim.dr import (
     INTERVAL_TERM_BODY_ANGULAR_VELOCITY_DELTA,
     INTERVAL_TERM_BODY_FORCE,
@@ -24,7 +25,6 @@ from unisim.dr import (
     validate_interval_op,
 )
 from unisim.dr._host import interval_payload_to_host
-from unisim.fake import FakeBackend
 
 BUILTIN_TERMS = (
     INTERVAL_TERM_PUSH,

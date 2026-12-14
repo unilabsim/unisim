@@ -10,8 +10,8 @@ pytest.importorskip("motrixsim")
 
 from unisim.backend.motrix.backend import MotrixBackend
 from unisim.dr.types import FixedVariantLayout, FixedVariantPlan, ModelSourceDescriptor
-from unisim.entities import EntityVariantBinding, SceneEntitySpec
 from unisim.scene import SceneCfg
+from unisim.scene.entities import EntityVariantBinding, SceneEntitySpec
 
 TETRAHEDRON = """v 0 0 0
 v .1 0 0

@@ -482,7 +482,7 @@ def test_missing_mujoco_raises_actionable_optional_dependency_error() -> None:
         sys.meta_path.insert(0, NoMujoco())
         import unisim.visualization.debug_primitives as debug_primitives
         from unisim.backend.base import DebugPrimitive
-        from unisim.optional import OptionalDependencyError
+        from unisim.errors import OptionalDependencyError
 
         scene = SimpleNamespace(ngeom=0, maxgeom=16)
         # Nothing to convert: the optional package is never needed.

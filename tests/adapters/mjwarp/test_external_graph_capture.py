@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import gc
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from unisim.backend import graph_capture
 from unisim.backend.base import (
     SelectedResetPublication,
     TensorDataPlane,
@@ -354,6 +356,81 @@ def test_deferred_validation_option_keeps_eager_steps_sync_free(tmp_path: Path) 
     backend.step_tensor(ctrl)  # no host read: the verdict is latched
     with pytest.raises(ValueError, match="ctrl must contain finite values"):
         backend.flush_tensor_validation()
+
+
+def test_cyclic_collection_inside_capture_parks_dropped_pinned_storages(tmp_path: Path) -> None:
+    """A dropped backend's pinned host storages stay alive through the capture.
+
+    Warp frees pinned host memory with ``cudaFreeHost`` in the array finalizer,
+    and under ``torch.cuda.graph``'s default ``"global"`` mode that call
+    invalidates the capture.
+    """
+    backend = _backend(tmp_path, "owner")
+    inputs = _Inputs(backend)
+    inputs.load(0)
+    _cycle(backend, inputs)
+    dropped = _backend(tmp_path, "dropped")
+    dropped_inputs = _Inputs(dropped)
+    dropped_inputs.load(0)
+    _cycle(dropped, dropped_inputs)
+    cycle = [dropped]
+    dropped._test_cycle = cycle  # only a cyclic collection can reach this backend
+    del cycle, dropped, dropped_inputs
+    parked = graph_capture._parked_releases
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        with backend.torch_graph_capture_scope():
+            gc.collect()  # finalizes the dropped backend while the capture is active
+            assert parked  # nothing was released inside the capture
+            _cycle(backend, inputs)
+    graph.replay()
+
+    backend.step_tensor(inputs.ctrl)  # a host-side entry outside any capture
+    assert not parked
+
+
+def test_capture_scope_pauses_cyclic_collection(tmp_path: Path) -> None:
+    """The cyclic collector is suspended while the scope is active.
+
+    A collection that starts inside the capture would run a graph finalizer
+    there; the backend keeps the collector out of its own captures the same way.
+    """
+    backend = _backend(tmp_path, "gc")
+    inputs = _Inputs(backend)
+    inputs.load(0)
+    _cycle(backend, inputs)
+    assert gc.isenabled()
+    finalized: list[bool] = []
+    thresholds = gc.get_threshold()
+
+    class Droppable:
+        def __del__(self) -> None:
+            finalized.append(torch.cuda.is_current_stream_capturing())
+
+    try:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            with backend.torch_graph_capture_scope():
+                assert not gc.isenabled()
+                gc.set_threshold(1, 1, 1)  # the next allocation starts a collection when enabled
+                cycle: list[object] = [Droppable()]
+                cycle.append(cycle)
+                del cycle  # unreachable: only a cyclic collection can finalize it
+                _cycle(backend, inputs)
+                gc.set_threshold(*thresholds)
+                assert finalized == []
+        rejecting = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(rejecting):
+            with pytest.raises(RuntimeError, match="boom"):
+                with backend.torch_graph_capture_scope():
+                    inputs.ctrl.zero_()  # keep the otherwise empty capture non-empty
+                    raise RuntimeError("boom")
+            assert gc.isenabled()
+        gc.collect()
+        assert len(finalized) == 1
+    finally:
+        gc.set_threshold(*thresholds)
 
 
 def test_capture_scope_rejects_host_sync_nesting_and_pending_wrenches(tmp_path: Path) -> None:

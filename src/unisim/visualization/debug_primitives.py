@@ -16,7 +16,7 @@ from typing import Any, cast
 import numpy as np
 
 from unisim.backend.base import DebugPrimitive
-from unisim.optional import OptionalDependencyError
+from unisim.errors import OptionalDependencyError
 
 
 def _import_mujoco() -> Any:
@@ -270,7 +270,7 @@ def append_debug_primitives(
     The caller owns the scene's capacity (``maxgeom``) and must reset
     ``scene.ngeom`` between frames.  MuJoCo is imported lazily: only a call
     that converts at least one primitive needs the optional package and
-    raises :class:`~unisim.optional.OptionalDependencyError` when it is
+    raises :class:`~unisim.errors.OptionalDependencyError` when it is
     missing.
 
     Args:

@@ -64,9 +64,9 @@ from unisim.dr.types import (
     require_op_body_ids,
     validate_tensor_reset_payload,
 )
-from unisim.entity_state import entity_state_snapshot, prepare_scene_reset
 from unisim.scene import SceneCfg, require_scene_composition_support
-from unisim.scene_layout import CompiledSceneLayout
+from unisim.scene.entity_state import entity_state_snapshot, prepare_scene_reset
+from unisim.scene.layout import CompiledSceneLayout
 from unisim.utils import math as np_math
 
 from . import dependencies, materialization, playback
@@ -636,7 +636,7 @@ class GenesisBackend(SimBackend):
         self._portable_pending_body_forces: Any | None = None
         self._portable_pending_body_torques: Any | None = None
         if self._portable_mode:
-            from unisim.mjcf_compiler import compose_scene
+            from unisim.scene.mjcf_compiler import compose_scene
 
             composed = compose_scene(scene, num_envs, float(sim_dt))
             self._composed_scene = composed
@@ -3745,7 +3745,7 @@ class GenesisBackend(SimBackend):
     def get_entity_default_state(
         self, entity: str, env_ids: Sequence[int] | np.ndarray | None = None
     ) -> Mapping[str, np.ndarray]:
-        from unisim.entity_state import selected_state_rows
+        from unisim.scene.entity_state import selected_state_rows
 
         self._require_state("get_entity_default_state")
         layout = self.get_scene_layout()
@@ -3896,7 +3896,7 @@ class GenesisBackend(SimBackend):
             (rows.size, self._metadata.nv),
         )
         self._host_set_state(rows, qpos.copy(), qvel.copy())
-        from unisim.entities import EntityStatePatch, SceneResetRequest
+        from unisim.scene.entities import EntityStatePatch, SceneResetRequest
 
         patches = tuple(
             EntityStatePatch(
@@ -4239,27 +4239,6 @@ class GenesisBackend(SimBackend):
                     source_id = metadata.body_names.index(body_name)
                     mass[row_index, int(public_body_id)] = metadata.body_mass[source_id]
         return mass
-
-    def _portable_default_dof_values(self, field: str, rows: np.ndarray) -> np.ndarray:
-        """Build variant-assigned public DOF defaults for selected rows."""
-
-        assert self._variant_assignment is not None
-        values = np.full((rows.size, self._metadata.nv), np.nan, dtype=np.float32)
-        mapped = np.zeros(self._metadata.nv, dtype=bool)
-        row_indices = np.arange(rows.size, dtype=np.intp)
-        for runtime in self._entity_runtimes.values():
-            if runtime.is_visual_mirror:
-                continue
-            variants = (
-                self._variant_assignment[rows]
-                if len(runtime.source_metadata) > 1
-                else np.zeros(rows.size, dtype=np.int32)
-            )
-            values[np.ix_(row_indices, runtime.qvel_indices)] = getattr(runtime, field)[variants]
-            mapped[runtime.qvel_indices] = True
-        if not mapped.all() or not np.isfinite(values).all():
-            raise RuntimeError("portable genesis public DOF property binding is incomplete")
-        return values
 
     _interval_term_handler_cache: dict[str, Callable[[IntervalTermOp], None]] | None = None
 

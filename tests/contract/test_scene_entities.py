@@ -13,14 +13,14 @@ import pytest
 
 import unisim
 from unisim.dr.types import FixedVariantLayout, FixedVariantPlan, ModelSourceDescriptor
-from unisim.entities import (
+from unisim.scene import SceneCfg
+from unisim.scene.entities import (
     EntityInitialState,
     EntityStatePatch,
     EntityVariantBinding,
     SceneEntitySpec,
     SceneResetRequest,
 )
-from unisim.scene import SceneCfg
 
 
 def _physical(name: str = "object", **kwargs) -> SceneEntitySpec:

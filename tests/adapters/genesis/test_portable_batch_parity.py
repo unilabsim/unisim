@@ -14,7 +14,7 @@ pytest.importorskip("torch")
 
 from tests.adapters.genesis.test_portable_entities import _scene
 from unisim.backend.genesis.backend import GenesisBackend
-from unisim.entities import EntityStatePatch, SceneResetRequest
+from unisim.scene.entities import EntityStatePatch, SceneResetRequest
 
 
 def _single_variant_scene(tmp_path: Path, variant: int):

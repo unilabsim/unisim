@@ -1,25 +1,37 @@
-"""Lazy backend factory for optional engine adapters."""
+"""Lazy factories for the optional engine adapters and the plugin contracts.
+
+Every plugin contract declares its plugin identities in a manifest, fixes the
+output shape before anything is imported, resolves an available identity to a
+separately distributed package, and fails closed when that package or its
+entry point is missing. The ray-caster and batch-renderer manifests and
+factories both run on the declarations in :mod:`unisim.manifest` and on the
+dispatch defined here.
+"""
 
 from __future__ import annotations
 
+import importlib
 import warnings
-from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from importlib.metadata import entry_points
-from typing import Any, cast
+from typing import Any, Generic, TypeVar, cast
 
 import numpy as np
 
-from .adapters import adapter_spec
-from .contract import BackendError, SimBackend
-from .optional import OptionalDependencyError
-from .ray_query import RayCaster, ray_caster_spec
-from .scene import SceneCfg, require_scene_composition_support
-from .tactile import TactileSensor
-from .validation import (
+from .backend.base import SimBackend
+from .capabilities.validation import (
     SemanticRequirements,
     validate_semantic_requirements,
 )
+from .errors import BackendError, OptionalDependencyError
+from .manifest import REFERENCE_PLUGIN, PluginSpec, adapter_spec
+from .perception.batch_render import BatchRenderer, batch_renderer_spec
+from .perception.fake_ray import FakeRayCaster
+from .perception.fake_render import FakeBatchRenderer
+from .perception.ray_query import RayCaster, ray_caster_spec
+from .perception.tactile import TactileSensor
+from .scene import SceneCfg, require_scene_composition_support
 
 
 def create_backend(
@@ -134,7 +146,7 @@ def _create_backend(
     if drake_physics is not None and backend_type != "drake":
         raise TypeError("drake_physics is only supported by the drake backend")
     if backend_type == "fake":
-        from .fake import FakeBackend
+        from .backend.fake import FakeBackend
 
         return FakeBackend(num_envs=num_envs, **kwargs)
     try:
@@ -512,6 +524,116 @@ def _create_backend(
     raise ValueError(f"unknown UniSim backend: {backend_type!r}")
 
 
+T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class PluginFamily(Generic[T]):
+    """What one plugin contract needs from the shared dispatch.
+
+    ``kind`` is the noun used in diagnostics, such as ``"ray caster"``.
+    ``lookup`` resolves a declared identity and raises ``KeyError`` for an
+    unknown one. ``base_type`` is the abstract contract every plugin of the
+    family satisfies; it is only used for the type check and the diagnostics.
+    ``fixed_shape`` names the keyword arguments that fix the output shape;
+    each is validated before any plugin import and together they spell the
+    plugin signature. ``echoed`` names the attributes a built plugin must
+    report equal to its request.
+    """
+
+    kind: str
+    lookup: Callable[[str], PluginSpec]
+    base_type: type[Any]
+    entry_point: str
+    reference: Callable[..., T]
+    fixed_shape: tuple[str, ...]
+    echoed: tuple[str, ...] = ()
+
+
+def plugin_signature(family: PluginFamily[Any]) -> str:
+    """Spell the keyword signature every plugin of ``family`` has to expose."""
+    return f"{', '.join(f'{name}=...' for name in family.fixed_shape)}, **kwargs"
+
+
+def create_plugin(
+    family: PluginFamily[T], plugin_type: str, shape: dict[str, Any], kwargs: dict[str, Any]
+) -> T:
+    """Construct one plugin of ``family`` without importing unrelated SDKs.
+
+    ``"fake"`` selects the in-package NumPy reference implementation. Every
+    other declared identity is a separately distributed plugin package that is
+    imported lazily.
+    """
+    for name in family.fixed_shape:
+        value = shape[name]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f"{name} must be an integer")
+        if value <= 0:
+            raise ValueError(f"{name} must be positive")
+    if plugin_type == REFERENCE_PLUGIN:
+        return family.reference(**shape, **kwargs)
+    try:
+        spec = family.lookup(plugin_type)
+    except KeyError:
+        raise ValueError(f"unknown UniSim {family.kind}: {plugin_type!r}") from None
+    if spec.status != "available":
+        raise BackendError(
+            f"{family.kind} '{plugin_type}' is declared with status {spec.status!r}; "
+            "its plugin package is not released and it cannot be created"
+        )
+    try:
+        module = importlib.import_module(spec.package)
+    except ImportError as error:
+        raise OptionalDependencyError(
+            f"{family.kind} '{plugin_type}' requires the optional package "
+            f"'{spec.package}', which is not installed; install it to use this {family.kind}"
+        ) from error
+    plugin_factory: Callable[..., T] | None = getattr(module, family.entry_point, None)
+    if not callable(plugin_factory):
+        raise OptionalDependencyError(
+            f"{family.kind} package '{spec.package}' does not expose a callable "
+            f"{family.entry_point} entry point; the plugin contract requires "
+            f"{family.entry_point}({plugin_signature(family)}) -> {family.base_type.__name__}"
+        )
+    plugin = plugin_factory(**shape, **kwargs)
+    if not isinstance(plugin, family.base_type):
+        raise BackendError(
+            f"{family.kind} '{plugin_type}' factory returned {type(plugin).__name__}, "
+            f"which is not a unisim.{family.base_type.__name__}"
+        )
+    requested = {name: shape[name] for name in family.echoed}
+    actual = {name: getattr(plugin, name) for name in family.echoed}
+    if actual != requested:
+        raise BackendError(
+            f"{family.kind} '{plugin_type}' factory returned a plugin with "
+            f"{actual}, which does not match the requested {requested}"
+        )
+    return plugin
+
+
+# Both plugin families are dispatched by one implementation: the manifest
+# lookup, the shape validation ahead of any import, the lazy package import,
+# and the fail-closed diagnostics are shared and only the declared family
+# differs. A batch renderer must also report the shape it was asked for.
+_RAY_CASTER_FAMILY: PluginFamily[RayCaster] = PluginFamily(
+    kind="ray caster",
+    lookup=ray_caster_spec,
+    base_type=RayCaster,
+    entry_point="create_ray_caster",
+    reference=FakeRayCaster,
+    fixed_shape=("num_envs", "num_rays"),
+)
+_BATCH_RENDERER_FAMILY: PluginFamily[BatchRenderer] = PluginFamily(
+    kind="batch renderer",
+    lookup=batch_renderer_spec,
+    base_type=BatchRenderer,
+    entry_point="create_batch_renderer",
+    reference=FakeBatchRenderer,
+    fixed_shape=("num_envs", "num_cameras", "width", "height"),
+    echoed=("num_envs", "num_cameras", "width", "height"),
+)
+
+
 def create_ray_caster(
     caster_type: str,
     *,
@@ -529,44 +651,43 @@ def create_ray_caster(
     with an actionable :class:`OptionalDependencyError`. The fixed batch shape
     ``(num_envs, num_rays)`` is validated before any plugin import.
     """
-    for name, value in (("num_envs", num_envs), ("num_rays", num_rays)):
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise TypeError(f"{name} must be an integer")
-        if value <= 0:
-            raise ValueError(f"{name} must be positive")
-    if caster_type == "fake":
-        from .fake_ray import FakeRayCaster
+    return create_plugin(
+        _RAY_CASTER_FAMILY,
+        caster_type,
+        {"num_envs": num_envs, "num_rays": num_rays},
+        kwargs,
+    )
 
-        return FakeRayCaster(num_envs=num_envs, num_rays=num_rays, **kwargs)
-    try:
-        spec = ray_caster_spec(caster_type)
-    except KeyError:
-        raise ValueError(f"unknown UniSim ray caster: {caster_type!r}") from None
-    if spec.status != "available":
-        raise BackendError(f"ray caster '{caster_type}' is not currently available")
-    import importlib
 
-    try:
-        module = importlib.import_module(spec.package)
-    except ImportError as error:
-        raise OptionalDependencyError(
-            f"ray caster '{caster_type}' requires the optional package "
-            f"'{spec.package}', which is not installed; install it to use this caster"
-        ) from error
-    plugin_factory = getattr(module, "create_ray_caster", None)
-    if not callable(plugin_factory):
-        raise OptionalDependencyError(
-            f"ray caster package '{spec.package}' does not expose a callable "
-            "create_ray_caster entry point; the plugin contract requires "
-            "create_ray_caster(num_envs=..., num_rays=..., **kwargs) -> RayCaster"
-        )
-    caster = plugin_factory(num_envs=num_envs, num_rays=num_rays, **kwargs)
-    if not isinstance(caster, RayCaster):
-        raise BackendError(
-            f"ray caster '{caster_type}' factory returned {type(caster).__name__}, "
-            "which is not a unisim.RayCaster"
-        )
-    return caster
+def create_batch_renderer(
+    renderer_type: str,
+    *,
+    num_envs: int = 1,
+    num_cameras: int = 1,
+    width: int = 64,
+    height: int = 64,
+    **kwargs: Any,
+) -> BatchRenderer:
+    """Construct a batch renderer plugin without importing unrelated SDKs.
+
+    ``"fake"`` selects the in-package NumPy reference implementation. Every
+    other declared renderer is a separately distributed plugin package (see
+    ``BATCH_RENDERER_SPECS``) exposing ``create_batch_renderer(num_envs=...,
+    num_cameras=..., width=..., height=..., **kwargs) -> BatchRenderer``. A
+    declared renderer whose manifest status is not yet ``available`` fails
+    closed with :class:`BackendError` before any import. An available one is
+    imported lazily and a missing package or entry point fails closed with an
+    actionable :class:`OptionalDependencyError`. The fixed output shape
+    ``(num_envs, num_cameras, height, width, 4)`` is validated before any
+    plugin import, and a plugin that returns a renderer with another shape
+    fails closed as well.
+    """
+    return create_plugin(
+        _BATCH_RENDERER_FAMILY,
+        renderer_type,
+        {"num_envs": num_envs, "num_cameras": num_cameras, "width": width, "height": height},
+        kwargs,
+    )
 
 
 def create_tactile_sensor(

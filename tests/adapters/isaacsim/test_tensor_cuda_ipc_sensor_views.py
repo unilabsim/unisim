@@ -155,7 +155,6 @@ def _backend_and_log() -> tuple[IsaacSimBackend, list[str]]:
     waits: list[str] = []
     backend._cuda_ipc_arena.wait_state = lambda: waits.append("state")  # type: ignore[attr-defined]
     backend._cuda_body_ids_by_name = {"robot/pelvis": 0, "robot/torso_link": 1}
-    backend._cuda_sensor_spec_names = frozenset({"pelvis_local_linvel", "torso_gyro"})
     backend._cuda_sensor_aliases = {
         "pelvis_local_linvel": {"slot": 0, "descriptor": {}, "ambiguous": False},
         "torso_gyro": {"slot": 1, "descriptor": {}, "ambiguous": False},

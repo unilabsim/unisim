@@ -11,14 +11,13 @@ import pytest
 import unisim
 from unisim import (
     FakeRayCaster,
+    GeomType,
+    MeshDescription,
     RayCaster,
     RayCollisionDescription,
-    RayGeomType,
-    RayMeshDescription,
     RaySceneDescription,
 )
-from unisim.errors import BackendError
-from unisim.optional import OptionalDependencyError
+from unisim.errors import BackendError, OptionalDependencyError
 
 
 def test_manifest_covers_declared_ray_casters():
@@ -85,8 +84,8 @@ def test_uniray_factory_must_return_a_ray_caster(monkeypatch):
         unisim.create_ray_caster("uniray")
 
 
-def test_plugin_boundary_stays_numpy_only(monkeypatch):
-    """A plugin built on blocked engine modules still crosses only NumPy arrays."""
+def test_cold_plugin_boundary_stays_numpy_only(monkeypatch):
+    """Cold plugin setup on blocked engine modules uses only NumPy descriptors."""
     code = """
 import importlib.abc
 import sys
@@ -105,17 +104,14 @@ import unisim
 caster = unisim.create_ray_caster('fake', num_envs=2, num_rays=1)
 scene = unisim.RaySceneDescription(
     num_bodies=1,
-    geom_types=(unisim.RayGeomType.PLANE,),
+    geom_types=(unisim.GeomType.PLANE,),
     geom_sizes=np.zeros((1, 3)),
     geom_local_pos=np.zeros((1, 3)),
     geom_local_quat=np.array([[1.0, 0.0, 0.0, 0.0]]),
     geom_body_ids=np.zeros(1, dtype=np.intp),
 )
 caster.materialize(scene)
-result = caster.trace(
-    np.array([[0.0, 0.0, 1.0]]), np.array([[0.0, 0.0, -1.0]]), 10.0
-)
-assert result.hit.all() and result.distance[0, 0] == 1.0
+caster.bind_pose_layout(scene.body_names)
 caster.close()
 assert not blocked.intersection(sys.modules)
 """
@@ -131,7 +127,7 @@ def test_ray_caster_scene_descriptor_avoids_engine_types():
     """The scene descriptor round-trips through plain NumPy containers only."""
     scene = RaySceneDescription(
         num_bodies=1,
-        geom_types=(RayGeomType.SPHERE,),
+        geom_types=(GeomType.SPHERE,),
         geom_sizes=np.array([[1.0, 0.0, 0.0]]),
         geom_local_pos=np.zeros((1, 3)),
         geom_local_quat=np.array([[1.0, 0.0, 0.0, 0.0]]),
@@ -157,7 +153,7 @@ def test_ray_collision_descriptor_avoids_engine_types():
 
     scene = RaySceneDescription(
         num_bodies=1,
-        geom_types=(RayGeomType.MESH,),
+        geom_types=(GeomType.MESH,),
         geom_sizes=np.zeros((1, 3)),
         geom_local_pos=np.zeros((1, 3)),
         geom_local_quat=np.array([[1.0, 0.0, 0.0, 0.0]]),
@@ -168,7 +164,7 @@ def test_ray_collision_descriptor_avoids_engine_types():
         geom_names=("ground",),
         geom_tags=(("terrain",),),
         meshes=(
-            RayMeshDescription(
+            MeshDescription(
                 "mesh:ground",
                 np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]]),
                 np.array([0, 1, 2]),
@@ -185,7 +181,7 @@ def test_ray_collision_descriptor_avoids_engine_types():
         "geom_mesh_ids",
         "body_parent_ids",
     }
-    assert set(RayMeshDescription.__dataclass_fields__) == {
+    assert set(MeshDescription.__dataclass_fields__) == {
         "asset_id",
         "points",
         "indices",

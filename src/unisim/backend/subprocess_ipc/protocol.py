@@ -135,8 +135,6 @@ class InitProgress:
 
 SLOT_NAMES = tuple(_SLOT_DTYPES)
 
-# Shared scene schema is separate from the M1 configuration-report schema.
-SCENE_SCHEMA_VERSION = 1
 _SCENE_SLOT_DTYPES: Dict[str, str] = {
     "qpos": "float32",
     "qvel": "float32",
@@ -168,7 +166,7 @@ def load_scene_layout(payload: Dict[str, Any]) -> Any:
     module_name = "unisim_worker_scene_layout"
     module = sys.modules.get(module_name)
     if module is None:
-        path = Path(__file__).resolve().parents[2] / "scene_layout.py"
+        path = Path(__file__).resolve().parents[2] / "scene" / "layout.py"
         module = _load_path_module(module_name, path, "cannot load shared scene layout validator")
     return module.CompiledSceneLayout.from_dict(payload)
 

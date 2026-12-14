@@ -23,14 +23,14 @@ from unisim.dr.types import (
     ModelSourceDescriptor,
     TensorResetRandomizationPayload,
 )
-from unisim.entities import (
+from unisim.scene import SceneCfg
+from unisim.scene.entities import (
     EntityInitialState,
     EntityStatePatch,
     EntityVariantBinding,
     SceneEntitySpec,
     SceneResetRequest,
 )
-from unisim.scene import SceneCfg
 
 
 def _write(tmp_path: Path, name: str, xml: str) -> ModelSourceDescriptor:

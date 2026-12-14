@@ -20,8 +20,8 @@ pytest.importorskip("motrixsim")
 
 from unisim.backend.motrix.backend import MotrixBackend
 from unisim.dr.types import ModelSourceDescriptor
-from unisim.entities import EntityInitialState, SceneEntitySpec
 from unisim.scene import SceneCfg
+from unisim.scene.entities import EntityInitialState, SceneEntitySpec
 
 ROBOT = """<mujoco model='unisim-test'>
   <compiler angle="radian"/>

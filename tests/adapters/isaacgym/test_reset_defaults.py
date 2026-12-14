@@ -20,7 +20,7 @@ from unisim.dr.types import (
     RESET_TERM_KD,
     RESET_TERM_KP,
 )
-from unisim.scene_layout import CompiledSceneLayout, EntityLayout, GeomLayout, JointLayout
+from unisim.scene.layout import CompiledSceneLayout, EntityLayout, GeomLayout, JointLayout
 
 _MOCK_WORKER = Path(__file__).resolve().parent / "mock_worker.py"
 
@@ -213,8 +213,8 @@ def test_mapped_reset_term_default_rejects_malformed_variant_records() -> None:
 def _variant_scene(root: Path):
     pytest.importorskip("mujoco")
     from unisim.dr.types import FixedVariantPlan, ModelSourceDescriptor
-    from unisim.entities import EntityVariantBinding, SceneEntitySpec
     from unisim.scene import SceneCfg
+    from unisim.scene.entities import EntityVariantBinding, SceneEntitySpec
 
     root.mkdir(parents=True, exist_ok=True)
     template = """<mujoco><worldbody><body name="base">

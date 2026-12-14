@@ -47,14 +47,7 @@ from unisim.backend.subprocess_ipc.scene_materialization import (
     prepare_worker_scene,
     validate_body_sphere_radii,
 )
-from unisim.dr._host import reset_payload_to_host_dict
-from unisim.dr.types import (
-    DomainRandomizationCapabilities,
-    TensorResetRandomizationPayload,
-)
-from unisim.entities import EntityStatePatch, SceneResetRequest
-from unisim.entity_state import entity_state_snapshot, prepare_scene_reset, row_columns
-from unisim.inspection import (
+from unisim.capabilities.inspection import (
     ConfigurationField,
     ConfigurationProvenance,
     ConfigurationScope,
@@ -62,14 +55,21 @@ from unisim.inspection import (
     ImportReport,
     compare_configuration,
 )
-from unisim.progress import ProgressBar
+from unisim.dr._host import reset_payload_to_host_dict
+from unisim.dr.types import (
+    DomainRandomizationCapabilities,
+    TensorResetRandomizationPayload,
+)
 from unisim.scene import SceneCfg, require_scene_composition_support
-from unisim.scene_layout import CompiledSceneLayout, EntityLayout
+from unisim.scene.entities import EntityStatePatch, SceneResetRequest
+from unisim.scene.entity_state import entity_state_snapshot, prepare_scene_reset, row_columns
+from unisim.scene.layout import CompiledSceneLayout, EntityLayout
 from unisim.utils.math import (
     np_quat_apply,
     np_quat_apply_inverse,
     np_quat_mul,
 )
+from unisim.utils.progress import ProgressBar
 
 from . import protocol
 from .playback import run_subprocess_playback
@@ -417,7 +417,6 @@ class MjcfSubprocessBackend(SimBackend):
                 )
 
         self._entity_scene: PreparedWorkerScene | None = None
-        self._entity_source_scene = scene
         if scene.entity_assets:
             self._entity_scene = prepare_worker_scene(scene, int(num_envs), float(sim_dt))
             self._resolve_worker_entity_gravity(self._entity_scene)
@@ -541,7 +540,7 @@ class MjcfSubprocessBackend(SimBackend):
     def get_entity_default_state(
         self, entity: str, env_ids: Sequence[int] | np.ndarray | None = None
     ) -> Mapping[str, np.ndarray]:
-        from unisim.entity_state import selected_state_rows
+        from unisim.scene.entity_state import selected_state_rows
 
         owner, index = self._entity_query(entity)
         ids = selected_state_rows(env_ids, self._num_envs)

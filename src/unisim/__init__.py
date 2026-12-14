@@ -4,29 +4,9 @@ The distribution is named ``unisim-core`` while the public Python namespace is
 ``unisim``. Engine adapters are optional and are loaded explicitly by callers.
 """
 
-from .adapters import ADAPTER_SPECS, AdapterSpec, adapter_spec
-from .benchmark import BenchmarkCase, BenchmarkResult
-from .capabilities import (
-    CapabilityCondition,
-    CapabilityDeclaration,
-    CapabilityEvidence,
-    CapabilityReport,
-    CapabilityScope,
-    SupportLevel,
-    get_adapter_capabilities,
-)
-from .conformance import (
-    assert_backend_conformance,
-    assert_floating_root_servo_conformance,
-    assert_ray_caster_conformance,
-)
-from .contract import (
+from .backend.base import (
     COMPLETION_CONTRACT_VERSION,
     COMPLETION_OPERATIONS,
-    PACKED_RESET_MODEL_FIELDS,
-    PACKED_RESET_PERSISTENT_CHANNELS,
-    BackendCapability,
-    BackendError,
     BodyPairContactBatch,
     BodyPairContactData,
     CameraCfg,
@@ -38,7 +18,6 @@ from .contract import (
     FloatingRootServoGainBatch,
     FloatingRootServoWrench,
     HostBridgeTransferPlan,
-    PackedResetTransaction,
     PhysicsStateLayout,
     PhysicsStateParts,
     PhysicsStepTensorDataView,
@@ -50,64 +29,102 @@ from .contract import (
     TensorLifecycleCapabilities,
     TensorProcessTopology,
     TensorRuntimeDiagnostic,
-    UnsupportedCapabilityError,
     torch_device_matches,
     validate_debug_overlays,
     validate_torch_device,
 )
-from .entities import (
+from .backend.fake import FakeBackend
+from .backend.floating_root_servo import FloatingRootServoGainRandomization
+from .backend.packed_reset import (
+    PACKED_RESET_MODEL_FIELDS,
+    PACKED_RESET_PERSISTENT_CHANNELS,
+    PackedResetTransaction,
+)
+from .capabilities import (
+    CapabilityCondition,
+    CapabilityDeclaration,
+    CapabilityEvidence,
+    CapabilityReport,
+    CapabilityScope,
+    ConfigurationField,
+    ConfigurationProvenance,
+    ConfigurationScope,
+    ImportReport,
+    SemanticRequirements,
+    SemanticValidationError,
+    SupportLevel,
+    get_adapter_capabilities,
+    validate_semantic_requirements,
+)
+from .conformance import (
+    assert_backend_conformance,
+    assert_batch_renderer_conformance,
+    assert_floating_root_servo_conformance,
+    assert_ray_caster_conformance,
+)
+from .errors import (
+    BackendCapability,
+    BackendError,
+    OptionalDependencyError,
+    UnsupportedCapabilityError,
+)
+from .factory import (
+    create_backend,
+    create_batch_renderer,
+    create_ray_caster,
+    create_tactile_sensor,
+)
+from .manifest import (
+    ADAPTER_SPECS,
+    AdapterSpec,
+    PluginSpec,
+    adapter_spec,
+)
+from .perception import (
+    BATCH_RENDERER_SPECS,
+    RAY_CASTER_SPECS,
+    BatchRenderer,
+    CameraSpec,
+    FakeBatchRenderer,
+    FakeRayCaster,
+    GeomType,
+    MeshDescription,
+    PoseTensorView,
+    RayCaster,
+    RayCasterCapabilities,
+    RayCollisionDescription,
+    RayGeometryState,
+    RayGeometryTensorView,
+    RaySceneDescription,
+    RayTraceFilter,
+    RayTraceOutputs,
+    RayTraceTensorResult,
+    RendererCapabilities,
+    RenderOutputSpec,
+    RenderSceneDescription,
+    RenderTensorResult,
+    SiteFrameDescription,
+    TactileContactBatch,
+    TactileFieldSpec,
+    TactileSceneDescription,
+    TactileSensor,
+    TactileSensorCapabilities,
+    batch_renderer_spec,
+    geom_type,
+    ray_caster_spec,
+    require_camera_support,
+    require_ray_trace_outputs,
+    require_ray_trace_query,
+    require_render_scene_support,
+)
+from .scene.entities import (
     EntityInitialState,
     EntityStatePatch,
     EntityVariantBinding,
     SceneEntitySpec,
     SceneResetRequest,
 )
-from .factory import create_backend, create_ray_caster, create_tactile_sensor
-from .fake import FakeBackend
-from .fake_ray import FakeRayCaster
-from .floating_root_servo import FloatingRootServoGainRandomization
-from .inspection import (
-    ConfigurationField,
-    ConfigurationProvenance,
-    ConfigurationScope,
-    ImportReport,
-)
-from .optional import OptionalDependencyError
-from .ray_query import (
-    RAY_CASTER_SPECS,
-    RayCaster,
-    RayCasterCapabilities,
-    RayCasterSpec,
-    RayCollisionDescription,
-    RayGeometryState,
-    RayGeometryTensorView,
-    RayGeomType,
-    RayMeshDescription,
-    RayPoseTensorView,
-    RaySceneDescription,
-    RaySiteFrameDescription,
-    RayTraceFilter,
-    RayTraceOutputs,
-    RayTraceResult,
-    RayTraceTensorResult,
-    ray_caster_spec,
-    ray_geom_type,
-    require_ray_trace_outputs,
-    require_ray_trace_query,
-)
-from .scene_layout import CompiledSceneLayout, EntityLayout, JointLayout
-from .tactile import (
-    TactileContactBatch,
-    TactileFieldSpec,
-    TactileSceneDescription,
-    TactileSensor,
-    TactileSensorCapabilities,
-)
-from .validation import (
-    SemanticRequirements,
-    SemanticValidationError,
-    validate_semantic_requirements,
-)
+from .scene.layout import CompiledSceneLayout, EntityLayout, JointLayout
 
 __all__ = [
     "CompiledSceneLayout",
@@ -118,6 +135,16 @@ __all__ = [
     "EntityVariantBinding",
     "SceneEntitySpec",
     "SceneResetRequest",
+    "BATCH_RENDERER_SPECS",
+    "BatchRenderer",
+    "CameraSpec",
+    "RenderOutputSpec",
+    "RenderSceneDescription",
+    "RenderTensorResult",
+    "RendererCapabilities",
+    "batch_renderer_spec",
+    "require_camera_support",
+    "require_render_scene_support",
     "CapabilityCondition",
     "CapabilityDeclaration",
     "CapabilityEvidence",
@@ -137,8 +164,6 @@ __all__ = [
     "BodyPairContactData",
     "BodyPairContactBatch",
     "ContactWrenchViews",
-    "BenchmarkCase",
-    "BenchmarkResult",
     "ADAPTER_SPECS",
     "AdapterSpec",
     "CameraCfg",
@@ -187,10 +212,12 @@ __all__ = [
     "UnsupportedCapabilityError",
     "torch_device_matches",
     "assert_backend_conformance",
+    "assert_batch_renderer_conformance",
     "assert_floating_root_servo_conformance",
     "assert_ray_caster_conformance",
     "adapter_spec",
     "create_backend",
+    "create_batch_renderer",
     "create_ray_caster",
     "create_tactile_sensor",
     "validate_debug_overlays",
@@ -198,21 +225,21 @@ __all__ = [
     "RAY_CASTER_SPECS",
     "RayCaster",
     "RayCasterCapabilities",
-    "RayCasterSpec",
+    "PluginSpec",
     "RayCollisionDescription",
-    "RayGeomType",
+    "GeomType",
     "RayGeometryState",
     "RayGeometryTensorView",
-    "RayMeshDescription",
-    "RayPoseTensorView",
+    "MeshDescription",
+    "PoseTensorView",
     "RaySceneDescription",
-    "RaySiteFrameDescription",
+    "SiteFrameDescription",
     "RayTraceFilter",
     "RayTraceTensorResult",
     "RayTraceOutputs",
-    "RayTraceResult",
-    "ray_geom_type",
+    "geom_type",
     "FakeRayCaster",
+    "FakeBatchRenderer",
     "ray_caster_spec",
     "require_ray_trace_outputs",
     "require_ray_trace_query",

@@ -9,7 +9,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from unisim.inspection import mujoco_model_configuration
+from unisim.capabilities.inspection import mujoco_model_configuration
 
 _GEOM_FIELD_NAMES = (
     "geom_size",
@@ -55,6 +55,9 @@ _QPOS_FIELD_NAMES = ("qpos_spring",)
 # Preserve MuJoCo's actuator rows alongside their variant joint limits; Warp's
 # set_length_range has different semantics for ordinary motors.
 _ACTUATOR_FIELD_NAMES = ("actuator_lengthrange",)
+# These qpos0 offsets follow each variant's subtree COM. MJWarp reads them per
+# world for trackcom and recomputes them in set_const, so retain every source row.
+_CAMLIGHT_DERIVED_FIELD_NAMES = ("cam_poscom0", "light_poscom0")
 VARIANT_FIELDS: tuple[str, ...] = (
     _GEOM_FIELD_NAMES
     + _BODY_FIELD_NAMES
@@ -63,6 +66,7 @@ VARIANT_FIELDS: tuple[str, ...] = (
     + _QPOS_FIELD_NAMES
     + _DOF_FIELD_NAMES
     + _ACTUATOR_FIELD_NAMES
+    + _CAMLIGHT_DERIVED_FIELD_NAMES
 )
 _GEOM_FIELDS = frozenset(_GEOM_FIELD_NAMES)
 _BODY_FIELDS = frozenset(_BODY_FIELD_NAMES)
@@ -71,6 +75,7 @@ _JOINT_FIELDS = frozenset(_JOINT_FIELD_NAMES)
 _DOF_FIELDS = frozenset(_DOF_FIELD_NAMES)
 _QPOS_FIELDS = frozenset(_QPOS_FIELD_NAMES)
 _ACTUATOR_FIELDS = frozenset(_ACTUATOR_FIELD_NAMES)
+_CAMLIGHT_DERIVED_FIELDS = frozenset(_CAMLIGHT_DERIVED_FIELD_NAMES)
 _ALIGNED_VARIANT_FIELDS = (
     _BODY_FIELDS
     | _SITE_FIELDS
@@ -78,6 +83,7 @@ _ALIGNED_VARIANT_FIELDS = (
     | _DOF_FIELDS
     | _QPOS_FIELDS
     | _ACTUATOR_FIELDS
+    | _CAMLIGHT_DERIVED_FIELDS
 )
 _INERT_SLOT_EPSILON = float(np.finfo(np.float32).eps)
 _PUBLIC_LAYOUT_SCALARS = (
@@ -144,15 +150,18 @@ _SHARED_PARAMETER_PREFIXES = (
 # Compiler outputs which may follow variant inputs without becoming shared
 # inputs themselves. Warp recomputes supported per-world outputs after
 # installation; unbatched diagnostic metadata remains canonical.
-_ALLOWED_DERIVED_FIELDS = frozenset(
-    {
-        "dof_M0",
-        "dof_length",
-        "body_margin",
-        "actuator_acc0",
-        "tendon_length0",
-        "tendon_invweight0",
-    }
+_ALLOWED_DERIVED_FIELDS = (
+    frozenset(
+        {
+            "dof_M0",
+            "dof_length",
+            "body_margin",
+            "actuator_acc0",
+            "tendon_length0",
+            "tendon_invweight0",
+        }
+    )
+    | _CAMLIGHT_DERIVED_FIELDS
 )
 
 
@@ -495,12 +504,18 @@ def install_fixed_variant_fields(
                 f"mjwarp fixed-variant field {name} has shape {tuple(shared.shape)}; "
                 f"expected {(1, tail)} before per-world installation"
             )
+        # MJWarp compiles missing-mesh rejection only for batched geom_dataid
+        # (leading dimension > 1). Keep one-world variants batched with a
+        # duplicate row so absent optional mesh slots are filtered as well.
+        installed_rows = (
+            np.repeat(rows, 2) if name == "geom_dataid" and rows.size == 1 else rows
+        )
         replacement = warp.array(
-            shape=(rows.size, tail),
+            shape=(installed_rows.size, tail),
             dtype=shared.dtype,
             device=shared.device,
         )
-        replacement.assign(table[rows])
+        replacement.assign(table[installed_rows])
         setattr(device_model, name, replacement)
 
 
@@ -701,25 +716,40 @@ def _ensure_mesh_hulls(canonical_spec: Any, canonical: Any, mesh_ids: np.ndarray
     if not missing.size:
         return canonical
 
-    # CONVEX makes the compiler generate the same collision hull as a
-    # collision-enabled holder geom, including for an otherwise unreferenced
-    # mesh. Restore every unrelated array because this temporary asset mode can
-    # also change mesh-derived body inertia.
+    # CONVEX allocates collision-hull buffers for otherwise unreferenced meshes
+    # without changing the public model layout, but rotates mesh data into its
+    # own inertia frame. Build the retained hulls separately with collision
+    # holders and each mesh's declared inertia, then restore every non-hull array.
     hull_spec = canonical_spec.copy()
+    mesh_inertia_spec = canonical_spec.copy()
+    holder = mesh_inertia_spec.worldbody.add_body()
     for mesh_id in missing:
-        hull_spec.meshes[int(mesh_id)].inertia = mujoco.mjtMeshInertia.mjMESH_INERTIA_CONVEX
+        mesh_id = int(mesh_id)
+        hull_spec.meshes[mesh_id].inertia = mujoco.mjtMeshInertia.mjMESH_INERTIA_CONVEX
+        holder.add_geom(
+            type=mujoco.mjtGeom.mjGEOM_MESH,
+            meshname=mesh_inertia_spec.meshes[mesh_id].name,
+            contype=1,
+            conaffinity=1,
+        )
     hull_model = hull_spec.compile()
+    mesh_inertia_model = mesh_inertia_spec.compile()
     if (
         int(hull_model.nmesh) != int(canonical.nmesh)
         or int(hull_model.ngeom) != int(canonical.ngeom)
         or not np.array_equal(hull_model.mesh_vertadr, canonical.mesh_vertadr)
+        or int(mesh_inertia_model.nmesh) != int(canonical.nmesh)
+        or not np.array_equal(mesh_inertia_model.mesh_vertadr, canonical.mesh_vertadr)
     ):
         raise RuntimeError("temporary mesh-hull compilation changed the canonical asset layout")
 
     for name in dir(canonical):
-        if name.startswith(("_", "mesh_graph", "mesh_poly")):
+        if name.startswith("_"):
             continue
-        values = getattr(canonical, name)
+        source = (
+            mesh_inertia_model if name.startswith(("mesh_graph", "mesh_poly")) else canonical
+        )
+        values = getattr(source, name)
         if not isinstance(values, np.ndarray):
             continue
         target = getattr(hull_model, name)
@@ -737,7 +767,7 @@ def _ensure_mesh_hulls(canonical_spec: Any, canonical: Any, mesh_ids: np.ndarray
     if invalid.size:
         raise ValueError(
             "MuJoCo did not build convex-hull data for pooled meshes "
-            f"{invalid.tolist()} in CONVEX inertia mode"
+            f"{invalid.tolist()} in their declared inertia modes"
         )
     return hull_model
 

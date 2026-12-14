@@ -12,7 +12,7 @@ import numpy as np
 from unisim.backend.isaacgym import worker
 from unisim.backend.isaacgym.dependencies import build_worker_env, resolve_isaacgym_runtime
 from unisim.backend.subprocess_ipc import protocol
-from unisim.entity_state import prepare_scene_reset
+from unisim.scene.entity_state import prepare_scene_reset
 
 
 class SceneClient:

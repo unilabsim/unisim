@@ -54,14 +54,14 @@ from unisim.dr.types import (
     _validate_reset_term,
     validate_tensor_reset_payload,
 )
-from unisim.entities import SceneResetRequest
-from unisim.entity_state import (
+from unisim.scene import SceneCfg, require_scene_composition_support
+from unisim.scene.entities import SceneResetRequest
+from unisim.scene.entity_state import (
     entity_state_snapshot,
     prepare_scene_reset,
     selected_state_rows,
 )
-from unisim.scene import SceneCfg, require_scene_composition_support
-from unisim.scene_layout import CompiledSceneLayout
+from unisim.scene.layout import CompiledSceneLayout
 from unisim.utils.math import (
     np_quat_apply,
     np_quat_apply_inverse,
@@ -263,7 +263,7 @@ class NewtonBackend(SimBackend):
         self._entity_faulted = False
         self._portable_mode = bool(scene.entity_assets)
         if self._portable_mode:
-            from unisim.mjcf_compiler import compose_scene
+            from unisim.scene.mjcf_compiler import compose_scene
 
             composed = compose_scene(
                 scene,
@@ -379,7 +379,6 @@ class NewtonBackend(SimBackend):
         self._tensor_contact_host_dirty: dict[str, Any] = {}
         self._tensor_body_pair_contact_plans: tuple[Any, ...] = ()
         self._tensor_body_pair_contact_a: Any = None
-        self._tensor_body_pair_contact_b: Any = None
         self._tensor_body_pair_contact_keys: Any = None
         self._tensor_body_pair_contact_groups: Any = None
         self._tensor_body_pair_contact_group_a: Any = None
@@ -2555,7 +2554,6 @@ class NewtonBackend(SimBackend):
         )
         self._tensor_body_pair_contact_plans = plans
         self._tensor_body_pair_contact_a = None
-        self._tensor_body_pair_contact_b = None
         self._tensor_body_pair_contact_keys = None
         self._tensor_body_pair_contact_groups = None
         self._tensor_body_pair_contact_group_a = None
@@ -2603,7 +2601,6 @@ class NewtonBackend(SimBackend):
         group_b[groups] = canonical_b
         output_size = len(plans) * self._num_envs
         self._tensor_body_pair_contact_a = body_a
-        self._tensor_body_pair_contact_b = body_b
         self._tensor_body_pair_contact_keys = keys
         self._tensor_body_pair_contact_groups = groups
         self._tensor_body_pair_contact_group_a = group_a

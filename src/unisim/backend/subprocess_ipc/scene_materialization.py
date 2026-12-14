@@ -14,10 +14,10 @@ from typing import Any
 
 import numpy as np
 
-from unisim.entities import EntityInitialState
-from unisim.entity_state import entity_state_snapshot
 from unisim.scene import SceneCfg
-from unisim.scene_layout import CompiledSceneLayout
+from unisim.scene.entities import EntityInitialState
+from unisim.scene.entity_state import entity_state_snapshot
+from unisim.scene.layout import CompiledSceneLayout
 
 
 @dataclass
@@ -380,12 +380,12 @@ def prepare_worker_scene(scene: SceneCfg, num_envs: int, sim_dt: float) -> Prepa
     """Compile entity topology/defaults and explicit inertials before spawning workers."""
     import mujoco
 
-    from unisim.mjcf_compiler import (
+    from unisim.scene.mjcf_compiler import (
         compose_scene,
         compute_variant_initial_state,
         load_entity_source,
     )
-    from unisim.progress import ProgressBar
+    from unisim.utils.progress import ProgressBar
 
     # Isaac workers consume each entity's self_collision flag (IsaacSim through
     # its MJCF converter, IsaacGym through PhysX filter authoring); compilation
@@ -592,7 +592,7 @@ def prepare_worker_scene(scene: SceneCfg, num_envs: int, sim_dt: float) -> Prepa
 
 def full_state_reset_patches(layout: CompiledSceneLayout, qpos: np.ndarray, qvel: np.ndarray):
     """Normalize existing full-state writes into the same entity transaction."""
-    from unisim.entities import EntityStatePatch
+    from unisim.scene.entities import EntityStatePatch
 
     patches = []
     for entity in layout.entities:

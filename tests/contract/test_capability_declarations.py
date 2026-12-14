@@ -18,13 +18,13 @@ from unisim import (
     SupportLevel,
 )
 from unisim.backend.base import PlayCapabilities
-from unisim.dr.types import DomainRandomizationCapabilities, FixedVariantLayout
-from unisim.support import get_adapter_capabilities
-from unisim.validation import (
+from unisim.capabilities.inventory import get_adapter_capabilities
+from unisim.capabilities.validation import (
     SemanticRequirements,
     SemanticValidationError,
     validate_semantic_requirements,
 )
+from unisim.dr.types import DomainRandomizationCapabilities, FixedVariantLayout
 
 
 def runtime_scope() -> CapabilityScope:

@@ -22,8 +22,8 @@ from unisim.backend.isaacsim.raw_usd_cache import (
     resolve_raw_usd_cache_root,
 )
 from unisim.dr.types import FixedVariantPlan, ModelSourceDescriptor, TensorResetRandomizationPayload
-from unisim.entities import EntityInitialState, EntityVariantBinding, SceneEntitySpec
 from unisim.scene import SceneCfg
+from unisim.scene.entities import EntityInitialState, EntityVariantBinding, SceneEntitySpec
 
 
 def _tensor_reset_payload(**fields: np.ndarray) -> TensorResetRandomizationPayload:

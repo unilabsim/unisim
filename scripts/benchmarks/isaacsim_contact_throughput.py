@@ -31,8 +31,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from unisim import create_backend  # noqa: E402
 from unisim.dr.types import ModelSourceDescriptor  # noqa: E402
-from unisim.entities import EntityInitialState, SceneEntitySpec  # noqa: E402
 from unisim.scene import SceneCfg  # noqa: E402
+from unisim.scene.entities import EntityInitialState, SceneEntitySpec  # noqa: E402
 
 
 def _worker_gpu_bytes(pid: int) -> int | None:

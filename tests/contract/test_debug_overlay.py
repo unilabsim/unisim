@@ -15,7 +15,7 @@ from unisim.backend.base import (
     PlayCapabilities,
     validate_debug_overlays,
 )
-from unisim.fake import FakeBackend
+from unisim.backend.fake import FakeBackend
 
 # Constructor-guaranteed private state that SDK-free skeleton instances
 # (built via __new__ without __init__) must declare explicitly, so capability

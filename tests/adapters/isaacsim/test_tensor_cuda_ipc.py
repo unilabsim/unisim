@@ -27,8 +27,8 @@ from unisim.backend.isaacsim.tensor_ipc import (
 from unisim.backend.isaacsim.worker import _dispatch
 from unisim.backend.subprocess_ipc import protocol
 from unisim.backend.subprocess_ipc.cuda_ipc import CudaIpcEventHandle, CudaIpcMemHandle
+from unisim.capabilities.inventory import _assert_tensor_platform_capabilities
 from unisim.dr.types import TensorResetRandomizationPayload
-from unisim.support import _assert_tensor_platform_capabilities
 
 
 def _arena_payload(
@@ -1910,8 +1910,8 @@ def test_native_mapped_worker_selected_reset_parity(tmp_path: Path) -> None:
     torch = pytest.importorskip("torch")
     pytest.importorskip("mujoco")
     from unisim.dr.types import ModelSourceDescriptor
-    from unisim.entities import SceneEntitySpec
     from unisim.scene import SceneCfg
+    from unisim.scene.entities import SceneEntitySpec
 
     robot = tmp_path / "robot.xml"
     robot.write_text(

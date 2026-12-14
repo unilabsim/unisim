@@ -249,6 +249,69 @@ def _mesh_sources(tmp_path: Path) -> tuple[Path, Path]:
     return canonical, variant
 
 
+def _absent_mesh_slot_sources(tmp_path: Path) -> tuple[Path, Path]:
+    (tmp_path / "cube.obj").write_text(
+        "".join(
+            f"v {x} {y} {z}\n"
+            for x in (-0.01, 0.01)
+            for y in (-0.01, 0.01)
+            for z in (-0.01, 0.01)
+        )
+    )
+
+    def geoms(prefix: str, count: int) -> str:
+        return "".join(
+            f'<geom name="{prefix}_{index}" type="mesh" mesh="cube" '
+            f'pos="{0.03 * (index % 5)} {0.03 * (index // 5)} 0"/>'
+            for index in range(count)
+        )
+
+    def scene(object_geoms: int) -> str:
+        return f"""<mujoco>
+  <asset><mesh name="cube" file="{tmp_path / "cube.obj"}"/></asset>
+  <worldbody>
+    <geom name="floor" type="plane" size="5 5 0.1"/>
+    <body name="other" pos="-1 0 0.5"><freejoint/>{geoms("other", 30)}</body>
+    <body name="obj" pos="1 0 0.0095"><freejoint/>{geoms("obj", object_geoms)}</body>
+  </worldbody>
+</mujoco>"""
+
+    paths = (tmp_path / "canonical.xml", tmp_path / "variant.xml")
+    paths[0].write_text(scene(30))
+    paths[1].write_text(scene(2))
+    return paths
+
+
+def _write_nonconvex_mesh_variant(
+    path: Path, *, scale: float, maxhullvert: int
+) -> None:
+    spec = mujoco.MjSpec()
+    vertices: list[tuple[float, float, float]] = []
+    faces: list[int] = []
+    for center, extent in (
+        ((0.0, 0.0, 0.0), (0.2, 0.08, 0.05)),
+        ((0.3, 0.1, 0.02), (0.06, 0.2, 0.04)),
+    ):
+        box_vertices, box_faces = _box(extent)
+        offset = len(vertices)
+        vertices.extend(
+            tuple(scale * (np.asarray(vertex) + np.asarray(center)))
+            for vertex in box_vertices
+        )
+        faces.extend(index + offset for index in box_faces)
+    _add_mesh(spec, "object_mesh", vertices, faces)
+    spec.mesh("object_mesh").maxhullvert = maxhullvert
+    body = spec.worldbody.add_body(name="object")
+    body.add_freejoint(name="root")
+    body.add_geom(
+        name="object_geom",
+        type=mujoco.mjtGeom.mjGEOM_MESH,
+        meshname="object_mesh",
+    )
+    spec.compile()
+    spec.to_file(str(path))
+
+
 def _assert_cpu_mesh_contact(path: Path) -> None:
     model = mujoco.MjModel.from_xml_path(str(path))
     data = mujoco.MjData(model)
@@ -259,6 +322,37 @@ def _assert_cpu_mesh_contact(path: Path) -> None:
         {int(contact.geom1), int(contact.geom2)} == {surface, obj}
         for contact in data.contact[: data.ncon]
     )
+
+
+@pytest.mark.parametrize("num_envs", [1, 2])
+def test_absent_mesh_slots_do_not_inflate_broadphase(tmp_path: Path, num_envs: int) -> None:
+    warp = _require_cuda()
+    import torch
+
+    paths = _absent_mesh_slot_sources(tmp_path)
+    plan = FixedVariantPlan(
+        assignment=np.ones(num_envs, dtype=np.int32),
+        variants=tuple(ModelSourceDescriptor(str(path)) for path in paths),
+        layout=FixedVariantLayout.UNIFORM_PUBLIC_LAYOUT,
+    )
+    backend = MjwarpBackend(
+        SceneCfg(model_file=str(paths[0]), fixed_variant_plan=plan),
+        num_envs=num_envs,
+        sim_dt=0.002,
+        nconmax=512,
+    )
+    try:
+        assert backend._device_model.geom_dataid.shape[0] == max(num_envs, 2)
+        backend.step_tensor(
+            torch.zeros((num_envs, 0), dtype=torch.float32, device="cuda"), nsteps=1
+        )
+        warp.synchronize()
+        data = backend._device_data
+        assert np.all(data.ncollision.numpy() <= 4)
+        assert np.all(data.nacon.numpy() > 0)
+        np.testing.assert_array_equal(data.overflow.numpy(), np.zeros(num_envs, dtype=np.int32))
+    finally:
+        backend.close()
 
 
 def test_pooled_meshes_have_hulls_without_public_layout_changes(tmp_path: Path) -> None:
@@ -281,6 +375,43 @@ def test_pooled_meshes_have_hulls_without_public_layout_changes(tmp_path: Path) 
             assert canonical.mesh_graphadr[mesh_id] >= 0
             assert canonical.mesh_polynum[mesh_id] > 0
             assert canonical.mesh_polyadr[mesh_id] >= 0
+
+
+@pytest.mark.parametrize("maxhullvert", [-1, 8], ids=["full-hull", "maxhullvert"])
+def test_pooled_nonconvex_mesh_hull_matches_independent_compile(
+    tmp_path: Path, maxhullvert: int
+) -> None:
+    paths = (tmp_path / "nonconvex_a.xml", tmp_path / "nonconvex_b.xml")
+    for path, scale in zip(paths, (1.0, 1.3), strict=True):
+        _write_nonconvex_mesh_variant(path, scale=scale, maxhullvert=maxhullvert)
+
+    realization = variants.prepare_fixed_variants(_plan(paths), sim_dt=0.005)
+
+    canonical = realization.canonical_model
+    geom_id = canonical.geom("object_geom").id
+    pooled_mesh_id = int(realization.geom_dataid[1, geom_id])
+    reference = mujoco.MjModel.from_xml_path(str(paths[1]))
+    assert canonical.mesh_polynum[pooled_mesh_id] == reference.mesh_polynum[0]
+    for field in ("mesh_polynormal", "mesh_polyvert"):
+        expected_start = int(reference.mesh_polyadr[0])
+        expected_stop = expected_start + int(reference.mesh_polynum[0])
+        actual_start = int(canonical.mesh_polyadr[pooled_mesh_id])
+        actual_stop = actual_start + int(canonical.mesh_polynum[pooled_mesh_id])
+        if field == "mesh_polynormal":
+            expected = reference.mesh_polynormal[expected_start:expected_stop]
+            actual = canonical.mesh_polynormal[actual_start:actual_stop]
+        else:
+            expected_vertex_start = int(reference.mesh_polyvertadr[expected_start])
+            expected_vertex_stop = int(reference.mesh_polyvertadr[expected_stop - 1]) + int(
+                reference.mesh_polyvertnum[expected_stop - 1]
+            )
+            actual_vertex_start = int(canonical.mesh_polyvertadr[actual_start])
+            actual_vertex_stop = int(canonical.mesh_polyvertadr[actual_stop - 1]) + int(
+                canonical.mesh_polyvertnum[actual_stop - 1]
+            )
+            expected = reference.mesh_polyvert[expected_vertex_start:expected_vertex_stop]
+            actual = canonical.mesh_polyvert[actual_vertex_start:actual_vertex_stop]
+        np.testing.assert_array_equal(actual, expected)
 
 
 def test_visual_only_shell_mesh_does_not_request_a_hull(tmp_path: Path) -> None:

@@ -14,9 +14,9 @@ from unisim import (
     assert_floating_root_servo_conformance,
     create_backend,
 )
-from unisim.entities import ModelSourceDescriptor, SceneEntitySpec
-from unisim.floating_root_servo import FloatingRootServo, clip_vector_norm
+from unisim.backend.floating_root_servo import FloatingRootServo, clip_vector_norm
 from unisim.scene import SceneCfg
+from unisim.scene.entities import ModelSourceDescriptor, SceneEntitySpec
 from unisim.utils.math import (
     np_quat_apply,
     np_quat_conjugate,

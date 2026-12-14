@@ -5,9 +5,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from unisim.entities import EntityStatePatch, SceneResetRequest
-from unisim.entity_state import entity_state_snapshot, prepare_scene_reset
-from unisim.scene_layout import CompiledSceneLayout, EntityLayout, JointLayout
+from unisim.scene.entities import EntityStatePatch, SceneResetRequest
+from unisim.scene.entity_state import entity_state_snapshot, prepare_scene_reset
+from unisim.scene.layout import CompiledSceneLayout, EntityLayout, JointLayout
 
 _S = np.sqrt(0.5)
 _IDENTITY = [1.0, 0.0, 0.0, 0.0]

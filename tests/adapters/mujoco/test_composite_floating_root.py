@@ -5,15 +5,15 @@ import pytest
 
 from unisim import create_backend
 from unisim.dr.types import ModelSourceDescriptor
-from unisim.entities import (
+from unisim.scene import SceneCfg
+from unisim.scene.entities import (
     EntityInitialState,
     EntityStatePatch,
     SceneEntitySpec,
     SceneResetRequest,
 )
-from unisim.entity_state import entity_state_snapshot, prepare_scene_reset
-from unisim.mjcf_compiler import compose_scene
-from unisim.scene import SceneCfg
+from unisim.scene.entity_state import entity_state_snapshot, prepare_scene_reset
+from unisim.scene.mjcf_compiler import compose_scene
 
 mujoco = pytest.importorskip("mujoco")
 mjbatch = pytest.importorskip("mjbatch")

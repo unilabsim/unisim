@@ -27,11 +27,11 @@ from unisim.dr.types import (  # noqa: E402
     ModelSourceDescriptor,
     TensorResetRandomizationPayload,
 )  # noqa: E402
-from unisim.entities import (  # noqa: E402
+from unisim.scene import SceneCfg  # noqa: E402
+from unisim.scene.entities import (  # noqa: E402
     EntityVariantBinding,
     SceneEntitySpec,
 )
-from unisim.scene import SceneCfg  # noqa: E402
 
 
 def _primitive_xml(radius: str, mass: str, height: str, gravity: str = "-9.81") -> str:
@@ -671,7 +671,7 @@ def test_uniform_entity_composition_releases_noncanonical_loaded_models(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from unisim.mjcf_compiler import compose_scene
+    from unisim.scene.mjcf_compiler import compose_scene
 
     obj_path = tmp_path / "tetrahedron.obj"
     obj_path.write_text(TETRAHEDRON_OBJ)

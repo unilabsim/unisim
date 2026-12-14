@@ -12,7 +12,7 @@ MuJoCo 与 MJWarp 的 tensor state view 和 tensor reset 使用模型完整的 M
 
 `get_joint_range()` 不传参数时返回完整关节限位表。传入 `names` 时，MuJoCo、MJWarp 与 Newton 适配器按名称选择 hinge 或 slide 关节，保留请求顺序（包括重复名称），并返回 `(N, 2)` 构造/default 位置上下限；hinge 使用弧度，slide 使用米。未知名称和非标量关节以 `ValueError` 快速失败；未启用限位的标量关节返回 `[-inf, inf]`。名称到模型的映射保留在适配器内部，并与 qpos 地址无关。Newton portable 场景使用全限定 `entity/joint` 名称；由于公共结果没有环境轴，实际使用的 variants 必须具有一致默认限位。
 
-`unisim-core` 拥有公共物理契约、后端能力、适配器工厂边界、引擎原生资源、一致性检查，以及预留的 benchmark case/result schema。它不依赖 UniLab、Hydra、Torch、Gymnasium、learner、runner 或任务代码。
+`unisim-core` 拥有公共物理契约、后端能力、适配器工厂边界、引擎原生资源和一致性检查。它不依赖 UniLab、Hydra、Torch、Gymnasium、learner、runner 或任务代码。
 
 UniLab 拥有 task/env/manager 生命周期、Hydra owner YAML、机器人资产、训练、checkpoint 和 sim2sim 策略 I/O。UniLab 将任务拥有的场景与随机化输入转换为 UniSim 契约。
 

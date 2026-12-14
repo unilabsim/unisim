@@ -10,8 +10,8 @@ import pytest
 from unisim import IsaacSimBackend
 from unisim.backend.subprocess_ipc import protocol
 from unisim.dr.types import ModelSourceDescriptor
-from unisim.entities import SceneEntitySpec
 from unisim.scene import SceneCfg
+from unisim.scene.entities import SceneEntitySpec
 
 
 class _Context:

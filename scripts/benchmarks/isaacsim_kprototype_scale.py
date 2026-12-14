@@ -44,8 +44,8 @@ import torch
 from unisim import create_backend
 from unisim.backend.isaacsim.raw_usd_cache import ENV_RAW_USD_CACHE, ENV_ROLE_USD_CACHE
 from unisim.dr.types import FixedVariantLayout, FixedVariantPlan, ModelSourceDescriptor
-from unisim.entities import EntityInitialState, EntityVariantBinding, SceneEntitySpec
 from unisim.scene import SceneCfg
+from unisim.scene.entities import EntityInitialState, EntityVariantBinding, SceneEntitySpec
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ASSETS_ROOT = Path("/home/user/ws/unilabsim2/unisimtoolreal")

@@ -119,7 +119,7 @@ def test_real_cuda_portable_joint_range_qualified_names_and_variant_defaults(
     tmp_path: Path,
 ) -> None:
     pytest.importorskip("torch")
-    from unisim.entities import EntityStatePatch, SceneResetRequest
+    from unisim.scene.entities import EntityStatePatch, SceneResetRequest
 
     from .test_multi_entity_feasibility import _backend, _scene
 

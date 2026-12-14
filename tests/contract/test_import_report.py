@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from unisim.inspection import (
+from unisim.capabilities.inspection import (
     ConfigurationField,
     ConfigurationProvenance,
     ImportReport,

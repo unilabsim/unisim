@@ -7,15 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from unisim.scene_layout import CompiledSceneLayout
-
-
-@dataclass(frozen=True)
-class _ExpectedBodyProperties:
-    name: str
-    mass: float
-    com: tuple[float, float, float]
-    inertia: tuple[tuple[float, float, float], ...]
+from unisim.scene.layout import CompiledSceneLayout
 
 
 @dataclass(frozen=True)

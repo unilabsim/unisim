@@ -12,6 +12,8 @@ UniSim is the extracted, backend-neutral physics layer used by UniLab. UniLab re
 
 ## Installation
 
+Requires Python `>=3.11,<3.14`.
+
 ```bash
 pip install unisim-core                         # base contract, factory, and fake backend
 pip install "unisim-core[<adapter-extra>]"      # add one optional engine runtime
@@ -38,7 +40,7 @@ backend.step_tensor(ctrl)                       # hot path: validated Torch tens
 
 Each adapter fails closed with an actionable, backend-specific diagnostic when its optional runtime is missing; no backend is silently downgraded to another engine. Engine-native model and data objects never escape the adapter. Training state, sensors, stepping, and selected reset negotiate `get_tensor_capabilities()` and use the public Torch lifecycle; NumPy remains only in explicit cold metadata, host transaction, playback, rendering, and serialization leaves.
 
-A deterministic `FakeBackend` and the `assert_backend_conformance` helper let consumers test task code without an engine installed. `BenchmarkCase` and `BenchmarkResult` are reserved schema extension points for a future benchmark package; this repository does not implement a workload runner.
+A deterministic `FakeBackend` and the `assert_backend_conformance` helper let consumers test task code without an engine installed.
 
 External worker roots can be configured with `UNISIM_ISAACGYM_HOME`, `UNISIM_ISAACGYM_PYTHON`, `UNISIM_ISAACSIM_HOME`, and `UNISIM_ISAACSIM_PYTHON`. Only the `UNISIM_*` spellings are read; the retired `UNILAB_*` names have no effect.
 
@@ -50,10 +52,11 @@ External worker roots can be configured with `UNISIM_ISAACGYM_HOME`, `UNISIM_ISA
 - [Adapter support matrix](docs/en/support-matrix.md) — installation, runtime, platform, and playback requirements
 - [UniLab migration](docs/en/migration.md) — moving from the historical UniLab backend layer
 - [Mocap and reset randomization](docs/en/mocap-reset-contract.md) — selected-world mocap poses and MJWarp reset fields
-- [Benchmark API reservation](docs/en/benchmark-api.md) — reserved benchmark result schemas
 - [Ray-query plugin contract](docs/en/ray-query.md) — backend-neutral ray caster lifecycle, capabilities, and plugin boundary
 - [Tactile sensor plugin contract](docs/en/tactile-sensors.md) — backend-neutral tactile lifecycle, scene geometry, and observation metadata
 - [Ray tensor lifecycle](docs/en/adr-ray-tensor-lifecycle.md) — caller-owned pose sources, packed/device-resident ray data planes, and stream/output ownership
+- [Batch-render plugin contract](docs/en/batch-render.md) — backend-neutral camera rendering lifecycle, capabilities, and MuJoCo visual-scene projection
+- [Batch-render contract ADR](docs/en/adr-batch-render.md) — one canonical scene, cold-path camera binding, and output ownership
 - [Release runbook](docs/en/release.md) — TestPyPI checks and automated production publishing
 - [SuperDex CPU profile](docs/en/superdex.md) — experimental adapter and native-asset details
 

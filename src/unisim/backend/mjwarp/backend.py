@@ -49,13 +49,32 @@ from unisim.backend.base import (
     TrackedBodyStateViews,
     normalize_play_render_mode,
 )
+from unisim.backend.floating_root_servo import (
+    FLOATING_ROOT_SERVO_GAINS,
+    FloatingRootServo,
+    FloatingRootServoConfig,
+    FloatingRootServoGainBatch,
+    FloatingRootServoWrench,
+    selected_servo_rows,
+)
 from unisim.backend.graph_capture import (
+    CaptureSafeRelease,
     DeviceVerdicts,
     ExternalGraphCapture,
     GraphCaptureError,
+    capture_scope_active,
     closing_capture,
+    release_parked,
 )
 from unisim.backend.model_index import CompiledModelIndex
+from unisim.capabilities.inspection import (
+    ConfigurationField,
+    ConfigurationProvenance,
+    ConfigurationScope,
+    ImportReport,
+    compare_configuration,
+    mujoco_model_configuration,
+)
 from unisim.dr._host import interval_payload_to_host, reset_payload_to_host_dict
 from unisim.dr.types import (
     ACTUATOR_GAIN_MASK_FIELDS,
@@ -91,35 +110,24 @@ from unisim.dr.types import (
     require_op_body_ids,
     validate_tensor_reset_payload,
 )
-from unisim.entities import SceneResetRequest
-from unisim.entity_state import (
+from unisim.perception.ray_query import (
+    RayCollisionDescription,
+    RayGeometryState,
+    RaySceneDescription,
+)
+from unisim.scene import SceneCfg, require_scene_composition_support
+from unisim.scene.entities import SceneResetRequest
+from unisim.scene.entity_state import (
     entity_state_snapshot,
     prepare_scene_reset,
     row_columns,
     selected_state_rows,
 )
-from unisim.floating_root_servo import (
-    FLOATING_ROOT_SERVO_GAINS,
-    FloatingRootServo,
-    FloatingRootServoConfig,
-    FloatingRootServoGainBatch,
-    FloatingRootServoWrench,
-    selected_servo_rows,
-)
-from unisim.inspection import (
-    ConfigurationField,
-    ConfigurationProvenance,
-    ConfigurationScope,
-    ImportReport,
-    compare_configuration,
-    mujoco_model_configuration,
-)
-from unisim.ray_query import RayCollisionDescription, RayGeometryState, RaySceneDescription
-from unisim.scene import SceneCfg, require_scene_composition_support
-from unisim.scene_layout import CompiledSceneLayout
+from unisim.scene.layout import CompiledSceneLayout
 from unisim.utils.math import np_quat_apply_inverse
 
 from ..body_state import copy_selected_body_state
+from ..floating_root_servo import resolve_floating_root_servo_layout
 from ..mujoco.actuators import mujoco_servo_actuator_masks, resolve_actuator_gain_target_mask
 from ..mujoco.sensor_metadata import classify_mujoco_sensor
 from ..ray_scene import (
@@ -127,8 +135,12 @@ from ..ray_scene import (
     ray_scene_from_mujoco_model,
     ray_site_frames_from_mujoco_model,
 )
+from ..render_scene import (
+    RenderProjection,
+    require_canonical_render_scene,
+    require_pinned_render_sizes,
+)
 from ..reset_impact import bind_reset_impacts
-from ..root_servo import resolve_floating_root_servo_layout
 from .dependencies import load_mjwarp_dependencies
 from .materialization import materialize_scene
 from .playback import run_mjwarp_playback, validate_mjwarp_visual_model
@@ -225,7 +237,6 @@ class _MjwarpBodyPairContactIndex:
     stride: int
     plan_names: tuple[str, ...]
     body_a: Any
-    body_b: Any
     keys: Any
     groups: Any
     group_a: Any
@@ -298,10 +309,18 @@ def _cuda_graph_eligibility(warp: Any, device: Any) -> tuple[bool, str | None]:
 
 
 class _EventCompletionToken(CompletionToken):
-    """Backend-owned completion receipt with its ordered CUDA event."""
+    """Backend-owned completion receipt with its ordered CUDA event.
+
+    Both read gates await the step for the backend's host bookkeeping: the
+    host-blocking ``synchronize()`` and the stream-ordered ``event.wait(stream)``.
+    """
 
     def __init__(
-        self, token: CompletionToken, event: Any, after_wait: Callable[[], None] | None = None
+        self,
+        token: CompletionToken,
+        event: Any,
+        after_wait: Callable[[], None] | None = None,
+        on_await: Callable[[], None] | None = None,
     ) -> None:
         object.__setattr__(self, "contract_version", token.contract_version)
         object.__setattr__(self, "operation", token.operation)
@@ -309,14 +328,19 @@ class _EventCompletionToken(CompletionToken):
         object.__setattr__(self, "producer_id", token.producer_id)
         self.event = event
         self.after_wait = after_wait
+        self.on_await = on_await
 
     def wait_before_read(self, stream: Any | None = None) -> None:
         if stream is None:
             self.event.synchronize()
+            if self.on_await is not None:
+                self.on_await()
             if self.after_wait is not None:
                 self.after_wait()
             return
         self.event.wait(stream)
+        if self.on_await is not None:
+            self.on_await()
 
 
 class _CapturedStepCompletionToken(CompletionToken):
@@ -328,24 +352,29 @@ class _CapturedStepCompletionToken(CompletionToken):
     must use the owner's replay ordering instead of this receipt.
     """
 
-    def __init__(self, token: CompletionToken, stream: Any) -> None:
+    def __init__(
+        self, token: CompletionToken, stream: Any, on_await: Callable[[], None] | None = None
+    ) -> None:
         object.__setattr__(self, "contract_version", token.contract_version)
         object.__setattr__(self, "operation", token.operation)
         object.__setattr__(self, "sequence", token.sequence)
         object.__setattr__(self, "producer_id", token.producer_id)
         self.stream = stream
+        self.on_await = on_await
 
     def wait_before_read(self, stream: Any | None = None) -> None:
         if stream is not None and getattr(stream, "cuda_stream", None) == getattr(
             self.stream, "cuda_stream", None
         ):
+            if self.on_await is not None:
+                self.on_await()
             return
         raise GraphCaptureError(
             "a captured mjwarp step receipt orders only readers on its capture/replay stream"
         )
 
 
-class MjwarpBackend(SimBackend):
+class MjwarpBackend(RenderProjection, SimBackend):
     """Independent CUDA backend exposed through the host NumPy profile.
 
     State and control cross the host/device boundary only at explicit
@@ -410,6 +439,13 @@ class MjwarpBackend(SimBackend):
     _reset_scratch_model_rows_uniform: bool = True
     _cuda_graph_disable_reason: str | None
     _device_xfrc_pending: bool
+    # Sequence of the newest ``step_tensor`` receipt that no read gate has
+    # awaited yet (``None`` once awaited, or once the backend synchronized the
+    # device after publishing it).  It is distinct from ``_host_cache_stale``:
+    # awaiting a receipt orders device readers and leaves the host NumPy cache
+    # behind, while a tensor reset or a mocap write makes that cache stale
+    # without any step being pending.
+    _pending_step_sequence: int | None = None
     # Guard for the sensor columns the position/velocity kernels read from the
     # live contact records (None when the model has none).
     # ``_contact_record_frozen`` marks the interval between a reset and the
@@ -446,7 +482,7 @@ class MjwarpBackend(SimBackend):
         try:
             require_scene_composition_support(scene, "mjwarp")
             if scene.entity_assets:
-                from unisim.mjcf_compiler import compose_scene
+                from unisim.scene.mjcf_compiler import compose_scene
 
                 self._composed_scene = compose_scene(scene, num_envs, sim_dt)
                 scene = replace(
@@ -848,6 +884,7 @@ class MjwarpBackend(SimBackend):
         # after a device step or a reset/forward lifecycle barrier. Keeping the
         # Warp storage alive lets D2H copies target the public NumPy cache
         # directly instead of allocating a temporary array on every refresh.
+        self._pinned_storage_owners: list[CaptureSafeRelease] = []
         self._qpos_cache_storage, self._qpos_cache = self._allocate_pinned_host_cache(
             self._device_data.qpos
         )
@@ -903,7 +940,7 @@ class MjwarpBackend(SimBackend):
             )
 
     def _initialize_entities(self, scene: SceneCfg) -> None:
-        from unisim.mjcf_compiler import _layout_without_geoms, compile_scene_layout
+        from unisim.scene.mjcf_compiler import _layout_without_geoms, compile_scene_layout
 
         assert self._composed_scene is not None
         layout = compile_scene_layout(self._cpu_model, scene.entity_assets)
@@ -1011,6 +1048,7 @@ class MjwarpBackend(SimBackend):
         )
 
     def _require_entity_healthy(self) -> None:
+        release_parked()  # a host-side entry outside any capture
         if getattr(self, "_entity_faulted", False):
             raise RuntimeError("MJWarp backend is faulted after native submission; reconstruct it")
         if getattr(self, "_entity_closed", False):
@@ -1125,13 +1163,31 @@ class MjwarpBackend(SimBackend):
         self._require_entity_healthy()
         return ray_site_frames_from_mujoco_model(self._cpu_model, site_names)
 
+    def _require_render_projection(self) -> None:
+        self._require_entity_healthy()
+        require_canonical_render_scene(
+            fixed_variants=self._fixed_variant_realization is not None,
+            generated_terrain=self.terrain_origins is not None,
+        )
+
+    def _visual_model(self) -> Any:
+        """Compile the shared visual twin from the playback model path."""
+        return self._mujoco.MjModel.from_xml_path(str(self.get_playback_model()))
+
+    def _physics_model(self) -> Any:
+        return self._cpu_model
+
+    def _current_geom_sizes(self) -> np.ndarray:
+        self._require_fresh_dr_mirror("geom_size")
+        return self._dr_geom_size
+
     def get_entity_names(self) -> tuple[str, ...]:
         return tuple(entity.name for entity in self.get_scene_layout().entities)
 
     def get_entity_default_state(
         self, entity: str, env_ids: Sequence[int] | np.ndarray | None = None
     ) -> Mapping[str, np.ndarray]:
-        from unisim.entity_state import selected_state_rows
+        from unisim.scene.entity_state import selected_state_rows
 
         layout = self.get_scene_layout()
         owner = layout.get_entity(entity)
@@ -2007,6 +2063,9 @@ class MjwarpBackend(SimBackend):
             device="cpu",
             pinned=True,
         )
+        # Warp frees pinned memory with cudaFreeHost in the array finalizer,
+        # which a capture forbids: park a storage collected during one.
+        self._pinned_storage_owners.append(CaptureSafeRelease(storage))
         return storage, storage.numpy()
 
     def _refresh_host_cache(self) -> None:
@@ -2028,6 +2087,9 @@ class MjwarpBackend(SimBackend):
                 "mjwarp host synchronization is not allowed inside an external CUDA graph capture"
             )
         self._warp.synchronize_device()
+        # Nothing published before this device-wide barrier is still running,
+        # so no earlier step receipt remains to be awaited.
+        self._pending_step_sequence = None
 
     def _refresh_tracked_body_state_device(self) -> None:
         """Refresh only tracked body sensors for the final generalized state.
@@ -2327,6 +2389,9 @@ class MjwarpBackend(SimBackend):
             )
         if rule == "unit_quat":
             return torch.isfinite(value).all() & ((value.norm(dim=-1) - 1.0).abs() <= 1e-5).all()
+        if rule == "servo_target":
+            quat = value[..., 3:7]
+            return (quat.norm(dim=-1) > torch.finfo(value.dtype).tiny).all()
         raise ValueError(f"unknown mjwarp tensor value rule {rule!r}")
 
     def _torch_true_flag_value(self, device: Any) -> Any:
@@ -2339,11 +2404,13 @@ class MjwarpBackend(SimBackend):
 
     def _torch_rule_error(self, name: str, rule: str) -> str:
         if rule == "rows":
-            return f"mjwarp tensor env_indices must contain unique values in [0, {self._num_envs})"
+            return f"mjwarp tensor {name} must contain unique values in [0, {self._num_envs})"
         if rule == "finite":
             return f"mjwarp tensor {name} must contain finite values"
         if rule == "non_negative":
             return f"mjwarp tensor {name} must be non-negative"
+        if rule == "servo_target":
+            return "floating-root servo target quaternion must be non-zero"
         if rule == "solref":
             return f"mjwarp tensor {name} requires two positive or two non-positive values"
         if rule == "solimp":
@@ -2422,6 +2489,7 @@ class MjwarpBackend(SimBackend):
             raise ValueError("completion requires the ordered Torch stream device")
         if self._external_capture is not None:
             self._completion_sequence += 1
+            self._pending_step_sequence = self._completion_sequence
             return _CapturedStepCompletionToken(
                 CompletionToken(
                     contract_version=COMPLETION_CONTRACT_VERSION,
@@ -2430,6 +2498,7 @@ class MjwarpBackend(SimBackend):
                     producer_id=self._completion_producer_id,
                 ),
                 stream,
+                partial(self._note_step_receipt_awaited, self._completion_sequence),
             )
         event = torch.cuda.Event()
         event.record(stream)
@@ -2445,7 +2514,19 @@ class MjwarpBackend(SimBackend):
             if self._solver_capacity is not None and self._solver_capacity.enabled
             else None
         )
-        return _EventCompletionToken(token, event, after_wait)
+        self._pending_step_sequence = token.sequence
+        return _EventCompletionToken(
+            token, event, after_wait, partial(self._note_step_receipt_awaited, token.sequence)
+        )
+
+    def _note_step_receipt_awaited(self, sequence: int) -> None:
+        """Release the step gate once its own receipt passed a public read gate.
+
+        A receipt that was superseded by a newer step does not release the
+        gate: the newest step is the one device interval staging follows.
+        """
+        if self._pending_step_sequence == sequence:
+            self._pending_step_sequence = None
 
     def _torch_execution_stream(self, device: Any) -> Any:
         """Return the backend-owned Torch view of Warp's current stream."""
@@ -3076,8 +3157,14 @@ class MjwarpBackend(SimBackend):
         the mode the Torch capture was opened with (``torch.cuda.graph``
         defaults to ``"global"``). Backend-owned graphs are bypassed so their
         MJWarp kernels are recorded directly, and tensor value checks latch
-        into :meth:`tensor_validation_verdicts`. ``step_tensor`` and
-        ``set_state_tensor_mask`` are capturable once each has run eagerly.
+        into :meth:`tensor_validation_verdicts`. ``step_tensor``,
+        ``set_state_tensor_mask`` and the floating-root servo target and gain
+        tensor setters are capturable once each has run eagerly. The cyclic
+        garbage collector is suspended while the scope is active so no graph
+        finalizer runs inside the capture; a pinned host storage that a
+        collection reaches during a capture is parked by
+        :class:`~unisim.backend.graph_capture.CaptureSafeRelease` and released
+        at the next host-side entry.
         """
         import torch
 
@@ -3112,19 +3199,20 @@ class MjwarpBackend(SimBackend):
             capture_mode=modes[capture_error_mode],
         )
         self._external_capture = capture
-        try:
-            with (
-                closing_capture(capture),
-                self._warp.ScopedDevice(self._warp.get_device(f"cuda:{device.index}")),
-                self._warp.ScopedStream(warp_stream, sync_enter=False),
-                warp_capture,
-            ):
-                yield capture
-            # Warp's handle owns the deferred frees of capture-time temporaries;
-            # it must live as long as the owner's graph.
-            capture.backend_graph = warp_capture.graph
-        finally:
-            self._external_capture = None
+        with _suspend_gc(), capture_scope_active():
+            try:
+                with (
+                    closing_capture(capture),
+                    self._warp.ScopedDevice(self._warp.get_device(f"cuda:{device.index}")),
+                    self._warp.ScopedStream(warp_stream, sync_enter=False),
+                    warp_capture,
+                ):
+                    yield capture
+                # Warp's handle owns the deferred frees of capture-time temporaries;
+                # it must live as long as the owner's graph.
+                capture.backend_graph = warp_capture.graph
+            finally:
+                self._external_capture = None
 
     def tensor_validation_verdicts(self) -> DeviceVerdicts | None:
         if not self._defer_tensor_validation and not len(self._tensor_verdicts):
@@ -3543,7 +3631,6 @@ class MjwarpBackend(SimBackend):
             stride=stride,
             plan_names=names,
             body_a=body_a,
-            body_b=body_b,
             keys=keys,
             groups=groups,
             group_a=group_a,
@@ -4656,7 +4743,8 @@ class MjwarpBackend(SimBackend):
     def get_floating_root_servo_wrench_tensor(self, body_name: str) -> FloatingRootServoWrench:
         return self._floating_root_servo(body_name).wrench_tensor()
 
-    def _floating_root_servo_rows(self, env_indices: Any, device: Any) -> Any:
+    def _floating_root_servo_rows(self, env_indices: Any, device: Any) -> tuple[Any, Any]:
+        """Return selected rows and the device flag for unique in-range values."""
         import torch
 
         if not isinstance(env_indices, torch.Tensor):
@@ -4670,16 +4758,32 @@ class MjwarpBackend(SimBackend):
         )
         if rows.device != device:
             raise ValueError("floating-root servo target and env_indices must share one device")
-        if rows.shape[0]:
-            ordered = rows.sort().values
-            valid = bool((ordered[0] >= 0) and (ordered[-1] < self._num_envs))
-            if rows.shape[0] > 1:
-                valid = valid and bool((ordered[1:] != ordered[:-1]).all())
-            if not valid:
-                raise ValueError(
-                    f"floating-root servo env_indices must be unique in [0, {self._num_envs})"
-                )
-        return rows
+        valid = (
+            self._torch_rows_flag(rows) if rows.shape[0] else self._torch_true_flag_value(device)
+        )
+        return rows, valid
+
+    def _validate_floating_root_servo_write(
+        self, name: str, rule: str, value: Any, rows: Any, rows_valid: Any
+    ) -> None:
+        """Latch the value rules of one servo write; one read when eager, none when deferred."""
+        checks: list[tuple[str, str, Any, Any]] = []
+        if rows is not None:
+            checks.append(("floating-root servo env_indices", "rows", rows, rows_valid))
+        checks.append((name, rule, value, self._torch_value_flag(rule, value)))
+        self._validate_torch_fused(checks)
+
+    def _write_floating_root_servo(self, table: Any, values: Any, rows: Any) -> None:
+        """Copy full-width or selected rows on the execution stream.
+
+        Deferred validation latches the row verdict instead of reading it, so the
+        rows are clamped before the scatter: an invalid selection is reported at
+        the owner's flush instead of tripping a device-side assert here.
+        """
+        if rows is None:
+            table.copy_(values, non_blocking=True)
+            return
+        table.index_copy_(0, rows.clamp(0, self._num_envs - 1), values)
 
     def set_floating_root_servo_target_tensor(
         self, body_name: str, pose: Any, env_indices: Any = None
@@ -4688,8 +4792,8 @@ class MjwarpBackend(SimBackend):
 
         servo = self._floating_root_servo(body_name)
         device = servo.target.device
-        rows = (
-            None
+        rows, rows_valid = (
+            (None, None)
             if env_indices is None
             else self._floating_root_servo_rows(env_indices, device)
         )
@@ -4699,17 +4803,16 @@ class MjwarpBackend(SimBackend):
         )
         if target.device != device:
             raise ValueError(f"floating-root servo target must live on {device}")
+        self._validate_floating_root_servo_write(
+            "floating-root servo target", "servo_target", target, rows, rows_valid
+        )
         normalized = target.clone()
         norm = torch.linalg.vector_norm(normalized[:, 3:7], dim=-1, keepdim=True)
-        if not bool((norm > torch.finfo(target.dtype).tiny).all()):
-            raise ValueError("floating-root servo target quaternion must be non-zero")
-        normalized[:, 3:7] /= norm
+        # A flagged row keeps an arbitrary direction; its verdict fails closed.
+        normalized[:, 3:7] /= norm.clamp_min(torch.finfo(target.dtype).tiny)
         stream = self._floating_root_servo_write_stream(servo)
         with torch.cuda.stream(stream):
-            if rows is None:
-                servo.target.copy_(normalized, non_blocking=True)
-            else:
-                servo.target.index_copy_(0, rows, normalized)
+            self._write_floating_root_servo(servo.target, normalized, rows)
 
     def set_floating_root_servo_gains_tensor(
         self, body_name: str, gains: Any, env_indices: Any = None
@@ -4718,8 +4821,8 @@ class MjwarpBackend(SimBackend):
 
         servo = self._floating_root_servo(body_name)
         device = servo.gains.device
-        rows = (
-            None
+        rows, rows_valid = (
+            (None, None)
             if env_indices is None
             else self._floating_root_servo_rows(env_indices, device)
         )
@@ -4729,14 +4832,12 @@ class MjwarpBackend(SimBackend):
         )
         if values.device != device:
             raise ValueError(f"floating-root servo gains must live on {device}")
-        if not bool((values >= 0.0).all()):
-            raise ValueError("floating-root servo gains must be non-negative")
+        self._validate_floating_root_servo_write(
+            "floating-root servo gains", "non_negative", values, rows, rows_valid
+        )
         stream = self._floating_root_servo_write_stream(servo)
         with torch.cuda.stream(stream):
-            if rows is None:
-                servo.gains.copy_(values, non_blocking=True)
-            else:
-                servo.gains.index_copy_(0, rows, values)
+            self._write_floating_root_servo(servo.gains, values, rows)
 
     def _randomize_floating_root_servos(self, rows: np.ndarray) -> None:
         import torch
@@ -6136,6 +6237,8 @@ class MjwarpBackend(SimBackend):
             with np.errstate(over="ignore", invalid="ignore"):
                 staged["body_ipos"][:, base_id] += offset
         staged.update(self._validate_extended_randomization(rows, host_values))
+        if "geom_size" in staged:
+            require_pinned_render_sizes(self._render_pinned_sizes, staged["geom_size"])
         for name, values in staged.items():
             if not np.isfinite(values).all():
                 raise ValueError(f"computed {name} must be finite")
@@ -6220,6 +6323,23 @@ class MjwarpBackend(SimBackend):
         device = getattr(value, "device", None)
         return device is not None and device.type != "cpu"
 
+    def _require_step_receipt_awaited(self, operation: str) -> None:
+        """Fail closed while the newest tensor step receipt is still ungated.
+
+        Device interval staging is ordered after that step either way, because
+        it is issued on the backend execution stream.  The gate is the
+        producer's contract: an interval term perturbs the step boundary its
+        producer sampled from, and the producer has not observed that boundary
+        until the receipt passed ``wait_before_read()``.  Both read gates
+        release it, and so does a backend device-wide barrier, after which
+        nothing is running.
+        """
+        if self._pending_step_sequence is None:
+            return
+        raise RuntimeError(
+            f"mjwarp {operation} requires the previous tensor step receipt to be awaited"
+        )
+
     def apply_interval_randomization(self, plan: IntervalRandomizationPlan) -> None:
         if plan.is_empty():
             return
@@ -6245,11 +6365,7 @@ class MjwarpBackend(SimBackend):
                 raise NotImplementedError(
                     "mixing host and device-resident interval wrenches is unsupported"
                 )
-            if self._host_cache_stale:
-                raise RuntimeError(
-                    "mjwarp device interval randomization requires the previous "
-                    "tensor step receipt to be awaited"
-                )
+            self._require_step_receipt_awaited("device interval randomization")
             self._device_xfrc_pending = False
             super().apply_interval_randomization(plan)
             return
@@ -6306,12 +6422,7 @@ class MjwarpBackend(SimBackend):
                 "mjwarp interval push requires base_name or push_body_name to identify "
                 "a push target body"
             )
-        if self._host_cache_stale:
-            # A pending async tensor step is a live-input hazard, not merely a
-            # host-publication concern: xfrc staging would race that step.
-            raise RuntimeError(
-                "mjwarp device push requires the previous tensor step receipt to be awaited"
-            )
+        self._require_step_receipt_awaited("device push")
         if self._xfrc_pending:
             raise NotImplementedError(
                 "mixing host and device-resident interval wrenches is unsupported"
@@ -6462,21 +6573,28 @@ class MjwarpBackend(SimBackend):
         qvel_ids, quat_qpos_ids = resolved
         import torch
 
-        qvel = self._stable_tensor_field_view("qvel")
-        columns = torch.as_tensor(
-            qvel_ids[3:6] if angular else qvel_ids[:3],
-            dtype=torch.int64,
-            device=qvel.device,
-        )
-        values = delta[:, 0, :]
-        if angular:
-            from unisim.utils import math as tensor_math
+        # The read-modify-write and the forward replay must share the backend
+        # execution stream, the stream that ran the preceding step: on a
+        # caller-owned stream the write would be ordered after that step, but
+        # the Warp forward launched next would not be ordered after the write.
+        with self._torch_execution_context(delta.device):
+            qvel = self._stable_tensor_field_view("qvel")
+            columns = torch.as_tensor(
+                qvel_ids[3:6] if angular else qvel_ids[:3],
+                dtype=torch.int64,
+                device=qvel.device,
+            )
+            values = delta[:, 0, :]
+            if angular:
+                from unisim.utils import math as tensor_math
 
-            quat_columns = torch.as_tensor(quat_qpos_ids, dtype=torch.int64, device=qvel.device)
-            quat = self._stable_tensor_field_view("qpos")[:, quat_columns]
-            values = tensor_math.quat_apply_inverse(quat, values)
-        qvel[:, columns] += values
-        self._execute_device_forward()
+                quat_columns = torch.as_tensor(
+                    quat_qpos_ids, dtype=torch.int64, device=qvel.device
+                )
+                quat = self._stable_tensor_field_view("qpos")[:, quat_columns]
+                values = tensor_math.quat_apply_inverse(quat, values)
+            qvel[:, columns] += values
+            self._execute_device_forward()
         self._tracked_body_state_dirty = False
         self._host_cache_stale = True
 

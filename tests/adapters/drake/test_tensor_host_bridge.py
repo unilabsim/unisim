@@ -20,7 +20,7 @@ from unisim.backend.drake.backend import (
     _DrakeRuntimeGroup,
     _DrakeUniModelView,
 )
-from unisim.support import _assert_tensor_platform_capabilities
+from unisim.capabilities.inventory import _assert_tensor_platform_capabilities
 
 torch = pytest.importorskip("torch")
 

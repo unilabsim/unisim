@@ -14,7 +14,7 @@ pytest.importorskip("motrixsim")
 from tests.adapters.motrix.test_portable_entities import _scene, _write
 from unisim.backend.motrix.backend import MotrixBackend
 from unisim.dr.types import ModelSourceDescriptor
-from unisim.entities import EntityStatePatch, SceneResetRequest
+from unisim.scene.entities import EntityStatePatch, SceneResetRequest
 
 
 def _interaction_robot(tmp_path: Path) -> ModelSourceDescriptor:

@@ -11,7 +11,7 @@ from unisim import (
     FloatingRootServoGainRandomization,
     assert_floating_root_servo_conformance,
 )
-from unisim.floating_root_servo import FloatingRootServo, selected_servo_rows
+from unisim.backend.floating_root_servo import FloatingRootServo, selected_servo_rows
 from unisim.utils.math import np_quat_from_angle_axis
 
 

@@ -11,7 +11,7 @@ import pytest
 from tests.contract.test_worker_scene_materialization import scene
 from unisim import EntityStatePatch, SceneResetRequest, create_backend
 from unisim.dr.types import FixedVariantPlan
-from unisim.entities import EntityVariantBinding
+from unisim.scene.entities import EntityVariantBinding
 
 
 @pytest.mark.parametrize("backend", ["isaacgym", "isaacsim"])

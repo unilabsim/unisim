@@ -260,7 +260,6 @@ def test_real_cuda_simultaneous_ordered_body_pairs_and_partial_reset(
         views = {name: backend.get_sensor_view(name) for name in names}
 
         floor = views["box_floor"]
-        reverse_floor = views["floor_box"]
         assert torch.all(floor.count > 1)
         assert torch.all(views["box_left"].active)
         assert torch.all(views["box_right"].active)

@@ -47,8 +47,8 @@ from unisim.dr.types import (
     FixedVariantLayout,
     TensorResetRandomizationPayload,
 )
-from unisim.entities import SceneResetRequest
-from unisim.scene_layout import CompiledSceneLayout, EntityLayout, GeomLayout, JointLayout
+from unisim.scene.entities import SceneResetRequest
+from unisim.scene.layout import CompiledSceneLayout, EntityLayout, GeomLayout, JointLayout
 
 
 def _dr_payload(**fields) -> TensorResetRandomizationPayload:

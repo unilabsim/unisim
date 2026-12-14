@@ -11,6 +11,10 @@ class UnsupportedCapabilityError(BackendError):
     """Raised when a requested optional backend capability is unavailable."""
 
 
+class OptionalDependencyError(BackendError, ImportError):
+    """Raised when an adapter's optional runtime cannot be loaded."""
+
+
 class BackendCapability(str, Enum):
     """Coarse lifecycle labels used by lightweight clients and benchmarks."""
 
@@ -20,4 +24,9 @@ class BackendCapability(str, Enum):
     STATE_WRITE = "state_write"
 
 
-__all__ = ["BackendCapability", "BackendError", "UnsupportedCapabilityError"]
+__all__ = [
+    "BackendCapability",
+    "BackendError",
+    "OptionalDependencyError",
+    "UnsupportedCapabilityError",
+]

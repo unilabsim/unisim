@@ -182,8 +182,8 @@ def _run_full_g1_parity(backend_name: str, output_path: str | Path) -> dict[str,
 
     from unisim import IsaacGymBackend, IsaacSimBackend, MjwarpBackend, MuJoCoBackend
     from unisim.dr.types import ModelSourceDescriptor
-    from unisim.entities import EntityInitialState, SceneEntitySpec
     from unisim.scene import SceneCfg
+    from unisim.scene.entities import EntityInitialState, SceneEntitySpec
 
     canonical_scene = SceneCfg(
         model_file=str(fixtures.canonical_scene), default_keyframe_name="stand"

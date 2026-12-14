@@ -20,8 +20,8 @@ from tests.adapters.isaacgym.scene_fixture import (
     self_collision_payload,
 )
 from unisim.backend.subprocess_ipc import protocol
-from unisim.entities import EntityStatePatch, SceneResetRequest
-from unisim.scene_layout import CompiledSceneLayout
+from unisim.scene.entities import EntityStatePatch, SceneResetRequest
+from unisim.scene.layout import CompiledSceneLayout
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("UNISIM_TEST_ISAACGYM_SCENE") != "1",

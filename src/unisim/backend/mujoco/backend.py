@@ -16,8 +16,25 @@ from mjbatch import RecomputeLevel
 from mjbatch._bindings import Batch as _RawMjBatch
 from mjbatch.variants import VariantPack
 
+from unisim.backend.floating_root_servo import (
+    FLOATING_ROOT_SERVO_GAINS,
+    FloatingRootServo,
+    FloatingRootServoConfig,
+    FloatingRootServoGainBatch,
+    FloatingRootServoWrench,
+    selected_servo_rows,
+)
 from unisim.backend.model_index import CompiledModelIndex
 from unisim.capabilities import CapabilityReport, SupportLevel
+from unisim.capabilities.inspection import (
+    ConfigurationField,
+    ConfigurationProvenance,
+    ConfigurationScope,
+    ImportReport,
+    compare_configuration,
+    mujoco_actuator_configuration,
+    mujoco_model_configuration,
+)
 from unisim.dr._host import interval_payload_to_host, reset_payload_to_host_dict
 from unisim.dr.types import (
     ACTUATOR_GAIN_MASK_FIELDS,
@@ -54,35 +71,21 @@ from unisim.dr.types import (
     require_op_body_ids,
     validate_tensor_reset_payload,
 )
-from unisim.dtype import get_global_dtype
-from unisim.entities import SceneEntitySpec, SceneResetRequest
-from unisim.entity_state import (
+from unisim.perception.ray_query import (
+    RayCollisionDescription,
+    RayGeometryState,
+    RaySceneDescription,
+)
+from unisim.scene import SceneCfg, require_scene_composition_support
+from unisim.scene.entities import SceneEntitySpec, SceneResetRequest
+from unisim.scene.entity_state import (
     entity_state_snapshot,
     prepare_scene_reset,
     rotate_vector,
     row_columns,
     selected_state_rows,
 )
-from unisim.floating_root_servo import (
-    FLOATING_ROOT_SERVO_GAINS,
-    FloatingRootServo,
-    FloatingRootServoConfig,
-    FloatingRootServoGainBatch,
-    FloatingRootServoWrench,
-    selected_servo_rows,
-)
-from unisim.inspection import (
-    ConfigurationField,
-    ConfigurationProvenance,
-    ConfigurationScope,
-    ImportReport,
-    compare_configuration,
-    mujoco_actuator_configuration,
-    mujoco_model_configuration,
-)
-from unisim.ray_query import RayCollisionDescription, RayGeometryState, RaySceneDescription
-from unisim.scene import SceneCfg, require_scene_composition_support
-from unisim.scene_layout import CompiledSceneLayout
+from unisim.scene.layout import CompiledSceneLayout
 from unisim.utils.math import np_quat_apply, np_quat_apply_inverse
 
 from ..base import (
@@ -112,13 +115,18 @@ from ..base import (
     validate_torch_device,
 )
 from ..body_state import copy_selected_body_state
+from ..floating_root_servo import resolve_floating_root_servo_layout
 from ..ray_scene import (
     ray_collision_from_mujoco_model,
     ray_scene_from_mujoco_model,
     ray_site_frames_from_mujoco_model,
 )
+from ..render_scene import (
+    RenderProjection,
+    require_canonical_render_scene,
+    require_pinned_render_sizes,
+)
 from ..reset_impact import bind_reset_impacts
-from ..root_servo import resolve_floating_root_servo_layout
 from ..scene_cleanup import remove_temporary_file
 from .actuators import mujoco_servo_actuator_masks, resolve_actuator_gain_target_mask
 from .playback import run_mujoco_playback
@@ -679,7 +687,7 @@ def _build_mujoco_scene_context(scene: SceneCfg) -> _MuJoCoSceneContext:
     )
 
 
-class MuJoCoBackend(SimBackend):
+class MuJoCoBackend(RenderProjection, SimBackend):
     """MuJoCo backend implementation.
 
     The native batch executor is ``mjbatch.Batch`` (unilabsim fork). Canonical
@@ -699,7 +707,6 @@ class MuJoCoBackend(SimBackend):
     _fixed_variant_build: _FixedVariantBuild | None = None
     _floating_root_servos: dict[str, FloatingRootServo] = {}
     _native_floating_root_servos: dict[str, mjbatch.FloatingRootServo] = {}
-    _servo_body_ipos: np.ndarray | None = None
 
     def __init__(
         self,
@@ -716,7 +723,7 @@ class MuJoCoBackend(SimBackend):
         push_body_name: Optional[str] = None,
         cpu_ids: Optional[Sequence[int]] = None,
     ):
-        from unisim.mjcf_compiler import compose_scene
+        from unisim.scene.mjcf_compiler import compose_scene
 
         self._composed_scene = None
         self._host_bridge_plans: weakref.WeakSet[Any] = weakref.WeakSet()
@@ -792,7 +799,6 @@ class MuJoCoBackend(SimBackend):
         require_scene_composition_support(scene, "mujoco")
         self._floating_root_servos: dict[str, FloatingRootServo] = {}
         self._native_floating_root_servos: dict[str, mjbatch.FloatingRootServo] = {}
-        self._servo_body_ipos: np.ndarray | None = None
         if not isinstance(refresh_pre_step_body_state, bool):
             raise TypeError("refresh_pre_step_body_state must be bool")
         if tracked_body_names is not None and (
@@ -853,7 +859,7 @@ class MuJoCoBackend(SimBackend):
         self._fixed_variant_build: _FixedVariantBuild | None = None
         self._static_playback_model: mujoco.MjModel | None = None
         self._num_envs = num_envs
-        self._np_dtype = np_dtype if np_dtype is not None else get_global_dtype()
+        self._np_dtype = np_dtype if np_dtype is not None else np.dtype(np.float32)
         self.backend_type = "mujoco"
 
         # Thread configuration. An explicit ``cpu_ids`` affinity pins one worker
@@ -920,7 +926,7 @@ class MuJoCoBackend(SimBackend):
             self._install_fixed_variant_plan(scene.fixed_variant_plan)
 
     def _initialize_entities(self, scene: SceneCfg) -> None:
-        from unisim.mjcf_compiler import (
+        from unisim.scene.mjcf_compiler import (
             UniformVariantLayoutSummary,
             _layout_without_geoms,
             compile_scene_layout,
@@ -930,8 +936,6 @@ class MuJoCoBackend(SimBackend):
         )
 
         assert self._composed_scene is not None
-        self._entity_source_declarations = scene.entity_assets
-        self._entity_default_keyframe_name = scene.default_keyframe_name
         # ``self._model`` is the collision-visual-discarded runtime model.  The
         # public schema freezes source geometry, including collision-disabled
         # rows, so compare against the composed source model that owns it.
@@ -1117,7 +1121,7 @@ class MuJoCoBackend(SimBackend):
         model: mujoco.MjModel, data: mujoco.MjData, body: int
     ) -> dict[str, list[float]]:
         """Read a cold compiled default/key state at a top-level root link."""
-        from unisim.mjcf_compiler import composite_floating_base_joints
+        from unisim.scene.mjcf_compiler import composite_floating_base_joints
 
         joint = int(model.body_jntadr[body])
         mocap = int(model.body_mocapid[body])
@@ -1291,7 +1295,7 @@ class MuJoCoBackend(SimBackend):
             # effective staged values correctly contain no joints/controls/act.
             # Composite-base chain joints carry the root state, so they are
             # excluded exactly like a root free joint.
-            from unisim.mjcf_compiler import composite_floating_base_joints
+            from unisim.scene.mjcf_compiler import composite_floating_base_joints
 
             base = composite_floating_base_joints(source, 1)
             base_ids = frozenset(base) if isinstance(base, tuple) else frozenset()
@@ -1452,13 +1456,33 @@ class MuJoCoBackend(SimBackend):
         self._require_entity_healthy()
         return ray_site_frames_from_mujoco_model(self._model, site_names)
 
+    def _require_render_projection(self) -> None:
+        self._require_entity_healthy()
+        require_canonical_render_scene(
+            fixed_variants=self._fixed_variant_build is not None,
+            generated_terrain=self.terrain_origins is not None,
+        )
+
+    def _visual_model(self):
+        """Return the playback model, which carries the visual geometry."""
+        return self.get_playback_model()
+
+    def _physics_model(self):
+        return self._model
+
+    def _current_geom_sizes(self) -> np.ndarray:
+        pool = self._pool
+        if pool is not None:
+            return np.asarray(pool.expand("geom_size"), dtype=np.float64)
+        return np.asarray(self._model.geom_size, dtype=np.float64)[None]
+
     def get_entity_names(self) -> tuple[str, ...]:
         return tuple(entity.name for entity in self.get_scene_layout().entities)
 
     def get_entity_default_state(
         self, entity: str, env_ids: Sequence[int] | np.ndarray | None = None
     ) -> Mapping[str, np.ndarray]:
-        from unisim.entity_state import selected_state_rows
+        from unisim.scene.entity_state import selected_state_rows
 
         layout = self.get_scene_layout()
         owner = layout.get_entity(entity)
@@ -1666,7 +1690,6 @@ class MuJoCoBackend(SimBackend):
             plan.close()
         # Native servo handles keep their batch alive; drop them first.
         self._native_floating_root_servos.clear()
-        self._servo_body_ipos = None
         self._pool = None
         self._entity_closed = True
         self.cleanup_scene_assets()
@@ -1682,8 +1705,6 @@ class MuJoCoBackend(SimBackend):
         once the canonical storage is re-pointed at the batch's bound views.
         """
         num_envs = self._num_envs
-        self._dof_pos_view = self._qpos_view[:, self._root_qpos_dim : self.nq]
-        self._dof_vel_view = self._qvel_view[:, self._root_qvel_dim : self.nv]
         if self._root_qpos_dim == 7:
             self._base_pos_view = self._qpos_view[:, 0:3]
             self._base_quat_view = self._qpos_view[:, 3:7]
@@ -1809,7 +1830,7 @@ class MuJoCoBackend(SimBackend):
         if self._floating_root_servos:
             # Keep body_ipos expanded per simulation so the native servos move
             # their torque from the root origin to each simulation's own COM.
-            self._servo_body_ipos = batch.expand("body_ipos")
+            batch.expand("body_ipos")
             for servo in self._floating_root_servos.values():
                 self._declare_native_floating_root_servo(batch, servo)
         self._warm_view = batch.bind("qacc_warmstart")
@@ -3177,7 +3198,9 @@ class MuJoCoBackend(SimBackend):
             dtype=self._np_dtype,
         )
         if self._pool is not None:
-            self._servo_body_ipos = self._pool.expand("body_ipos")
+            # Kept expanded for the native servo for the same reason as at
+            # construction; the expanded view itself is not read here.
+            self._pool.expand("body_ipos")
             self._declare_native_floating_root_servo(self._pool, servo)
         self._floating_root_servos[config.body_name] = servo
 
@@ -4702,6 +4725,7 @@ class MuJoCoBackend(SimBackend):
                 num_reset=num_reset,
                 shaped_tail=(self._model.ngeom, 3),
             ).reshape(num_reset, self._model.ngeom, 3)
+            require_pinned_render_sizes(self._render_pinned_sizes, geom_size)
             writes.append(ModelWrite("geom_size", geom_size))
 
         geom_solref_field = randomization.get("geom_solref")

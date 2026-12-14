@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from unisim.optional import OptionalDependencyError
+from unisim.errors import OptionalDependencyError
 
 __all__ = ["geom_mesh"]
 

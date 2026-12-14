@@ -24,7 +24,7 @@ from unisim.backend.isaacsim.raw_usd_cache import (
     resolve_raw_usd_cache_root,
 )
 from unisim.backend.isaacsim.scene_worker import _raw_usd_request
-from unisim.scene_compiler import SceneContentIdentity, derive_scene_artifact_identity
+from unisim.scene.compiler import SceneContentIdentity, derive_scene_artifact_identity
 
 
 def _identity(canonical: str = "c" * 64) -> SceneContentIdentity:

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from unisim.scene_layout import CompiledSceneLayout, EntityLayout, JointLayout
+from unisim.scene.layout import CompiledSceneLayout, EntityLayout, JointLayout
 
 
 def scene_payload(

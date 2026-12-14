@@ -7,8 +7,8 @@ import pytest
 
 from unisim import create_backend
 from unisim.dr.types import TensorResetRandomizationPayload
-from unisim.entities import EntityStatePatch, SceneResetRequest
 from unisim.scene import SceneCfg
+from unisim.scene.entities import EntityStatePatch, SceneResetRequest
 
 from .test_entity_runtime import _scene
 

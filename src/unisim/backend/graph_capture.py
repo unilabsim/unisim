@@ -7,9 +7,11 @@ its own CUDA graph only when, for the duration of the capture,
 2. the backend does not replay its own pre-captured graphs (a nested graph
    launch invalidates a Torch-owned capture, and Warp's child-graph insertion
    rejects it),
-3. nothing in the captured region reads device memory from the host, and
+3. nothing in the captured region reads device memory from the host,
 4. host-side bookkeeping the region normally performs is re-applied after
-   every replay, because a replay does not execute Python.
+   every replay, because a replay does not execute Python, and
+5. no host-side finalizer calls a synchronous CUDA API, which a cyclic garbage
+   collection inside the capture would otherwise run.
 
 Backends implement (1) and (2) inside ``SimBackend.torch_graph_capture_scope``.
 :class:`DeviceVerdicts` implements (3): fail-closed checks accumulate into
@@ -18,7 +20,8 @@ the owner chooses. :class:`ExternalGraphCapture` implements (4): backend code
 declares each host transition explicitly with
 :meth:`ExternalGraphCapture.record_host_transition`, and the owner replays the
 declared transitions with :meth:`ExternalGraphCapture.replay_host_transitions`
-after each ``graph.replay()``.
+after each ``graph.replay()``. :class:`CaptureSafeRelease` implements (5) for
+the resources a backend owns.
 """
 
 from __future__ import annotations
@@ -194,9 +197,65 @@ def closing_capture(capture: ExternalGraphCapture) -> Iterator[ExternalGraphCapt
         capture.close()
 
 
+_parked_releases: list[Any] = []
+_active_scopes = 0
+
+
+def _capture_active() -> bool:
+    """Return whether a backend capture scope is active or this stream captures."""
+    import torch
+
+    return _active_scopes > 0 or torch.cuda.is_current_stream_capturing()
+
+
+@contextmanager
+def capture_scope_active() -> Iterator[None]:
+    """Mark a backend capture scope as active for every thread."""
+    global _active_scopes
+
+    _active_scopes += 1
+    try:
+        yield
+    finally:
+        _active_scopes -= 1
+
+
+class CaptureSafeRelease:
+    """Own a resource whose finalizer calls into CUDA.
+
+    Warp releases pinned host memory with ``cudaFreeHost`` from its array
+    finalizer, and that call is prohibited while a ``"global"`` stream capture
+    is active. A cyclic collection that reaches this owner during a capture
+    parks the resource instead of releasing it; :func:`release_parked` completes
+    the release at the next host-side entry outside any capture.
+    """
+
+    __slots__ = ("resource",)
+
+    def __init__(self, resource: Any) -> None:
+        self.resource = resource
+
+    def __del__(self) -> None:
+        try:
+            active = _capture_active()
+        except Exception:  # interpreter or CUDA shutdown: no capture can be active
+            return
+        if active:
+            _parked_releases.append(self.resource)
+
+
+def release_parked() -> None:
+    """Drop the resources parked by a collection inside a graph capture."""
+    if _parked_releases and not _capture_active():
+        _parked_releases.clear()
+
+
 __all__ = [
+    "CaptureSafeRelease",
     "DeviceVerdicts",
     "ExternalGraphCapture",
     "GraphCaptureError",
+    "capture_scope_active",
     "closing_capture",
+    "release_parked",
 ]

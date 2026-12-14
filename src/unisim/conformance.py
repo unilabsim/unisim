@@ -7,17 +7,23 @@ fixtures and expensive differential tests belong to adapter-owned suites.
 from __future__ import annotations
 
 from os import PathLike
+from typing import Any
 
 import numpy as np
 
-from .contract import BackendCapability, SimBackend
+from .backend.base import SimBackend
+from .backend.floating_root_servo import FloatingRootServoConfig, FloatingRootServoGainRandomization
 from .dr.types import RESET_TERM_SPECS, TensorResetRandomizationPayload
-from .errors import BackendError, UnsupportedCapabilityError
-from .floating_root_servo import FloatingRootServoConfig, FloatingRootServoGainRandomization
-from .ray_query import (
+from .errors import BackendCapability, BackendError, UnsupportedCapabilityError
+from .perception.batch_render import (
+    BatchRenderer,
+    CameraSpec,
+    RenderSceneDescription,
+    RenderTensorResult,
+)
+from .perception.descriptors import GeomType, MeshDescription, PoseTensorView
+from .perception.ray_query import (
     RayCaster,
-    RayGeomType,
-    RayPoseTensorView,
     RaySceneDescription,
     RayTraceFilter,
     RayTraceOutputs,
@@ -28,29 +34,18 @@ _RESET_TERM_TAIL_NDIMS = {spec.name: spec.tail_ndim for spec in RESET_TERM_SPECS
 
 
 def assert_ray_caster_conformance(caster: RayCaster) -> None:
-    """Run cheap lifecycle/geometry checks against a fresh ray caster.
-
-    The canonical scene is one infinite ground plane at ``z = 0`` owned by a
-    single identity-posed body, so every caster must report the same analytic
-    distances. The helper covers lifecycle ordering, capability-declared
-    outputs, the shared and per-environment ray profiles, selected-row
-    queries, and fail-closed rejection of undeclared requests.
-    """
+    """Run cheap lifecycle and geometry checks against a fresh tensor-only caster."""
     capabilities = caster.get_ray_capabilities()
-    assert capabilities.supports_host_readback, (
-        "ray caster conformance requires supports_host_readback; device-only output "
-        "is reserved for a future contract revision"
-    )
+    assert capabilities.supports_tensor_rays and capabilities.supports_device_output
     assert caster.num_envs > 0 and caster.num_rays > 0
     scene = RaySceneDescription(
         num_bodies=1,
-        geom_types=(RayGeomType.PLANE,),
+        geom_types=(GeomType.PLANE,),
         geom_sizes=np.zeros((1, 3), dtype=np.float64),
         geom_local_pos=np.zeros((1, 3), dtype=np.float64),
         geom_local_quat=np.array([[1.0, 0.0, 0.0, 0.0]]),
         geom_body_ids=np.zeros(1, dtype=np.intp),
     )
-
     down_origin = np.zeros((caster.num_rays, 3), dtype=np.float64)
     down_origin[:, 2] = 1.0
     down_direction = np.tile(np.array([0.0, 0.0, -1.0]), (caster.num_rays, 1))
@@ -62,55 +57,98 @@ def assert_ray_caster_conformance(caster: RayCaster) -> None:
             return
         raise AssertionError(f"expected {error_type.__name__}")
 
-    expect_raises(BackendError, lambda: caster.trace(down_origin, down_direction, 10.0))
+    expect_raises(
+        BackendError,
+        lambda: caster.trace_tensor(down_origin, down_direction, 10.0),
+    )
     caster.materialize(scene)
     expect_raises(BackendError, lambda: caster.materialize(scene))
 
-    result = caster.trace(down_origin, down_direction, 10.0)
+    try:
+        import torch
+    except ImportError as error:
+        raise AssertionError("tensor-only ray caster conformance requires Torch") from error
+
+    candidates = []
+    if "cpu" in capabilities.torch_devices:
+        candidates.append(torch.device("cpu"))
+    supports_cuda = any(label.startswith("cuda") for label in capabilities.torch_devices)
+    if supports_cuda and torch.cuda.is_available():
+        candidates.append(torch.device("cuda", index=torch.cuda.current_device()))
+    assert candidates, f"no declared tensor device is available: {capabilities.torch_devices}"
+    device = None
+    caster.bind_pose_layout(tuple(scene.body_names))
+    for candidate in candidates:
+        pose = PoseTensorView(
+            body_names=tuple(scene.body_names),
+            pos_w=torch.zeros(
+                (caster.num_envs, scene.num_bodies, 3), dtype=torch.float32, device=candidate
+            ),
+            quat_w=torch.zeros(
+                (caster.num_envs, scene.num_bodies, 4), dtype=torch.float32, device=candidate
+            ),
+        )
+        pose.quat_w[..., 0] = 1.0
+        try:
+            caster.update_pose_tensor(pose)
+        except ValueError:
+            continue
+        device = candidate
+        break
+    assert device is not None, "the caster rejected every declared tensor device"
+
+    def trace(origins, directions, limit, **kwargs):
+        origins = torch.as_tensor(origins, dtype=torch.float32, device=device)
+        directions = torch.as_tensor(directions, dtype=torch.float32, device=device)
+        if "env_ids" in kwargs and kwargs["env_ids"] is not None:
+            kwargs["env_ids"] = torch.as_tensor(kwargs["env_ids"], dtype=torch.int64, device=device)
+        return caster.trace_tensor(origins, directions, limit, **kwargs)
+
+    result = trace(down_origin, down_direction, 10.0)
     assert result.distance.shape == (caster.num_envs, caster.num_rays)
     assert result.hit.shape == (caster.num_envs, caster.num_rays)
     assert result.hit.all(), "downward rays must hit the ground plane"
-    np.testing.assert_allclose(result.distance, 1.0, rtol=1e-6, atol=1e-9)
+    np.testing.assert_allclose(result.distance.cpu().numpy(), 1.0, rtol=1e-6, atol=1e-9)
 
-    miss = caster.trace(down_origin, -down_direction, 10.0)
+    miss = trace(down_origin, -down_direction, 10.0)
     assert not miss.hit.any(), "upward rays must miss the ground plane"
-    np.testing.assert_allclose(miss.distance, 10.0)
+    np.testing.assert_allclose(miss.distance.cpu().numpy(), 10.0)
 
     if capabilities.supports_min_distance:
-        inclusive = caster.trace(
+        inclusive = trace(
             down_origin + np.array([0.0, 0.0, 1.0]),
             down_direction,
             10.0,
             min_distance=2.0,
         )
         assert inclusive.hit.all()
-        np.testing.assert_allclose(inclusive.distance, 2.0, rtol=1e-6, atol=1e-9)
-        rejected = caster.trace(down_origin, down_direction, 10.0, min_distance=1.5)
+        np.testing.assert_allclose(inclusive.distance.cpu().numpy(), 2.0, rtol=1e-6, atol=1e-9)
+        rejected = trace(down_origin, down_direction, 10.0, min_distance=1.5)
         assert not rejected.hit.any()
-        np.testing.assert_allclose(rejected.distance, 10.0)
+        np.testing.assert_allclose(rejected.distance.cpu().numpy(), 10.0)
     else:
         expect_raises(
             UnsupportedCapabilityError,
-            lambda: caster.trace(down_origin, down_direction, 10.0, min_distance=1.5),
+            lambda: trace(down_origin, down_direction, 10.0, min_distance=1.5),
         )
 
     if capabilities.supports_static_filter:
-        allowed = caster.trace(
+        allowed = trace(
             down_origin, down_direction, 10.0, ray_filter=RayTraceFilter(allowed_geom_ids=(0,))
         )
         assert allowed.hit.all()
-        excluded = caster.trace(
+        excluded = trace(
             down_origin,
             down_direction,
             10.0,
             ray_filter=RayTraceFilter(excluded_body_ids=(0,)),
         )
         assert not excluded.hit.any()
-        np.testing.assert_allclose(excluded.distance, 10.0)
+        np.testing.assert_allclose(excluded.distance.cpu().numpy(), 10.0)
     else:
         expect_raises(
             UnsupportedCapabilityError,
-            lambda: caster.trace(
+            lambda: trace(
                 down_origin,
                 down_direction,
                 10.0,
@@ -118,36 +156,19 @@ def assert_ray_caster_conformance(caster: RayCaster) -> None:
             ),
         )
 
-    selected = caster.trace(down_origin, down_direction, 10.0, env_ids=np.arange(1))
+    selected = trace(down_origin, down_direction, 10.0, env_ids=np.arange(1))
     assert selected.distance.shape == (1, caster.num_rays)
-
-    if capabilities.supports_pose_sync:
-        identity_pos = np.zeros((caster.num_envs, scene.num_bodies, 3), dtype=np.float64)
-        identity_quat = np.zeros((caster.num_envs, scene.num_bodies, 4), dtype=np.float64)
-        identity_quat[..., 0] = 1.0
-        caster.update_pose(identity_pos, identity_quat)
-        synced = caster.trace(down_origin, down_direction, 10.0)
-        np.testing.assert_allclose(synced.distance, result.distance)
-    else:
-        expect_raises(
-            UnsupportedCapabilityError,
-            lambda: caster.update_pose(
-                np.zeros((caster.num_envs, scene.num_bodies, 3)),
-                np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (caster.num_envs, scene.num_bodies, 1)),
-            ),
-        )
-
     if capabilities.supports_per_env_rays:
-        per_env = caster.trace(
+        per_env = trace(
             np.broadcast_to(down_origin, (caster.num_envs, caster.num_rays, 3)),
             np.broadcast_to(down_direction, (caster.num_envs, caster.num_rays, 3)),
             10.0,
         )
-        np.testing.assert_allclose(per_env.distance, result.distance)
+        np.testing.assert_allclose(per_env.distance.cpu().numpy(), result.distance.cpu().numpy())
     else:
         expect_raises(
             UnsupportedCapabilityError,
-            lambda: caster.trace(
+            lambda: trace(
                 np.broadcast_to(down_origin, (caster.num_envs, caster.num_rays, 3)),
                 np.broadcast_to(down_direction, (caster.num_envs, caster.num_rays, 3)),
                 10.0,
@@ -156,148 +177,237 @@ def assert_ray_caster_conformance(caster: RayCaster) -> None:
 
     declared = (
         ("hit_point", capabilities.supports_hit_point),
-        ("normal", capabilities.supports_host_normal),
+        ("normal", capabilities.supports_tensor_normal),
         ("geom_id", capabilities.supports_geom_id),
         ("body_id", capabilities.supports_body_id),
     )
     requested = RayTraceOutputs(**{name: flag for name, flag in declared})
-    full = caster.trace(down_origin, down_direction, 10.0, outputs=requested)
+    full = trace(down_origin, down_direction, 10.0, outputs=requested)
     for name, flag in declared:
         assert (getattr(full, name) is not None) == flag, name
     if not all(flag for _, flag in declared):
         undeclared = next(name for name, flag in declared if not flag)
         expect_raises(
             UnsupportedCapabilityError,
-            lambda: caster.trace(
+            lambda: trace(
                 down_origin,
                 down_direction,
                 10.0,
                 outputs=RayTraceOutputs(**{undeclared: True}),
             ),
         )
-
-    if capabilities.supports_host_normal:
-        normal_result = caster.trace(
-            down_origin,
-            down_direction,
-            10.0,
-            outputs=RayTraceOutputs(normal=True),
-        )
-        assert normal_result.normal is not None
+    if capabilities.supports_tensor_normal:
+        assert full.normal is not None
         np.testing.assert_allclose(
-            normal_result.normal,
-            np.broadcast_to(np.array([0.0, 0.0, 1.0]), normal_result.normal.shape),
+            full.normal.cpu().numpy(),
+            np.broadcast_to(np.array([0.0, 0.0, 1.0]), full.normal.shape),
             atol=1e-6,
         )
+    repeated = trace(down_origin, down_direction, 10.0, outputs=requested)
+    assert repeated.distance is full.distance
+    assert repeated.hit is full.hit
 
-    if (
-        capabilities.supports_tensor_pose_sync
-        and capabilities.supports_tensor_rays
-        and capabilities.supports_device_output
-    ):
+    caster.close()
+    caster.close()
+    expect_raises(BackendError, lambda: trace(down_origin, down_direction, 10.0))
+
+
+# The canonical render scene is a wide thin slab, owned by one dynamic body,
+# lying over an infinite ground plane. A world-fixed camera hangs two metres
+# above the slab center and looks straight down with a 90-degree field of view,
+# so every pixel of every resolution sees the same analytic depth.
+_CONFORMANCE_SLAB_HALF_EXTENT = 5.0
+_CONFORMANCE_SLAB_HALF_HEIGHT = 0.1
+_CONFORMANCE_CAMERA_HEIGHT = 2.0
+_CONFORMANCE_SLAB_COLOR = (1.0, 0.0, 0.0, 1.0)
+_CONFORMANCE_GROUND_COLOR = (0.0, 0.0, 1.0, 1.0)
+
+
+def _render_conformance_scene(
+    slab_color: tuple[float, float, float, float] = _CONFORMANCE_SLAB_COLOR,
+) -> RenderSceneDescription:
+    return RenderSceneDescription(
+        body_names=("slab",),
+        geom_types=(GeomType.PLANE, GeomType.BOX),
+        geom_sizes=np.array(
+            [[0.0, 0.0, 0.0], [_CONFORMANCE_SLAB_HALF_EXTENT, _CONFORMANCE_SLAB_HALF_EXTENT,
+                              _CONFORMANCE_SLAB_HALF_HEIGHT]]
+        ),
+        geom_local_pos=np.zeros((2, 3), dtype=np.float64),
+        geom_local_quat=np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (2, 1)),
+        geom_body_ids=np.array([-1, 0], dtype=np.intp),
+        geom_colors=np.array([_CONFORMANCE_GROUND_COLOR, slab_color], dtype=np.float32),
+        geom_names=("ground", "slab"),
+        body_parent_ids=np.array([-1], dtype=np.intp),
+    )
+
+
+def _render_conformance_mesh_scene() -> RenderSceneDescription:
+    return RenderSceneDescription(
+        body_names=("slab",),
+        geom_types=(GeomType.MESH,),
+        geom_sizes=np.zeros((1, 3), dtype=np.float64),
+        geom_local_pos=np.zeros((1, 3), dtype=np.float64),
+        geom_local_quat=np.array([[1.0, 0.0, 0.0, 0.0]]),
+        geom_body_ids=np.array([0], dtype=np.intp),
+        geom_colors=np.array([_CONFORMANCE_SLAB_COLOR], dtype=np.float32),
+        geom_names=("slab",),
+        meshes=(
+            MeshDescription(
+                "mesh:triangle",
+                np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32),
+                np.array([0, 1, 2], dtype=np.int32),
+            ),
+        ),
+        geom_mesh_ids=np.array([0], dtype=np.intp),
+        body_parent_ids=np.array([-1], dtype=np.intp),
+    )
+
+
+def assert_batch_renderer_conformance(
+    renderer: BatchRenderer, *, depth_atol: float = 0.02
+) -> None:
+    """Run lifecycle and camera checks against a fresh tensor-only renderer.
+
+    The canonical scene is one infinite ground plane under a wide thin slab
+    owned by one dynamic body. The check covers feature negotiation, camera
+    binding, row selection, environment origins, clipping, pose updates,
+    camera filters, rebuild, persistent outputs, and close. It mutates and
+    closes the renderer, so use a dedicated instance.
+    """
+    _assert_device_only_batch_renderer_conformance(renderer, depth_atol=depth_atol)
+
+
+def _assert_device_only_batch_renderer_conformance(
+    renderer: BatchRenderer, *, depth_atol: float
+) -> None:
+    """Exercise the complete lifecycle through the device-resident tensor profile."""
+    capabilities = renderer.get_render_capabilities()
+    missing = tuple(
+        name
+        for name in (
+            "supports_dynamic_bodies",
+            "supports_primitives",
+            "supports_plane",
+            "supports_tensor_pose_sync",
+            "supports_tensor_render",
+            "supports_device_output",
+        )
+        if not getattr(capabilities, name)
+    )
+    assert not missing, f"device-only batch renderer conformance requires {missing}"
+    num_envs = renderer.num_envs
+    num_cameras = renderer.num_cameras
+    shape = (num_envs, num_cameras, renderer.height, renderer.width, 4)
+    slab = _render_conformance_scene()
+    slab_depth = _CONFORMANCE_CAMERA_HEIGHT - _CONFORMANCE_SLAB_HALF_HEIGHT
+
+    def camera(name: str = "cam", **overrides: Any) -> CameraSpec:
+        values: dict[str, Any] = {
+            "name": name,
+            "width": renderer.width,
+            "height": renderer.height,
+            "fov_y": 90.0,
+            "offset_pos": [0.0, 0.0, _CONFORMANCE_CAMERA_HEIGHT],
+            "offset_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+        values.update(overrides)
+        return CameraSpec(**values)
+
+    def camera_set(**overrides: Any) -> tuple[CameraSpec, ...]:
+        return tuple(camera(f"cam_{index}", **overrides) for index in range(num_cameras))
+
+    def expect_raises(error_type: type[Exception], fn) -> None:
         try:
-            import torch
-        except ImportError:
-            torch = None
-        if torch is not None:
-            candidates = []
-            if "cpu" in capabilities.torch_devices:
-                candidates.append(torch.device("cpu"))
-            if (
-                any(label.startswith("cuda") for label in capabilities.torch_devices)
-                and torch.cuda.is_available()
-            ):
-                candidates.append(torch.device("cuda", index=torch.cuda.current_device()))
-            tensor_device = None
-            caster.bind_pose_layout(tuple(scene.body_names))
-            for candidate in candidates:
-                pose = RayPoseTensorView(
-                    body_names=tuple(scene.body_names),
-                    pos_w=torch.zeros(
-                        (caster.num_envs, scene.num_bodies, 3),
-                        dtype=torch.float32,
-                        device=candidate,
-                    ),
-                    quat_w=torch.zeros(
-                        (caster.num_envs, scene.num_bodies, 4),
-                        dtype=torch.float32,
-                        device=candidate,
-                    ),
-                )
-                pose.quat_w[..., 0] = 1.0
-                try:
-                    caster.update_pose_tensor(pose)
-                except ValueError:
-                    continue
-                tensor_device = candidate
-                break
-            if tensor_device is not None:
-                tensor_origins = torch.as_tensor(down_origin, dtype=torch.float32).to(tensor_device)
-                tensor_directions = torch.as_tensor(down_direction, dtype=torch.float32).to(
-                    tensor_device
-                )
-                tensor_outputs = RayTraceOutputs(
-                    hit_point=capabilities.supports_hit_point,
-                    normal=capabilities.supports_tensor_normal,
-                    geom_id=capabilities.supports_geom_id,
-                    body_id=capabilities.supports_body_id,
-                )
-                tensor_filter = (
-                    RayTraceFilter(allowed_geom_ids=(0,))
-                    if capabilities.supports_static_filter
-                    else None
-                )
-                tensor_minimum = 0.5 if capabilities.supports_min_distance else 0.0
-                tensor_result = caster.trace_tensor(
-                    tensor_origins,
-                    tensor_directions,
-                    10.0,
-                    outputs=tensor_outputs,
-                    min_distance=tensor_minimum,
-                    ray_filter=tensor_filter,
-                )
-                host_result = caster.trace(
-                    down_origin,
-                    down_direction,
-                    10.0,
-                    outputs=RayTraceOutputs(
-                        hit_point=capabilities.supports_hit_point,
-                        normal=capabilities.supports_host_normal,
-                        geom_id=capabilities.supports_geom_id,
-                        body_id=capabilities.supports_body_id,
-                    ),
-                    min_distance=tensor_minimum,
-                    ray_filter=tensor_filter,
-                )
-                torch.testing.assert_close(
-                    tensor_result.distance,
-                    torch.as_tensor(host_result.distance, dtype=torch.float32).to(tensor_device),
-                )
-                torch.testing.assert_close(
-                    tensor_result.hit,
-                    torch.as_tensor(host_result.hit).to(tensor_device),
-                )
-                if tensor_result.normal is not None and host_result.normal is not None:
-                    torch.testing.assert_close(
-                        tensor_result.normal,
-                        torch.as_tensor(host_result.normal, dtype=torch.float32).to(tensor_device),
-                        atol=2e-6,
-                        rtol=2e-6,
-                    )
-                repeated = caster.trace_tensor(
-                    tensor_origins,
-                    tensor_directions,
-                    10.0,
-                    outputs=tensor_outputs,
-                    min_distance=tensor_minimum,
-                    ray_filter=tensor_filter,
-                )
-                assert repeated.distance is tensor_result.distance
-                assert repeated.hit is tensor_result.hit
+            fn()
+        except error_type:
+            return
+        raise AssertionError(f"expected {error_type.__name__}")
 
-    caster.close()
-    caster.close()
-    expect_raises(BackendError, lambda: caster.trace(down_origin, down_direction, 10.0))
+    if not capabilities.supports_transparency:
+        expect_raises(
+            UnsupportedCapabilityError,
+            lambda: renderer.materialize(_render_conformance_scene((1.0, 0.0, 0.0, 0.5))),
+        )
+    if not capabilities.supports_meshes:
+        expect_raises(
+            UnsupportedCapabilityError,
+            lambda: renderer.materialize(_render_conformance_mesh_scene()),
+        )
+    expect_raises(BackendError, lambda: renderer.render_tensor())
+    renderer.materialize(slab)
+    expect_raises(BackendError, lambda: renderer.materialize(slab))
+    expect_raises(BackendError, lambda: renderer.render_tensor())
+    expect_raises(ValueError, lambda: renderer.bind_cameras((*camera_set(), camera("extra"))))
+    renderer.bind_pose_layout(slab.body_names)
+    renderer.bind_cameras(camera_set())
+
+    try:
+        import torch
+    except ImportError as error:
+        raise AssertionError("device-only batch renderer conformance requires Torch") from error
+
+    candidates = []
+    if "cpu" in capabilities.torch_devices:
+        candidates.append(torch.device("cpu"))
+    supports_cuda = any(label.startswith("cuda") for label in capabilities.torch_devices)
+    if supports_cuda and torch.cuda.is_available():
+        candidates.append(torch.device("cuda", index=torch.cuda.current_device()))
+    assert candidates, f"no declared tensor device is available: {capabilities.torch_devices}"
+    device = candidates[0]
+
+    def pose_at(height: float) -> PoseTensorView:
+        pos_w = torch.zeros((num_envs, 1, 3), dtype=torch.float32, device=device)
+        quat_w = torch.zeros((num_envs, 1, 4), dtype=torch.float32, device=device)
+        pos_w[..., 2] = height
+        quat_w[..., 0] = 1.0
+        return PoseTensorView(body_names=("slab",), pos_w=pos_w, quat_w=quat_w)
+
+    def assert_depth(result: RenderTensorResult, expected: float, atol: float = depth_atol) -> None:
+        assert tuple(result.rgbd.shape) == shape
+        assert result.rgbd.dtype == torch.float16
+        np.testing.assert_allclose(result.depth.float().cpu().numpy()[..., 0], expected, atol=atol)
+
+    renderer.update_pose_tensor(pose_at(0.0))
+    result = renderer.render_tensor()
+    assert_depth(result, slab_depth)
+    assert torch.all(result.rgb[..., 0] > result.rgb[..., 2]), "the slab must be red"
+    origins = torch.zeros((num_envs, 3), dtype=torch.float32, device=device)
+    origins[:, 0] = 3.0 * torch.arange(num_envs, device=device)
+    origins[:, 1] = -1.5
+    assert_depth(renderer.render_tensor(origins), slab_depth)
+    selected = renderer.render_tensor(origins, torch.arange(1, dtype=torch.int64, device=device))
+    assert tuple(selected.rgbd.shape) == (1, num_cameras, renderer.height, renderer.width, 4)
+    repeated = renderer.render_tensor(origins)
+    assert repeated.rgbd is result.rgbd
+
+    renderer.bind_cameras(camera_set(far=1.5))
+    assert_depth(renderer.render_tensor(origins), 1.5, atol=1e-5)
+    renderer.bind_cameras(camera_set())
+    renderer.update_pose_tensor(pose_at(1.0))
+    assert_depth(renderer.render_tensor(origins), slab_depth - 1.0)
+    renderer.update_pose_tensor(pose_at(0.0))
+
+    if capabilities.supports_camera_filter:
+        renderer.bind_cameras(camera_set(hidden_body_names=("slab",)))
+        assert_depth(renderer.render_tensor(origins), _CONFORMANCE_CAMERA_HEIGHT)
+    else:
+        expect_raises(
+            UnsupportedCapabilityError,
+            lambda: renderer.bind_cameras(camera_set(hidden_body_names=("slab",))),
+        )
+    if capabilities.supports_rebuild:
+        renderer.rebuild(slab)
+        expect_raises(BackendError, lambda: renderer.render_tensor())
+        renderer.bind_pose_layout(slab.body_names)
+        renderer.bind_cameras(camera_set())
+        renderer.update_pose_tensor(pose_at(0.0))
+        assert_depth(renderer.render_tensor(origins), slab_depth)
+    else:
+        expect_raises(UnsupportedCapabilityError, lambda: renderer.rebuild(slab))
+    renderer.close()
+    renderer.close()
+    expect_raises(BackendError, lambda: renderer.render_tensor())
 
 
 def assert_floating_root_servo_conformance(backend: SimBackend, body_name: str) -> None:

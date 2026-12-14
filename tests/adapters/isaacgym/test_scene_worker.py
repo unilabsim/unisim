@@ -15,9 +15,9 @@ import pytest
 from tests.adapters.isaacgym.scene_fixture import scene_payload
 from unisim.backend.isaacgym.scene_worker import SceneWorker
 from unisim.backend.subprocess_ipc import protocol
-from unisim.entities import EntityStatePatch, SceneResetRequest
-from unisim.entity_state import prepare_scene_reset
-from unisim.scene_layout import CompiledSceneLayout
+from unisim.scene.entities import EntityStatePatch, SceneResetRequest
+from unisim.scene.entity_state import prepare_scene_reset
+from unisim.scene.layout import CompiledSceneLayout
 
 pytest.importorskip("mujoco")
 

@@ -12,7 +12,7 @@ MuJoCo and MJWarp tensor state views and tensor resets use each model's complete
 
 `get_joint_range()` returns the complete joint-limit table when called without arguments. Passing `names` selects hinge or slide joints by name on the MuJoCo, MJWarp, and Newton adapters, preserves request order (including repeated names), and returns `(N, 2)` construction/default position bounds in radians or meters respectively. Unknown and non-scalar joint names fail with `ValueError`; an unlimited scalar joint returns `[-inf, inf]`. Name-to-model mapping stays inside the adapter and is independent of qpos addresses. Newton portable scenes use fully qualified `entity/joint` names and require identical defaults across used variants because the public result has no environment axis.
 
-`unisim-core` owns the public physics contract, backend capabilities, adapter factory boundary, engine-native resources, conformance checks, and the reserved benchmark case/result schemas. It has no dependency on UniLab, Hydra, Torch, Gymnasium, learner, runner, or task code.
+`unisim-core` owns the public physics contract, backend capabilities, adapter factory boundary, engine-native resources, and conformance checks. It has no dependency on UniLab, Hydra, Torch, Gymnasium, learner, runner, or task code.
 
 UniLab owns task/env/manager lifecycle, Hydra owner YAML, robot assets, training, checkpoints, and sim2sim policy I/O. UniLab translates task-owned scene and randomization inputs into the UniSim contract.
 

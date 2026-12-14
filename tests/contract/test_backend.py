@@ -5,13 +5,11 @@ import unisim
 from unisim import (
     ADAPTER_SPECS,
     BackendCapability,
-    BenchmarkCase,
     FakeBackend,
     TensorExecution,
     TensorIOSpec,
     TensorLifecycleCapabilities,
     assert_backend_conformance,
-    contract,
     create_backend,
 )
 from unisim.backend import base as backend_base
@@ -20,9 +18,8 @@ from unisim.backend.base import ContactWrenchViews, HostBridgeTransferPlan, PreS
 
 def test_contact_wrench_views_is_one_public_contract() -> None:
     assert unisim.ContactWrenchViews is ContactWrenchViews
-    assert contract.ContactWrenchViews is ContactWrenchViews
     assert backend_base.ContactWrenchViews is ContactWrenchViews
-    for module in (unisim, contract, backend_base):
+    for module in (unisim, backend_base):
         assert "ContactWrenchViews" in module.__all__
 
 
@@ -78,12 +75,6 @@ def test_tensor_io_body_request_defaults_and_validation() -> None:
         TensorIOSpec(state_fields=(), sensor_names=(), body_names=())
     with pytest.raises(ValueError, match="body fields require body_names"):
         TensorIOSpec(sensor_names=("angle",), body_fields=("pos_w",))
-
-
-def test_benchmark_api_is_only_data() -> None:
-    case = BenchmarkCase("future-step-case")
-    assert case.schema_version == "0.1"
-    assert case.name == "future-step-case"
 
 
 def test_factory_keeps_optional_backend_lazy() -> None:

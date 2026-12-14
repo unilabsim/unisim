@@ -114,7 +114,6 @@ class PackedResetTransaction:
         self._default_qvel: Any | None = None
         self._qpos: Any | None = None
         self._qvel: Any | None = None
-        self._state_writes_staged = False
 
     @staticmethod
     def _validate_validation_mode(validation: str) -> str:
@@ -321,7 +320,6 @@ class PackedResetTransaction:
         count = int(rows.shape[0])
         self._qpos.index_copy_(0, rows, self._default_qpos.expand(count, -1))
         self._qvel.index_copy_(0, rows, self._default_qvel.expand(count, -1))
-        self._state_writes_staged = False
 
     def begin_state_mask(self, reset_mask: Any) -> None:
         """Restore default state staging for a fixed-width bool reset mask.
@@ -345,7 +343,6 @@ class PackedResetTransaction:
             self._qvel,
             out=self._qvel,
         )
-        self._state_writes_staged = False
 
     def state_views(self) -> tuple[Any, Any]:
         """Return the full-width device qpos/qvel staging tensors."""
@@ -375,7 +372,6 @@ class PackedResetTransaction:
             qvel[rows[:, None], qvel_columns_tensor[None, :]] = self._validate_state_values(
                 qvel_values, rows, qvel_columns, qvel.shape[1], "qvel"
             )
-        self._state_writes_staged = True
 
     def write_state_mask(
         self,
@@ -412,7 +408,6 @@ class PackedResetTransaction:
                 width=qvel.shape[1],
                 name="qvel",
             )
-        self._state_writes_staged = True
 
     def commit(self, rows: Any) -> dict:
         """Commit staged state and model-field writes through one boundary."""
@@ -423,9 +418,6 @@ class PackedResetTransaction:
     def commit_mask(self, reset_mask: Any) -> dict:
         """Commit the full-width staged state selected by a bool mask."""
         mask = self._validate_state_mask(reset_mask)
-        # begin_state_mask marks defaults on selected rows even before an owner
-        # issues a write; that is a valid state-only commit target.
-        self._state_writes_staged = True
         qpos, qvel = self.state_views()
         return self.commit_state_mask(mask, qpos, qvel)
 

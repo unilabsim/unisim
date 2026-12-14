@@ -109,7 +109,7 @@ def test_real_cuda_portable_tracked_views_qualified_names_and_entity_reset(
     tmp_path: Path,
 ) -> None:
     torch = pytest.importorskip("torch")
-    from unisim.entities import EntityStatePatch, SceneResetRequest
+    from unisim.scene.entities import EntityStatePatch, SceneResetRequest
 
     from .test_multi_entity_feasibility import _backend, _scene
 

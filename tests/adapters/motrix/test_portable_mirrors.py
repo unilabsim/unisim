@@ -14,7 +14,7 @@ pytest.importorskip("motrixsim")
 from tests.adapters.motrix.test_portable_entities import _scene, _write
 from unisim.backend.motrix.backend import MotrixBackend
 from unisim.dr.types import FixedVariantLayout, FixedVariantPlan, ModelSourceDescriptor
-from unisim.entities import (
+from unisim.scene.entities import (
     EntityInitialState,
     EntityStatePatch,
     EntityVariantBinding,

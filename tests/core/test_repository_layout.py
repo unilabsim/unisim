@@ -115,6 +115,31 @@ def test_markdown_prose_is_not_hard_wrapped() -> None:
             previous_was_ordinary = True
 
 
+def test_package_top_level_holds_only_the_entry_modules() -> None:
+    package = ROOT / "src" / "unisim"
+    assert {path.name for path in package.glob("*.py")} == {
+        "__init__.py",
+        "conformance.py",
+        "errors.py",
+        "factory.py",
+        "manifest.py",
+    }
+    assert {
+        path.name
+        for path in package.iterdir()
+        if path.is_dir() and not path.name.startswith(".") and path.name != "__pycache__"
+    } == {
+        "backend",
+        "capabilities",
+        "dr",
+        "perception",
+        "scene",
+        "terrain",
+        "utils",
+        "visualization",
+    }
+
+
 def test_tests_are_grouped_by_ownership() -> None:
     tests = ROOT / "tests"
     assert {path.name for path in tests.glob("*.py")} == {"__init__.py"}
@@ -149,18 +174,6 @@ def test_scripts_are_explicit_maintainer_entry_points() -> None:
         "benchmarks/isaacsim_contact_throughput.py",
         "benchmarks/isaacsim_kprototype_scale.py",
         "benchmarks/isaacsim_issue350_phase_probe.py",
-        "benchmark/outputs/isaacsim-issue350/issue350-8.json",
-        "benchmark/outputs/isaacsim-issue350/issue350-2048.json",
-        "benchmark/outputs/isaacsim-issue350/issue350-8-cleanhead.json",
-        "benchmark/outputs/isaacsim-issue350/issue350-2048-cleanhead.json",
-        "benchmark/outputs/isaacsim-issue350/issue350-8-factory-cleanhead.json",
-        "benchmark/outputs/isaacsim-issue350/issue350-2048-factory-cleanhead.json",
-        "benchmark/outputs/isaacsim-issue350/generalized-acceptance.json",
-        "benchmark/outputs/isaacsim-issue350/generalized-acceptance-cleanhead.json",
-        "benchmark/outputs/isaacsim-issue350/g1-acceptance.json",
-        "benchmark/outputs/isaacsim-issue350/g1-acceptance-cleanhead.json",
-        "benchmark/outputs/isaacgym-issue349/generalized-acceptance-cleanhead.json",
-        "benchmark/outputs/isaacgym-issue349/g1-acceptance-cleanhead.json",
         "diagnostics/check_newton_runtime.py",
         "diagnostics/check_support.py",
         "diagnostics/isaacsim_scene_parity.py",

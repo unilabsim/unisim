@@ -7,7 +7,7 @@ import pytest
 
 from tests.contract.test_entity_state import _scene
 from unisim.backend.reset_impact import ResetImpact, bind_reset_impacts
-from unisim.entities import EntityStatePatch, SceneResetRequest
+from unisim.scene.entities import EntityStatePatch, SceneResetRequest
 
 
 def test_cold_impacts_cover_root_passive_joint_and_mirror_without_reloading_metadata():

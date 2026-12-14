@@ -12,11 +12,11 @@ import pytest
 
 import unisim
 from unisim import (
+    GeomType,
     RayCollisionDescription,
     RayGeometryState,
-    RayGeomType,
     RaySceneDescription,
-    RaySiteFrameDescription,
+    SiteFrameDescription,
     TactileContactBatch,
     TactileFieldSpec,
     TactileSceneDescription,
@@ -24,15 +24,14 @@ from unisim import (
     TactileSensorCapabilities,
 )
 from unisim import factory as unisim_factory
-from unisim.errors import BackendError, UnsupportedCapabilityError
-from unisim.optional import OptionalDependencyError
+from unisim.errors import BackendError, OptionalDependencyError, UnsupportedCapabilityError
 
 
 def _scene() -> TactileSceneDescription:
     scene = RaySceneDescription(
         num_bodies=2,
         body_names=("object", "finger"),
-        geom_types=(RayGeomType.BOX, RayGeomType.BOX),
+        geom_types=(GeomType.BOX, GeomType.BOX),
         geom_sizes=np.array([[0.01, 0.01, 0.01], [0.01, 0.01, 0.01]]),
         geom_local_pos=np.zeros((2, 3)),
         geom_local_quat=np.tile([1.0, 0.0, 0.0, 0.0], (2, 1)),
@@ -45,7 +44,7 @@ def _scene() -> TactileSceneDescription:
         geom_mesh_ids=np.full(2, -1, dtype=np.intp),
         body_parent_ids=np.array([-1, -1], dtype=np.intp),
     )
-    frame = RaySiteFrameDescription(
+    frame = SiteFrameDescription(
         "finger_pad", "finger", np.zeros(3), np.array([1.0, 0.0, 0.0, 0.0])
     )
     return TactileSceneDescription(collision, ("object",), (frame,))
@@ -124,7 +123,7 @@ def test_tactile_scene_rejects_unbound_object_and_sensor_frames():
     scene = _scene()
     with pytest.raises(ValueError, match="object bodies are absent"):
         TactileSceneDescription(scene.collision, ("missing",), scene.sensor_frames)
-    missing = RaySiteFrameDescription(
+    missing = SiteFrameDescription(
         "pad", "missing", np.zeros(3), np.array([1.0, 0.0, 0.0, 0.0])
     )
     with pytest.raises(ValueError, match="sensor bodies are absent"):
@@ -221,7 +220,7 @@ def test_tactile_contact_batch_uses_site_axis_without_copying_inputs():
 
 
 def test_tactile_scene_allows_contact_only_without_collision_description():
-    frame = RaySiteFrameDescription(
+    frame = SiteFrameDescription(
         "finger_pad", "finger", np.zeros(3), np.array([1.0, 0.0, 0.0, 0.0])
     )
     scene = TactileSceneDescription(

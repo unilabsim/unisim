@@ -15,8 +15,8 @@ from unisim import MotrixBackend
 from unisim.backend.motrix.scene import extract_mjcf_joint_layout
 from unisim.conformance import assert_physics_state_playback_conformance
 from unisim.dr.types import FixedVariantPlan, ModelSourceDescriptor
-from unisim.entities import EntityVariantBinding, SceneEntitySpec
 from unisim.scene import SceneCfg
+from unisim.scene.entities import EntityVariantBinding, SceneEntitySpec
 
 WHOLE_MODEL = """<mujoco model='unisim-motrix-playback'>
   <option gravity='0 0 -9.81'/>

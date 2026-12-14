@@ -26,15 +26,19 @@ from unisim.backend.base import (
     TensorLifecycleCapabilities,
     normalize_play_render_mode,
 )
+from unisim.capabilities.inspection import ConfigurationField, ConfigurationProvenance
 from unisim.dr.types import (
     DomainRandomizationCapabilities,
     FixedVariantLayout,
     TensorResetRandomizationPayload,
 )
-from unisim.entities import SceneResetRequest
-from unisim.entity_state import entity_state_snapshot, prepare_scene_reset, selected_state_rows
-from unisim.inspection import ConfigurationField, ConfigurationProvenance
 from unisim.scene import SceneCfg, require_scene_composition_support
+from unisim.scene.entities import SceneResetRequest
+from unisim.scene.entity_state import (
+    entity_state_snapshot,
+    prepare_scene_reset,
+    selected_state_rows,
+)
 from unisim.utils.math import (
     np_quat_apply,
     np_quat_apply_inverse,
@@ -394,14 +398,10 @@ class SuperDexBackend(SimBackend):
         self._native_diverged = np.zeros(n, dtype=np.uint8)
         if m.actor_plans:
             body_actors = np.full(len(m.body_names), -1, dtype=np.intp)
-            body_local_links = np.full(len(m.body_names), -1, dtype=np.intp)
             for slot, actor in enumerate(m.actor_plans):
                 bodies = np.asarray(actor.body_ids, dtype=np.intp)
                 body_actors[bodies] = slot
-                if actor.local_body_link_indices.size:
-                    body_local_links[bodies] = actor.local_body_link_indices
             self._body_actor_indices = body_actors
-            self._body_local_link_indices = body_local_links
             self._actuator_slot_indices = np.asarray(m.actuator_slot_indices, dtype=np.intp)
             native_qpos = np.empty(self.num_actuators, dtype=np.int32)
             native_qvel = np.empty(self.num_actuators, dtype=np.int32)

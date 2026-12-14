@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from unisim.backend.model_index import CompiledModelIndex
-from unisim.scene_layout import CompiledSceneLayout, EntityLayout, JointLayout
+from unisim.scene.layout import CompiledSceneLayout, EntityLayout, JointLayout
 
 
 def _whole_model():
