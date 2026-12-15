@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed the Genesis tensor reset broadcasting the full-width IPOS baseline over a strict subset of environments (#635). A partial mask (`0 < M < num_envs`) with `body_ipos` or `base_com_offset` randomization subtracted the un-indexed `(num_envs, nbody, 3)` baseline from the already-subsetted `(M, nbody, 3)` payload: a single-row reset raised `genesis.GenesisException: Invalid input shape ... Dimension 0 consistent with len(envs_idx)=1` from `set_COM_shift`, and a multi-row strict subset raised a Torch broadcast `RuntimeError`. The baseline is now indexed by the same `env_indices` before the subtraction, matching the body-mass branch. Regression coverage resets a strict subset of a four-environment backend through both COM terms.
+
 ## 2.11.0 - 2026-12-15
 
 - Added the perception co-design contract (#632): one body-pose plane shared by the ray-query and batch-render plugins. `SimBackend.bind_body_pose()` binds a `BodyPoseSource` whose `pose_view()` returns a stable float32 `PoseTensorView` of positions and unit `wxyz` quaternions for the latest step or reset, on every MuJoCo-family backend and on `FakeBackend(perception=True)`. Bodies physics cannot move are constant rows, so the world and static bodies are on the pose axis. A source declares `PoseTransfer.ALIASED` (MJWarp: no transfer, no synchronization) or `PoseTransfer.PACKED_PACKET` (MuJoCo and Motrix: one public packed read of the pose block, or none when bound over a collector's `packet=`) and counts it in `transfer_stats`. `PoseTensorView.select()` returns a zero-copy contiguous run and refuses to gather. See `docs/en/perception-codesign.md` and the governing `docs/en/adr-perception-codesign.md`.
