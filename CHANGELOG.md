@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.11.0 - 2026-12-15
 
 - Added the perception co-design contract (#632): one body-pose plane shared by the ray-query and batch-render plugins. `SimBackend.bind_body_pose()` binds a `BodyPoseSource` whose `pose_view()` returns a stable float32 `PoseTensorView` of positions and unit `wxyz` quaternions for the latest step or reset, on every MuJoCo-family backend and on `FakeBackend(perception=True)`. Bodies physics cannot move are constant rows, so the world and static bodies are on the pose axis. A source declares `PoseTransfer.ALIASED` (MJWarp: no transfer, no synchronization) or `PoseTransfer.PACKED_PACKET` (MuJoCo and Motrix: one public packed read of the pose block, or none when bound over a collector's `packet=`) and counts it in `transfer_stats`. `PoseTensorView.select()` returns a zero-copy contiguous run and refuses to gather. See `docs/en/perception-codesign.md` and the governing `docs/en/adr-perception-codesign.md`.
 - Added perception capability negotiation: `SimBackend.get_perception_capabilities()` returns `perception.*` declarations derived from the methods a backend implements and its instance limits, the same declarations ride on `get_capabilities()` and the SDK-free inventory, and `require_perception_support()` fails closed naming every missing feature with its reason. `perception.body_pose` on a backend constructed without body-state tracking is `unsupported` with the fix in its reason.
