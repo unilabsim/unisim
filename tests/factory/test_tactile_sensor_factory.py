@@ -333,15 +333,15 @@ def test_tactile_factory_fails_closed_without_provider_or_plugin(monkeypatch):
 
 
 def test_tactile_factory_reports_unknown_and_duplicate_provider_names(monkeypatch):
-    first = _EntryPoint("sharpa", _provider(lambda **kwargs: _Sensor()))
+    first = _EntryPoint("sharpa-tacmap", _provider(lambda **kwargs: _Sensor()))
     monkeypatch.setattr(unisim_factory, "entry_points", lambda **kwargs: (first,))
-    with pytest.raises(ValueError, match="unknown UniSim tactile type.*sharpa"):
+    with pytest.raises(ValueError, match="unknown UniSim tactile type.*sharpa-tacmap"):
         unisim.create_tactile_sensor(tactile_type="missing")
 
-    second = _EntryPoint("sharpa", _provider(lambda **kwargs: _Sensor()))
+    second = _EntryPoint("sharpa-tacmap", _provider(lambda **kwargs: _Sensor()))
     monkeypatch.setattr(unisim_factory, "entry_points", lambda **kwargs: (first, second))
     with pytest.raises(RuntimeError, match="multiple tactile plugins"):
-        unisim.create_tactile_sensor(tactile_type="sharpa")
+        unisim.create_tactile_sensor(tactile_type="sharpa-tacmap")
 
 
 def test_tactile_factory_requires_provider_and_sensor_contract(monkeypatch):
