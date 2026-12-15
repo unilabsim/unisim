@@ -151,10 +151,11 @@ def test_env_origins_and_pose_views_are_validated() -> None:
         renderer.render_tensor(env_ids=torch.tensor([0.0]))
     with pytest.raises(ValueError, match="distinct and in range"):
         renderer.render_tensor(env_ids=torch.tensor([0, 0]))
-    # Every environment still renders its own slab at the same local depth.
-    np.testing.assert_allclose(
-        renderer.render_tensor(origins).depth[..., 0].float().numpy(), 1.9, atol=2e-3
-    )
+    # The fixed camera follows its environment frame over the world-posed slab,
+    # which still fills the centre pixel at the same local depth.
+    depth = renderer.render_tensor(origins).depth.float().numpy()
+    centre = depth[..., depth.shape[-2] // 2, depth.shape[-1] // 2, 0]
+    np.testing.assert_allclose(centre, 1.9, atol=2e-3)
 
     pose = _pose(np.array([0.0, 0.0]))
     with pytest.raises(TypeError, match="PoseTensorView"):
@@ -171,9 +172,7 @@ def test_env_origins_and_pose_views_are_validated() -> None:
         )
     with pytest.raises(ValueError, match="innermost stride 1"):
         strided_pos = torch.zeros((2, 2, 6), dtype=torch.float32)[:, :, ::2]
-        renderer.update_pose_tensor(
-            PoseTensorView(("slab", "post"), strided_pos, pose.quat_w)
-        )
+        renderer.update_pose_tensor(PoseTensorView(("slab", "post"), strided_pos, pose.quat_w))
     with pytest.raises(ValueError, match="positive strides"):
         expanded = pose.pos_w[:, :1].expand(-1, 2, -1)
         renderer.update_pose_tensor(PoseTensorView(("slab", "post"), expanded, pose.quat_w))
@@ -191,15 +190,11 @@ def test_packed_column_pose_views_are_accepted_without_materialization() -> None
     view = PoseTensorView(("slab", "post"), pos_w, quat_w)
     renderer.update_pose_tensor(view)
     assert renderer._tensor_pos is pos_w and renderer._tensor_quat is quat_w
-    np.testing.assert_allclose(
-        _center_depth(renderer.render_tensor())[:, 0], [1.9, 1.9], atol=2e-3
-    )
+    np.testing.assert_allclose(_center_depth(renderer.render_tensor())[:, 0], [1.9, 1.9], atol=2e-3)
     # The bound view stays the pose source until the next tensor update or
     # close, so an in-place write into the caller's packet needs no second update.
     packet[1, 2] = 1.0
-    np.testing.assert_allclose(
-        _center_depth(renderer.render_tensor())[:, 0], [1.9, 0.9], atol=2e-3
-    )
+    np.testing.assert_allclose(_center_depth(renderer.render_tensor())[:, 0], [1.9, 0.9], atol=2e-3)
     renderer.close()
     assert renderer._tensor_pos is None and renderer._tensor_quat is None
 

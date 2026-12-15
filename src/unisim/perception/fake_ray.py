@@ -305,6 +305,7 @@ class FakeRayCaster(TensorPoseSource, RayCaster):
         supports_body_id=True,
         supports_static_filter=True,
         supports_min_distance=True,
+        supports_rebuild=True,
     )
 
     def __init__(
@@ -372,6 +373,18 @@ class FakeRayCaster(TensorPoseSource, RayCaster):
             self._collision = RayCollisionDescription(scene=scene)
         self._bind_pose_source(scene.body_names)
 
+    def rebuild(self, collision: RayCollisionDescription) -> None:
+        self._require_open()
+        self._require_materialized()
+        if not isinstance(collision, RayCollisionDescription):
+            raise TypeError("collision must be a RayCollisionDescription")
+        self._filter_masks.clear()
+        self._tensor_results.clear()
+        self._release_pose_source()
+        self._scene = None
+        self._collision = collision
+        self.materialize(collision.scene)
+
     def trace_tensor(
         self,
         ray_origins: Any,
@@ -420,9 +433,7 @@ class FakeRayCaster(TensorPoseSource, RayCaster):
         result = self._tensor_results.get(key)
         if result is None:
             device = origins.device
-            distance = torch.empty(
-                (rows.size, self._num_rays), dtype=torch.float32, device=device
-            )
+            distance = torch.empty((rows.size, self._num_rays), dtype=torch.float32, device=device)
             hit = torch.empty(distance.shape, dtype=torch.bool, device=device)
             result = RayTraceTensorResult(
                 distance=distance,
@@ -640,9 +651,7 @@ class FakeRayCaster(TensorPoseSource, RayCaster):
         expected_shape: tuple[int, ...] | None = None,
         allow_packed_strides: bool = False,
     ) -> Any:
-        value = validated_cpu_tensor(
-            value, name, torch, allow_packed_strides=allow_packed_strides
-        )
+        value = validated_cpu_tensor(value, name, torch, allow_packed_strides=allow_packed_strides)
         shape = tuple(value.shape)
         allowed: tuple[tuple[int, ...], ...]
         if rays:

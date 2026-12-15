@@ -139,7 +139,10 @@ def _side_camera(name: str = "side", **overrides: object) -> CameraSpec:
 
 
 def _bound(
-    num_envs: int, num_cameras: int, scene: RenderSceneDescription, *cameras: CameraSpec,
+    num_envs: int,
+    num_cameras: int,
+    scene: RenderSceneDescription,
+    *cameras: CameraSpec,
     max_rays_per_chunk: int | None = None,
 ) -> FakeBatchRenderer:
     options = {} if max_rays_per_chunk is None else {"max_rays_per_chunk": max_rays_per_chunk}
@@ -402,6 +405,7 @@ class TestCameraSpec:
         with pytest.raises(TypeError, match="SiteFrameDescription"):
             _camera(mount_body="torso", mount_site="cam_site")
 
+
 class TestRendererCapabilities:
     def test_default_declaration_is_valid_and_empty(self) -> None:
         capabilities = RendererCapabilities()
@@ -507,17 +511,23 @@ class TestFakeBatchRenderer:
     def test_lifecycle_ordering(self) -> None:
         renderer = FakeBatchRenderer(2, 1, SIZE, SIZE)
         with pytest.raises(BackendError, match="materialized"):
-            _render(renderer, )
+            _render(
+                renderer,
+            )
         renderer.materialize(_slab_scene())
         with pytest.raises(BackendError, match="already materialized"):
             renderer.materialize(_slab_scene())
         with pytest.raises(BackendError, match="bind_cameras"):
-            _render(renderer, )
+            _render(
+                renderer,
+            )
         renderer.bind_cameras((_camera(),))
         with pytest.raises(BackendError, match="bind_pose_layout"):
             renderer.render_tensor()
         renderer.bind_pose_layout(_slab_scene().body_names)
-        assert _render(renderer, ).rgbd.shape == (2, 1, SIZE, SIZE, 4)
+        assert _render(
+            renderer,
+        ).rgbd.shape == (2, 1, SIZE, SIZE, 4)
         renderer.close()
         renderer.close()
         for call in (
@@ -530,7 +540,9 @@ class TestFakeBatchRenderer:
 
     def test_depth_is_analytic_and_clipped_exactly_at_far(self) -> None:
         renderer = _bound(2, 2, _slab_scene(), _camera("a"), _camera("b"))
-        result = _render(renderer, )
+        result = _render(
+            renderer,
+        )
         assert str(result.rgbd.dtype) == "torch.float16"
         assert result.rgbd.shape == (2, 2, SIZE, SIZE, 4)
         # The slab top hangs 1.9 metres below the camera and hides the ground.
@@ -542,7 +554,13 @@ class TestFakeBatchRenderer:
         np.testing.assert_array_equal(result.rgb, result.rgbd[..., :3])
         np.testing.assert_array_equal(result.depth, result.rgbd[..., 3:4])
         renderer.bind_cameras((_camera("far", far=1.5), _camera("clipped", far=1.5)))
-        np.testing.assert_allclose(_render(renderer, ).depth, 1.5, atol=2e-3)
+        np.testing.assert_allclose(
+            _render(
+                renderer,
+            ).depth,
+            1.5,
+            atol=2e-3,
+        )
 
     def test_rows_follow_the_selection_order(self) -> None:
         renderer = _bound(3, 1, _slab_scene(), _camera())
@@ -550,7 +568,11 @@ class TestFakeBatchRenderer:
         lift[1, 0, 2] = 1.0
         lift[2, 0, 2] = -1.0
         _update_pose(renderer, lift, _identity_quats(3, 1))
-        full = _center(_render(renderer, ).depth[:, 0])
+        full = _center(
+            _render(
+                renderer,
+            ).depth[:, 0]
+        )
         # A slab lowered below the ground plane is hidden by the ground.
         np.testing.assert_allclose(full, [1.9, 0.9, 2.0], atol=2e-3)
         selected = _render(renderer, env_ids=[2, 0])
@@ -564,13 +586,18 @@ class TestFakeBatchRenderer:
         origins = np.zeros((3, 3))
         origins[:, 0] = [4.0, -2.0, 9.0]
         origins[2, 2] = 3.0
-        np.testing.assert_allclose(_render(renderer, env_origins=origins).depth, 1.9, atol=2e-3)
+        # The fixed camera follows its environment frame. Lifting one frame lifts
+        # its ground above the world-posed slab, which the ground then hides.
+        depth = _render(renderer, env_origins=origins).depth
+        np.testing.assert_allclose(_center(depth)[:, 0], [1.9, 1.9, 2.0], atol=2e-3)
         with pytest.raises(ValueError, match=r"env_origins must have shape \(3, 3\)"):
             _render(renderer, env_origins=np.zeros((2, 3)))
 
     def test_body_mounted_camera_follows_the_pose(self) -> None:
         renderer = _bound(2, 1, _robot_scene(), _side_camera(mount_body="robot"))
-        before = _render(renderer, )
+        before = _render(
+            renderer,
+        )
         np.testing.assert_allclose(before.depth[0, 0][CENTER], 2.5, atol=2e-3)
         np.testing.assert_allclose(before.rgb[0, 0][CENTER], [1.0, 0.0, 0.0], atol=2e-3)
 
@@ -578,7 +605,9 @@ class TestFakeBatchRenderer:
         moved = np.tile([1.0, -4.0, 0.0], (2, 2, 1))
         turned = np.tile(YAW_90, (2, 2, 1))
         _update_pose(renderer, moved, turned)
-        after = _render(renderer, )
+        after = _render(
+            renderer,
+        )
         # The camera is rigidly attached at the same height, so the image is unchanged.
         np.testing.assert_allclose(_center(after.depth[:, 0]), 2.5, atol=2e-3)
         np.testing.assert_allclose(
@@ -597,7 +626,9 @@ class TestFakeBatchRenderer:
             mount_site=site,
         )
         renderer = _bound(1, 2, _robot_scene(), via_site, _side_camera("body", mount_body="robot"))
-        depth = _render(renderer, ).depth
+        depth = _render(
+            renderer,
+        ).depth
         np.testing.assert_allclose(depth[0, 0], depth[0, 1], atol=2e-3)
         np.testing.assert_allclose(depth[0, 0][CENTER], 2.5, atol=2e-3)
 
@@ -609,7 +640,9 @@ class TestFakeBatchRenderer:
             _side_camera("wide", fov_y=90.0),
             _side_camera("narrow", fov_y=20.0),
         )
-        depth = _render(renderer, ).depth[0]
+        depth = _render(
+            renderer,
+        ).depth[0]
         np.testing.assert_allclose(depth[:, CENTER[0], CENTER[1], 0], [2.5, 2.5], atol=2e-3)
         # The top row looks above the box for the wide camera only.
         assert depth[0, 0, 0] == FAR and depth[1, 0, 0] < FAR
@@ -647,7 +680,9 @@ class TestFakeBatchRenderer:
             _camera("lid", offset_pos=[0.0, 0.0, 3.0], hidden_body_names=("lid",)),
             _camera("geom", offset_pos=[0.0, 0.0, 3.0], hidden_geom_names=("box",)),
         )
-        rgb = _render(renderer, )
+        rgb = _render(
+            renderer,
+        )
         # Seen from 3 metres: the lid top is at 1.2, the box top at 1.0, the ground at 0.
         np.testing.assert_allclose(
             rgb.depth[0, :, CENTER[0], CENTER[1], 0], [1.8, 3.0, 2.0, 1.8], atol=2e-3
@@ -660,7 +695,9 @@ class TestFakeBatchRenderer:
 
     def test_mesh_scene_renders_exact_faces(self) -> None:
         renderer = _bound(1, 1, _mesh_scene(), _camera())
-        depth = _render(renderer, ).depth[0, 0]
+        depth = _render(
+            renderer,
+        ).depth[0, 0]
         np.testing.assert_allclose(depth[CENTER], 1.5, atol=2e-3)
         assert depth[0, 0] == FAR, "the corner ray passes the unit square"
 
@@ -690,16 +727,32 @@ class TestFakeBatchRenderer:
         _update_pose(renderer, lift, _identity_quats(2, 1))
         renderer.rebuild(_slab_scene())
         with pytest.raises(BackendError, match="bind_cameras"):
-            _render(renderer, )
+            _render(
+                renderer,
+            )
         renderer.bind_pose_layout(_slab_scene().body_names)
         renderer.bind_cameras((_camera(),))
-        np.testing.assert_allclose(_render(renderer, ).depth, 1.9, atol=2e-3)
+        np.testing.assert_allclose(
+            _render(
+                renderer,
+            ).depth,
+            1.9,
+            atol=2e-3,
+        )
         with pytest.raises(ValueError, match="mounts body 'robot'"):
             renderer.bind_cameras((_camera(mount_body="robot"),))
         renderer.rebuild(_robot_scene())
         renderer.bind_pose_layout(_robot_scene().body_names)
         renderer.bind_cameras((_side_camera(mount_body="robot"),))
-        np.testing.assert_allclose(_center(_render(renderer, ).depth[:, 0]), 2.5, atol=2e-3)
+        np.testing.assert_allclose(
+            _center(
+                _render(
+                    renderer,
+                ).depth[:, 0]
+            ),
+            2.5,
+            atol=2e-3,
+        )
 
     def test_undeclared_features_fail_closed_on_the_fake(self) -> None:
         renderer = FakeBatchRenderer(1, 1, SIZE, SIZE)
@@ -710,7 +763,13 @@ class TestFakeBatchRenderer:
         renderer.materialize(_slab_scene())
         renderer.bind_pose_layout(_slab_scene().body_names)
         renderer.bind_cameras((_camera(),))
-        np.testing.assert_allclose(_render(renderer, ).depth, 1.9, atol=2e-3)
+        np.testing.assert_allclose(
+            _render(
+                renderer,
+            ).depth,
+            1.9,
+            atol=2e-3,
+        )
 
     def test_contract_defaults_fail_closed_on_every_undeclared_request(self) -> None:
         renderer = _RestrictedRenderer(2, 1)
@@ -738,6 +797,8 @@ class TestFakeBatchRenderer:
         renderer.materialize(_static_scene())
         renderer.bind_pose_layout(())
         renderer.bind_cameras((_camera(),))
-        depth = _render(renderer, ).depth[0, 0]
+        depth = _render(
+            renderer,
+        ).depth[0, 0]
         np.testing.assert_allclose(depth[1:-1, 1:-1], 1.4, atol=2e-3)
         assert depth[0, 0] == 2.0, "the outer ring sees the ground"

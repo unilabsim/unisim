@@ -56,6 +56,7 @@ def test_uniray_fails_closed_without_package(monkeypatch):
 
 def test_uniray_fails_closed_without_entry_point(monkeypatch):
     module = types.ModuleType("uniray")
+    module.UNISIM_PERCEPTION_CONTRACT_VERSION = unisim.PERCEPTION_CONTRACT_VERSION
     monkeypatch.setitem(sys.modules, "uniray", module)
     with pytest.raises(OptionalDependencyError, match="create_ray_caster"):
         unisim.create_ray_caster("uniray")
@@ -63,6 +64,7 @@ def test_uniray_fails_closed_without_entry_point(monkeypatch):
 
 def test_uniray_dispatch_uses_plugin_factory(monkeypatch):
     module = types.ModuleType("uniray")
+    module.UNISIM_PERCEPTION_CONTRACT_VERSION = unisim.PERCEPTION_CONTRACT_VERSION
     seen = {}
 
     def plugin_factory(num_envs, num_rays, **kwargs):
@@ -78,6 +80,7 @@ def test_uniray_dispatch_uses_plugin_factory(monkeypatch):
 
 def test_uniray_factory_must_return_a_ray_caster(monkeypatch):
     module = types.ModuleType("uniray")
+    module.UNISIM_PERCEPTION_CONTRACT_VERSION = unisim.PERCEPTION_CONTRACT_VERSION
     module.create_ray_caster = lambda num_envs, num_rays, **kwargs: object()
     monkeypatch.setitem(sys.modules, "uniray", module)
     with pytest.raises(BackendError, match="not a unisim.RayCaster"):

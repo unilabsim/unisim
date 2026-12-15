@@ -109,9 +109,7 @@ def _field_widths(backend: MotrixBackend) -> dict[str, int]:
     }
 
 
-def _current_controls(
-    backend: MotrixBackend, rows: np.ndarray | None = None
-) -> np.ndarray:
+def _current_controls(backend: MotrixBackend, rows: np.ndarray | None = None) -> np.ndarray:
     if backend._portable_mode or getattr(backend, "_whole_model_variant_mode", False):
         values = backend._portable_current_controls()
     else:
@@ -243,17 +241,15 @@ def _resolve_sensor_names(
     internal_names = tuple(
         name
         for name in dict.fromkeys(
-            source.sensor_name
-            for sources in aggregate_sources.values()
-            for source in sources
+            source.sensor_name for sources in aggregate_sources.values() for source in sources
         )
         if name not in public
     )
     internal_widths = {
         name: int(
-            np.asarray(backend._host_read_sensor(name), dtype=np.float32).reshape(
-                backend.num_envs, -1
-            ).shape[1]
+            np.asarray(backend._host_read_sensor(name), dtype=np.float32)
+            .reshape(backend.num_envs, -1)
+            .shape[1]
         )
         for name in internal_names
     }
@@ -421,9 +417,7 @@ def _read_selected_states(
             np.asarray(backend._data.dof_pos[selected_rows], dtype=backend._np_dtype)
         )
     if "qvel" in fields:
-        output["qvel"] = np.asarray(
-            backend._data.dof_vel[selected_rows], dtype=backend._np_dtype
-        )
+        output["qvel"] = np.asarray(backend._data.dof_vel[selected_rows], dtype=backend._np_dtype)
     return output
 
 
@@ -785,15 +779,25 @@ class MotrixHostBridgeTransferPlan(HostBridgeTransferPlan):
         sensor_sources = _read_sensor_sources(backend, spec.sensor_names, self._resolved_sensors)
         body_block = compile_body_pose_packet_block(spec, owner="MotrixSim")
         if body_block is not None:
+            # Only the runtime rows name Motrix links; the world row, when the
+            # axis has one, is a constant the backend resolves.
+            body_rows = backend._body_pose_rows(tuple(spec.body_names))
+            body_block = compile_body_pose_packet_block(
+                spec, owner="MotrixSim", rows=body_rows, num_envs=backend.num_envs
+            )
             try:
-                body_ids = np.asarray(backend.get_body_ids(body_block.body_names), dtype=np.intp)
+                body_ids = (
+                    np.asarray(backend.get_body_ids(body_rows.runtime_names), dtype=np.intp)
+                    if body_rows.runtime_names
+                    else np.empty((0,), dtype=np.intp)
+                )
             except ValueError as error:
                 raise KeyError(
                     "MotrixSim body pose blocks request bodies missing from the "
-                    f"tracked namespace: {body_block.body_names}"
+                    f"tracked namespace: {body_rows.runtime_names}"
                 ) from error
             available = self._body_namespace()
-            validate_known_body_names(body_block.body_names, available, owner="MotrixSim")
+            validate_known_body_names(body_rows.runtime_names, available, owner="MotrixSim")
             self._packet_body_ids = body_ids
         else:
             self._packet_body_ids = np.empty((0,), dtype=np.intp)
@@ -917,19 +921,17 @@ class MotrixHostBridgeTransferPlan(HostBridgeTransferPlan):
         return self._buffer_slots[0]
 
     def _body_namespace(self) -> tuple[str, ...]:
-        if not self._backend._portable_mode and self._backend._body_id_to_name:
-            return tuple(str(name) for name in self._backend._body_id_to_name.values())
-        if self._backend._portable_mode:
-            layout = self._backend.get_scene_layout()
-            namespaces: list[str] = []
-            for entity in layout.entities:
-                namespaces.extend(f"{entity.name}/{body_name}" for body_name in entity.body_names)
-            return tuple(namespaces)
-        return tuple(link.name for link in self._backend._model.links)
+        return self._backend._pose_body_names()
 
     def _read_packet_body_poses(self, rows: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
         if self._body_block is None:
             raise RuntimeError("MotrixSim packed tensor I/O plan did not request body poses")
+        if not self._packet_body_ids.size:
+            # Every requested body is a constant row; the native read is empty.
+            count = self._backend.num_envs if rows is None else int(np.asarray(rows).shape[0])
+            return np.empty((count, 0, 3), dtype=np.float32), np.empty(
+                (count, 0, 4), dtype=np.float32
+            )
         if rows is None:
             return self._backend._host_get_body_state_w(self._packet_body_ids)[:2]
         body_count = len(self._body_block.body_names)

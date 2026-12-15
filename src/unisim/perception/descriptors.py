@@ -174,8 +174,36 @@ class PoseTensorView:
         if any(not isinstance(name, str) or not name for name in names):
             raise TypeError("PoseTensorView body names must be non-empty strings")
         if len(set(names)) != len(names):
-            raise ValueError(f"PoseTensorView body names must be unique: {names}")
+            raise ValueError(f"PoseTensorView body_names must be unique: {names}")
         object.__setattr__(self, "body_names", names)
+
+    def select(self, body_names: Sequence[str]) -> PoseTensorView:
+        """Return the zero-copy view of one contiguous run of this view's body axis.
+
+        ``body_names`` must equal a contiguous run of :attr:`body_names` in the
+        same order, so the result stays a valid packed view of the same
+        storage and two plugins that consume one pose plane never copy it.
+        Any other selection fails closed instead of gathering rows: a caller
+        that needs another order binds a body-pose source for it.
+        """
+        if isinstance(body_names, (str, bytes)):
+            raise TypeError("PoseTensorView.select body_names must be a sequence of strings")
+        names = tuple(body_names)
+        if not names:
+            raise ValueError("PoseTensorView.select requires at least one body")
+        try:
+            start = self.body_names.index(names[0])
+        except ValueError:
+            raise KeyError(f"PoseTensorView has no body {names[0]!r}") from None
+        stop = start + len(names)
+        if self.body_names[start:stop] != names:
+            raise ValueError(
+                f"PoseTensorView body order {self.body_names} does not hold {names} as one "
+                "contiguous run; bind a body-pose source for that order instead of gathering"
+            )
+        return PoseTensorView(
+            body_names=names, pos_w=self.pos_w[:, start:stop], quat_w=self.quat_w[:, start:stop]
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -196,9 +224,7 @@ def float_table(
     return array
 
 
-def unit_quat_table(
-    subject: str, name: str, value: Any, shape: tuple[int, ...]
-) -> np.ndarray:
+def unit_quat_table(subject: str, name: str, value: Any, shape: tuple[int, ...]) -> np.ndarray:
     """Return ``value`` as a float table whose last axis holds unit ``wxyz`` quaternions."""
     quats = float_table(subject, name, value, shape)
     norms = np.linalg.norm(quats, axis=-1)
@@ -250,14 +276,40 @@ def unique_names(value: Any, subject: str, name: str) -> tuple[str, ...]:
     return names
 
 
+def select_body_names(
+    aliases: Sequence[str], body_names: Sequence[str] | None, *, subject: str
+) -> tuple[str, ...]:
+    """Return the public body aliases a projection selects, in request order.
+
+    ``aliases`` is the public body axis of one scene and ``None`` selects all
+    of it. A selection must be a non-empty, duplicate-free sequence of known
+    aliases; an unknown body fails closed instead of producing a partial axis.
+    """
+    if body_names is None:
+        return tuple(aliases)
+    if isinstance(body_names, (str, bytes)) or not isinstance(body_names, Sequence):
+        raise TypeError(f"{subject} body_names must be a sequence of strings or None")
+    requested = tuple(body_names)
+    if not requested:
+        raise ValueError(f"{subject} body_names cannot be empty")
+    if any(not isinstance(name, str) or not name for name in requested):
+        raise TypeError(f"{subject} body_names must contain non-empty strings")
+    if len(set(requested)) != len(requested):
+        raise ValueError(f"{subject} body_names must be unique: {requested}")
+    known = set(aliases)
+    missing = [name for name in requested if name not in known]
+    if missing:
+        raise KeyError(f"{subject} body_names are missing from the scene: {missing}")
+    return requested
+
+
 def geom_identities(value: Any, count: int, subject: str) -> tuple[str, ...]:
     """Return geom names, defaulting to the stable ``geom_<i>`` aliases."""
     if not value:
         return tuple(f"geom_{index}" for index in range(count))
     if len(value) != count:
         raise ValueError(
-            f"{subject} geom_names must match num_geoms exactly; "
-            f"expected {count}, got {len(value)}"
+            f"{subject} geom_names must match num_geoms exactly; expected {count}, got {len(value)}"
         )
     names = tuple(value)
     if len(set(names)) != count:
@@ -273,8 +325,7 @@ def geom_tags(value: Any, count: int, subject: str) -> tuple[tuple[str, ...], ..
         return tuple(() for _ in range(count))
     if len(value) != count:
         raise ValueError(
-            f"{subject} geom_tags must match num_geoms exactly; "
-            f"expected {count}, got {len(value)}"
+            f"{subject} geom_tags must match num_geoms exactly; expected {count}, got {len(value)}"
         )
     normalized = []
     for tags in value:
@@ -342,10 +393,151 @@ def body_ancestry(value: Any, num_bodies: int, subject: str) -> np.ndarray | Non
     return parents
 
 
+# --------------------------------------------------------------------------- #
+# Heightfield assets                                                          #
+# --------------------------------------------------------------------------- #
+
+
+def heightfield_surface(
+    x: np.ndarray, y: np.ndarray, surface_z: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the top surface of one heightfield grid as ``(points, triangles)``.
+
+    ``x`` holds the ascending column coordinates and ``y`` the ascending row
+    coordinates; ``surface_z`` is the ``(len(y), len(x))`` elevation table in
+    metres. Points are float32 ``(V, 3)`` in row-major grid order and the flat
+    ``(3F,)`` triangle array splits every cell along the same diagonal, with
+    both faces wound counter-clockwise seen from above.
+    """
+    x = np.asarray(x, dtype=np.float32)
+    y = np.asarray(y, dtype=np.float32)
+    surface_z = np.asarray(surface_z, dtype=np.float32)
+    nrow, ncol = surface_z.shape
+    if x.shape != (ncol,) or y.shape != (nrow,):
+        raise ValueError(
+            f"heightfield grid axes {x.shape}/{y.shape} do not match the elevation table "
+            f"{surface_z.shape}"
+        )
+    grid_x, grid_y = np.meshgrid(x, y)
+    points = np.stack((grid_x, grid_y, surface_z), axis=-1).reshape(-1, 3)
+    cells = np.arange((nrow - 1) * (ncol - 1), dtype=np.int64).reshape(nrow - 1, ncol - 1)
+    row = cells // (ncol - 1)
+    column = cells % (ncol - 1)
+    lower_left = row * ncol + column
+    lower_right = lower_left + 1
+    upper_left = lower_left + ncol
+    upper_right = upper_left + 1
+    # Both faces wind counter-clockwise seen from above, so their normal is +z.
+    triangles = np.stack(
+        (
+            np.stack((lower_left, lower_right, upper_right), axis=-1),
+            np.stack((lower_left, upper_right, upper_left), axis=-1),
+        ),
+        axis=2,
+    ).reshape(-1, 3)
+    return points, triangles
+
+
+def close_heightfield_solid(
+    points: np.ndarray,
+    triangles: np.ndarray,
+    *,
+    x: np.ndarray,
+    y: np.ndarray,
+    surface_z: np.ndarray,
+    base_depth: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Close a heightfield top surface into the solid a ray intersects.
+
+    The solid adds a skirt from every boundary edge down to ``z = 0`` and,
+    when ``base_depth`` is positive, the base box ``z in [-base_depth, 0]``
+    under the full footprint. The closed-solid strategy is adapted from
+    MuJoCo-LiDAR's MIT-licensed heightfield mesh builder; see NOTICE for
+    attribution. ``points`` and ``triangles`` are the result of
+    :func:`heightfield_surface` for the same ``x``, ``y``, and ``surface_z``.
+    """
+    half_x, half_y = -float(x[0]), -float(y[0])
+    additional_points: list[tuple[float, float, float]] = []
+    additional_triangles: list[tuple[int, int, int]] = []
+
+    def add_vertex(x_value: float, y_value: float, z_value: float) -> int:
+        additional_points.append((x_value, y_value, z_value))
+        return len(points) + len(additional_points) - 1
+
+    boundary_edges: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
+    for column_index in range(len(x) - 1):
+        boundary_edges.extend(
+            (
+                (
+                    (float(x[column_index]), -half_y, float(surface_z[0, column_index])),
+                    (float(x[column_index + 1]), -half_y, float(surface_z[0, column_index + 1])),
+                ),
+                (
+                    (float(x[column_index]), half_y, float(surface_z[-1, column_index])),
+                    (float(x[column_index + 1]), half_y, float(surface_z[-1, column_index + 1])),
+                ),
+            )
+        )
+    for row_index in range(len(y) - 1):
+        boundary_edges.extend(
+            (
+                (
+                    (-half_x, float(y[row_index]), float(surface_z[row_index, 0])),
+                    (-half_x, float(y[row_index + 1]), float(surface_z[row_index + 1, 0])),
+                ),
+                (
+                    (half_x, float(y[row_index]), float(surface_z[row_index, -1])),
+                    (half_x, float(y[row_index + 1]), float(surface_z[row_index + 1, -1])),
+                ),
+            )
+        )
+    for first, second in boundary_edges:
+        if first[2] == 0.0 and second[2] == 0.0:
+            continue
+        first_top = add_vertex(*first)
+        second_top = add_vertex(*second)
+        first_base = add_vertex(first[0], first[1], 0.0)
+        second_base = add_vertex(second[0], second[1], 0.0)
+        additional_triangles.extend(
+            ((first_base, second_base, second_top), (first_base, second_top, first_top))
+        )
+
+    if base_depth > 0.0:
+        corners = ((-half_x, -half_y), (half_x, -half_y), (half_x, half_y), (-half_x, half_y))
+        top_ring = [add_vertex(x_value, y_value, 0.0) for x_value, y_value in corners]
+        bottom_ring = [add_vertex(x_value, y_value, -base_depth) for x_value, y_value in corners]
+        top0, top1, top2, top3 = top_ring
+        bottom0, bottom1, bottom2, bottom3 = bottom_ring
+        additional_triangles.extend(
+            (
+                (top0, top1, top2),
+                (top0, top2, top3),
+                (bottom0, bottom2, bottom1),
+                (bottom0, bottom3, bottom2),
+                (bottom0, bottom1, top1),
+                (bottom0, top1, top0),
+                (bottom1, bottom2, top2),
+                (bottom1, top2, top1),
+                (bottom2, bottom3, top3),
+                (bottom2, top3, top2),
+                (bottom3, bottom0, top0),
+                (bottom3, top0, top3),
+            )
+        )
+
+    if additional_points:
+        points = np.concatenate((points, np.asarray(additional_points, dtype=np.float32)))
+        triangles = np.concatenate((triangles, np.asarray(additional_triangles, dtype=np.int64)))
+    return points, triangles
+
+
 __all__ = [
     "GeomType",
     "MeshDescription",
     "PoseTensorView",
     "SiteFrameDescription",
+    "close_heightfield_solid",
     "geom_type",
+    "heightfield_surface",
+    "select_body_names",
 ]

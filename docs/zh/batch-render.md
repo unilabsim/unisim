@@ -107,7 +107,7 @@ renderer.close()
 
 ## 插件发现
 
-`BATCH_RENDERER_SPECS` 以包名 `uniraster`、状态 `planned` 声明 `uniraster`：该包尚未发布，`create_batch_renderer("uniraster")` 会在任何导入之前以 `BackendError` fail closed。插件需暴露 `create_batch_renderer(num_envs=..., num_cameras=..., width=..., height=..., **kwargs) -> BatchRenderer`。工厂在导入任何内容之前先校验四个形状整数，惰性导入可用的插件，在包或入口缺失时抛出 `OptionalDependencyError`，并在插件返回的不是 `BatchRenderer` 或其形状与请求不符时抛出 `BackendError`。`"fake"` 选择包内的参考渲染器。清单记录是 `PluginSpec`，所用的分发与 `create_ray_caster()` 运行的是同一个；只有已声明的插件族不同。该状态在接纳此插件的 UniSim 变更中变为 `available`。
+`BATCH_RENDERER_SPECS` 以包名 `uniraster`、状态 `available` 声明 `uniraster`：该包被惰性导入，缺失时以 `OptionalDependencyError` fail closed 并指明包名。插件包通过 `UNISIM_PERCEPTION_CONTRACT_VERSION` 声明它构建时所依据的感知契约版本；见[感知 co-design](perception-codesign.md)。插件需暴露 `create_batch_renderer(num_envs=..., num_cameras=..., width=..., height=..., **kwargs) -> BatchRenderer`。工厂在导入任何内容之前先校验四个形状整数，惰性导入可用的插件，在包或入口缺失时抛出 `OptionalDependencyError`，并在插件返回的不是 `BatchRenderer` 或其形状与请求不符时抛出 `BackendError`。`"fake"` 选择包内的参考渲染器。清单记录是 `PluginSpec`，所用的分发与 `create_ray_caster()` 运行的是同一个；只有已声明的插件族不同。
 
 ## 本阶段的范围
 

@@ -57,6 +57,7 @@ External worker roots can be configured with `UNISIM_ISAACGYM_HOME`, `UNISIM_ISA
 - [Ray tensor lifecycle](docs/en/adr-ray-tensor-lifecycle.md) — caller-owned pose sources, packed/device-resident ray data planes, and stream/output ownership
 - [Batch-render plugin contract](docs/en/batch-render.md) — backend-neutral camera rendering lifecycle, capabilities, and MuJoCo visual-scene projection
 - [Batch-render contract ADR](docs/en/adr-batch-render.md) — one canonical scene, cold-path camera binding, and output ownership
+- [Perception co-design](docs/en/perception-codesign.md) — one body-pose plane for ray and render, capability negotiation, and the reference consumer; decisions in its [ADR](docs/en/adr-perception-codesign.md)
 - [Release runbook](docs/en/release.md) — TestPyPI checks and automated production publishing
 - [SuperDex CPU profile](docs/en/superdex.md) — experimental adapter and native-asset details
 

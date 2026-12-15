@@ -287,19 +287,18 @@ def backend_capabilities(backend: SimBackend, *, profile: str = "default") -> Ca
     else:
         report = CapabilityReport(CapabilityScope(backend.backend_type, profile))
     actual_profile = backend.get_import_report().profile
+    perception = backend.get_perception_capabilities(profile=profile)
     if profile != actual_profile:
-        return replace(
-            report,
-            declarations=tuple(
-                replace(
-                    item,
-                    support=SupportLevel.UNKNOWN,
-                    reason=f"Instance profile {actual_profile!r} does not match {profile!r}",
-                )
-                for item in report.declarations
-            ),
-        )
-    declarations = {item.feature: item for item in report.declarations}
+        unknown = {
+            item.feature: replace(
+                item,
+                support=SupportLevel.UNKNOWN,
+                reason=f"Instance profile {actual_profile!r} does not match {profile!r}",
+            )
+            for item in (*report.declarations, *perception.declarations)
+        }
+        return replace(report, declarations=tuple(unknown.values()))
+    declarations = {item.feature: item for item in (*report.declarations, *perception.declarations)}
     tensor = backend.get_tensor_capabilities()
     dr = backend.get_dr_capabilities()
     play = backend.get_play_capabilities()
@@ -400,4 +399,12 @@ def backend_capabilities(backend: SimBackend, *, profile: str = "default") -> Ca
         bool(tensor.torch_devices),
         ", ".join(tensor.torch_devices),
     )
+    # The perception projections are derived from the methods this backend
+    # implements and from its instance limits, so they replace the reviewed
+    # class-level inventory of the adapter.
+    perception_source = CapabilityEvidence(
+        "source", "SimBackend.get_perception_capabilities", report.scope
+    )
+    for item in perception.declarations:
+        declarations[item.feature] = replace(item, evidence=(perception_source,))
     return replace(report, declarations=tuple(declarations.values()))

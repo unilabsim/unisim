@@ -140,9 +140,7 @@ def test_mujoco_actuator_force_sensors_match_native_packed_reads(tmp_path: Path)
         TensorIOSpec(state_fields=("qpos", "qvel"), sensor_names=sensor_names, device="cpu")
     )
 
-    plan.write_control(
-        torch.tensor([[0.2, -0.4], [0.6, 0.8], [-1.0, 0.5]], dtype=torch.float32)
-    )
+    plan.write_control(torch.tensor([[0.2, -0.4], [0.6, 0.8], [-1.0, 0.5]], dtype=torch.float32))
     plan.step()
     views = plan.read_state_sensors()
     native_force = np.asarray(native_force_view, dtype=np.float32)
@@ -162,9 +160,7 @@ def test_mujoco_actuator_force_sensors_match_native_packed_reads(tmp_path: Path)
     refreshed = plan.read_state_sensors()
     native_force = np.asarray(native_force_view, dtype=np.float32)
     refreshed_force = torch.cat([refreshed[name] for name in sensor_names], dim=1)
-    torch.testing.assert_close(
-        refreshed_force, torch.from_numpy(native_force[:, [1, 0]].copy())
-    )
+    torch.testing.assert_close(refreshed_force, torch.from_numpy(native_force[:, [1, 0]].copy()))
     assert not torch.equal(refreshed_force, packed_force)
 
     rows = torch.tensor([1], dtype=torch.int64)
@@ -338,7 +334,7 @@ def test_mujoco_packed_body_pose_request_fails_closed(tmp_path: Path) -> None:
         TensorIOSpec(body_names=("base",), body_fields=("lin_vel_w",))
     with pytest.raises(ValueError, match="body request must name at least one body field"):
         TensorIOSpec(body_names=("base",), body_fields=())
-    with pytest.raises(KeyError, match="missing from the tracked namespace"):
+    with pytest.raises(KeyError, match="missing from the scene"):
         backend.bind_host_bridge_io(TensorIOSpec(**{**valid, "body_names": ("missing",)}))
     plan = backend.bind_host_bridge_io(TensorIOSpec(**valid))
     with pytest.raises(RuntimeError, match="completed packed read"):

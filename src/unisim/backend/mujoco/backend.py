@@ -90,6 +90,7 @@ from unisim.utils.math import np_quat_apply, np_quat_apply_inverse
 
 from ..base import (
     BodyPairContactBatch,
+    BodyPoseSource,
     CameraCfg,
     DebugOverlayGetter,
     HeightScanner,
@@ -114,8 +115,10 @@ from ..base import (
     normalize_play_render_mode,
     validate_torch_device,
 )
+from ..body_pose import BodyPoseRows
 from ..body_state import copy_selected_body_state
 from ..floating_root_servo import resolve_floating_root_servo_layout
+from ..mujoco_projection import body_pose_rows
 from ..ray_scene import (
     ray_collision_from_mujoco_model,
     ray_scene_from_mujoco_model,
@@ -1144,9 +1147,7 @@ class MuJoCoBackend(RenderProjection, SimBackend):
                 # columns with the same layout as a free joint.
                 q_adr = [int(model.jnt_qposadr[item]) for item in composite]
                 v_adr = [int(model.jnt_dofadr[item]) for item in composite]
-                pose = np.concatenate(
-                    (data.qpos[q_adr[:3]], data.qpos[q_adr[3] : q_adr[3] + 4])
-                )
+                pose = np.concatenate((data.qpos[q_adr[:3]], data.qpos[q_adr[3] : q_adr[3] + 4]))
                 velocity = np.concatenate(
                     (data.qvel[v_adr[:3]], data.qvel[v_adr[3] : v_adr[3] + 3])
                 )
@@ -1476,6 +1477,46 @@ class MuJoCoBackend(RenderProjection, SimBackend):
             return np.asarray(pool.expand("geom_size"), dtype=np.float64)
         return np.asarray(self._model.geom_size, dtype=np.float64)[None]
 
+    def _body_pose_rows(self, body_names: Sequence[str] | None) -> BodyPoseRows:
+        """Resolve the pose axis through the public aliases of the physics model."""
+        return body_pose_rows(
+            self._model,
+            body_names,
+            tracked_names=self._valid_bnames,
+            variants=self._fixed_variant_build is not None,
+        )
+
+    def _perception_limits(self) -> Mapping[str, str]:
+        limits: dict[str, str] = {}
+        if not self._valid_bnames:
+            reason = (
+                "mujoco publishes body poses from its injected tracking sensors; construct it "
+                "with body_state_required=True, optionally with tracked_body_names"
+            )
+            limits.update(
+                {
+                    "body_pose": reason,
+                    "body_pose.static_bodies": reason,
+                    "body_pose.transfer": reason,
+                }
+            )
+        return limits
+
+    def bind_body_pose(
+        self,
+        body_names: Sequence[str] | None = None,
+        *,
+        device: Any | None = None,
+        packet: HostBridgeTransferPlan | None = None,
+    ) -> BodyPoseSource:
+        """Bind the pose plane as one packed host-bridge packet block."""
+        self._require_entity_healthy()
+        if self._pool is None:
+            raise RuntimeError("binding body poses requires a materialized MuJoCo backend")
+        return self._bind_packet_body_pose(
+            self._body_pose_rows(body_names), device=device, packet=packet
+        )
+
     def get_entity_names(self) -> tuple[str, ...]:
         return tuple(entity.name for entity in self.get_scene_layout().entities)
 
@@ -1769,9 +1810,20 @@ class MuJoCoBackend(RenderProjection, SimBackend):
                 max(s.stop for s in sensor_slices.values()),
             )
 
-            # Local (baselink) sensors
-            self._tracked_pos_b_all = _get_sensor_view("track_pos_b", 3)
-            self._tracked_quat_b_all = _get_sensor_view("track_quat_b", 4)
+            # Local (baselink) sensors exist only when the scene names a base
+            # link; a scene without one injects none and keeps the world-frame
+            # blocks alone.
+            has_base_sensors = (
+                mujoco.mj_name2id(
+                    self._model,
+                    mujoco.mjtObj.mjOBJ_SENSOR,
+                    f"track_pos_b_{self._valid_bnames[0]}",
+                )
+                >= 0
+            )
+            if has_base_sensors:
+                self._tracked_pos_b_all = _get_sensor_view("track_pos_b", 3)
+                self._tracked_quat_b_all = _get_sensor_view("track_quat_b", 4)
             # Merge adjacent injected blocks without including authored sensors.
             merged: list[slice] = []
             for block in sorted(sensor_slices.values(), key=lambda s: s.start):
@@ -3255,9 +3307,7 @@ class MuJoCoBackend(RenderProjection, SimBackend):
         rows = selected_servo_rows(env_ids, self._num_envs)
         values = {
             name: value
-            for name, value in zip(
-                FLOATING_ROOT_SERVO_GAINS, (kp_t, kd_t, kp_r, kd_r), strict=True
-            )
+            for name, value in zip(FLOATING_ROOT_SERVO_GAINS, (kp_t, kd_t, kp_r, kd_r), strict=True)
             if value is not None
         }
         if not values:
@@ -4803,12 +4853,8 @@ class MuJoCoBackend(RenderProjection, SimBackend):
                     velocity=velocity,
                 )
                 if np.any(targets):
-                    gain0 = np.array(
-                        pool.expand("actuator_gainprm")[env_indices, :, 0], copy=True
-                    )
-                    bias1 = np.array(
-                        pool.expand("actuator_biasprm")[env_indices, :, 1], copy=True
-                    )
+                    gain0 = np.array(pool.expand("actuator_gainprm")[env_indices, :, 0], copy=True)
+                    bias1 = np.array(pool.expand("actuator_biasprm")[env_indices, :, 1], copy=True)
                     gain0[:, targets] = kp[:, targets]
                     bias1[:, targets] = -kp[:, targets]
             if kd_field is not None:
@@ -4828,9 +4874,7 @@ class MuJoCoBackend(RenderProjection, SimBackend):
                 )
                 velocity_targets = targets & velocity
                 if np.any(targets):
-                    bias2 = np.array(
-                        pool.expand("actuator_biasprm")[env_indices, :, 2], copy=True
-                    )
+                    bias2 = np.array(pool.expand("actuator_biasprm")[env_indices, :, 2], copy=True)
                     bias2[:, targets] = -kd[:, targets]
                 if np.any(velocity_targets):
                     if gain0 is None:

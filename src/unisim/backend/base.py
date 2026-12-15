@@ -8,12 +8,17 @@ from typing import Any, Literal, TypeAlias
 
 import numpy as np
 
+from unisim.backend.body_pose import BodyPoseRows, TrackedBodyPoseSource
 from unisim.backend.floating_root_servo import (
     FloatingRootServoConfig,
     FloatingRootServoGainBatch,
     FloatingRootServoWrench,
 )
-from unisim.capabilities import CapabilityReport, backend_capabilities
+from unisim.capabilities import (
+    CapabilityReport,
+    CapabilityScope,
+    backend_capabilities,
+)
 from unisim.capabilities.inspection import ImportReport
 from unisim.dr.types import (
     DomainRandomizationCapabilities,
@@ -24,6 +29,11 @@ from unisim.dr.types import (
 )
 from unisim.perception.batch_render import CameraSpec, RenderSceneDescription
 from unisim.perception.descriptors import SiteFrameDescription
+from unisim.perception.providers import (
+    PERCEPTION_FEATURES,
+    BodyPoseSource,
+    perception_declarations,
+)
 from unisim.perception.ray_query import (
     RayCollisionDescription,
     RayGeometryState,
@@ -160,12 +170,28 @@ class SelectedResetPublication(Enum):
 COMPLETION_OPERATIONS: frozenset[str] = frozenset({"step"})
 COMPLETION_CONTRACT_VERSION = 3
 
+#: How each served perception feature is served, for its capability reason.
+_PERCEPTION_SERVED_REASONS: Mapping[str, str] = {
+    "ray_scene": "Ray scene served by get_ray_scene_description()",
+    "ray_collision": "Collision geometry, identity, tags, and mesh topology served by "
+    "get_ray_collision_description()",
+    "ray_collision.mesh": "Collision mesh assets carry their triangle topology",
+    "ray_collision.heightfield": "Heightfields are triangulated as closed solids",
+    "ray_geometry_state": "Per-row geometry served by get_ray_geometry_state()",
+    "ray_site_frames": "Site-to-body frames served by get_ray_site_frames()",
+    "render_scene": "Canonical visual scene served by get_render_scene_description()",
+    "render_cameras": "Fixed cameras served by get_render_cameras()",
+    "body_pose": "Pose-only plane served by bind_body_pose()",
+    "body_pose.static_bodies": "Bodies physics cannot move are constant rows of the pose plane",
+}
+
 __all__ = [
     "COMPLETION_CONTRACT_VERSION",
     "COMPLETION_OPERATIONS",
     "DEBUG_PRIMITIVE_KINDS",
     "BodyPairContactData",
     "BodyPairContactBatch",
+    "BodyPoseSource",
     "CameraCfg",
     "CapabilityReport",
     "CompiledSceneLayout",
@@ -762,6 +788,8 @@ class HostBridgeTransferPlan(abc.ABC):
     """
 
     last_timing: dict[str, float]
+    # The Torch device of every packed packet this plan publishes.
+    device: Any
 
     @property
     @abc.abstractmethod
@@ -1622,6 +1650,162 @@ class SimBackend(abc.ABC):
     ) -> tuple[CameraSpec, ...]:
         """Return detached public specs for named fixed cameras."""
         raise NotImplementedError(f"{self.backend_type} does not expose render cameras")
+
+    def get_perception_capabilities(self, *, profile: str = "default") -> CapabilityReport:
+        """Return the ``perception.*`` projections this backend serves.
+
+        One declaration per public perception projection, derived from the
+        methods this backend class implements and from the reasons
+        :meth:`_perception_limits` records, so the declaration cannot drift
+        from the surface it describes: an inherited fail-closed default is
+        ``unsupported`` with that reason. Query it before binding a
+        perception plugin, or pass the same feature keys to
+        :class:`~unisim.capabilities.SemanticRequirements` for a strict
+        construction check. The call is cold-path work and never steps.
+        """
+        limits = dict(self._perception_limits())
+        serves_static = type(self)._body_pose_rows is not SimBackend._body_pose_rows
+        # The base ``bind_body_pose`` projects any tracked-body lifecycle, so a
+        # backend that declares tracked-body views serves the pose plane.
+        poses = (
+            type(self).bind_body_pose is not SimBackend.bind_body_pose
+            or self.get_tensor_capabilities().tracked_body_views
+        )
+        served: list[str] = []
+        reasons: dict[str, str] = {}
+        for feature, method in PERCEPTION_FEATURES:
+            parent = feature.partition(".")[0]
+            if parent != feature and parent not in served:
+                reasons[feature] = limits.get(feature, reasons[parent])
+                continue
+            implemented = getattr(type(self), method) is not getattr(SimBackend, method)
+            if method == "bind_body_pose":
+                implemented = poses
+            if feature == "body_pose.static_bodies":
+                implemented = poses and serves_static
+            if not implemented:
+                reasons[feature] = f"{self.backend_type} does not implement {method}()"
+            elif feature in limits:
+                reasons[feature] = limits[feature]
+            else:
+                served.append(feature)
+                reasons[feature] = self._perception_reason(feature)
+        return CapabilityReport(
+            scope=CapabilityScope(self.backend_type, profile),
+            declarations=perception_declarations(served=served, reasons=reasons),
+        )
+
+    def _perception_reason(self, feature: str) -> str:
+        """Describe how a served perception feature is served."""
+        if feature == "body_pose.transfer":
+            if self.get_tensor_execution() is TensorExecution.HOST_BRIDGE:
+                return (
+                    "packed_packet: a pose source owns one public packed host-bridge read of "
+                    "the pose block per pose_view() call, or shares a caller's packet"
+                )
+            return "aliased: views alias backend-owned device storage and a read transfers nothing"
+        return _PERCEPTION_SERVED_REASONS[feature]
+
+    def _perception_limits(self) -> Mapping[str, str]:
+        """Return the perception features this instance cannot serve, each with its reason.
+
+        Protected protocol of :meth:`get_perception_capabilities`. The base
+        class records none; an adapter adds the facts that depend on its
+        construction or its materialized scene, such as a source model whose
+        geometry it cannot project.
+        """
+        return {}
+
+    def bind_body_pose(
+        self,
+        body_names: Sequence[str] | None = None,
+        *,
+        device: Any | None = None,
+        packet: HostBridgeTransferPlan | None = None,
+    ) -> BodyPoseSource:
+        """Bind one persistent, pose-only read of the named public bodies.
+
+        ``body_names`` selects and orders the body axis and ``None`` selects
+        the backend's default public body order. Selection, reordering, and
+        missing bodies are resolved here, once: an unknown body raises
+        ``KeyError`` and a body this backend cannot pose fails closed with
+        the reason. Every later :meth:`BodyPoseSource.pose_view` returns a
+        stable float32 view of ``(num_envs, num_bodies, 3)`` positions and
+        ``(num_envs, num_bodies, 4)`` ``wxyz`` quaternions that is
+        authoritative for the latest completed step or reset.
+
+        ``device=None`` selects the backend's device. ``packet`` is a
+        host-bridge option: pass the transfer plan of a collector so the pose
+        plane is that plan's pose block and the state, sensor, and pose reads
+        share one packed transfer. The default projects the tracked-body
+        state of a ``DEVICE_RESIDENT`` backend; a backend that publishes
+        poses another way overrides it, and one that publishes none fails
+        closed.
+        """
+        if not self.get_tensor_capabilities().tracked_body_views:
+            raise NotImplementedError(
+                f"{self.backend_type} does not publish body poses: {self.get_tensor_execution()}"
+            )
+        if packet is not None:
+            raise TypeError(
+                f"{self.backend_type} takes no packet; its body poses are "
+                f"{self.get_tensor_execution()}"
+            )
+        return TrackedBodyPoseSource(self, self._body_pose_rows(body_names), device=device)
+
+    def _bind_packet_body_pose(
+        self,
+        rows: BodyPoseRows,
+        *,
+        device: Any | None,
+        packet: HostBridgeTransferPlan | None,
+    ) -> BodyPoseSource:
+        """Bind the pose plane as the pose block of one packed host-bridge packet.
+
+        Protected protocol of ``bind_body_pose`` for host-bridge adapters.
+        Without ``packet`` the source owns a pose-only transfer plan and each
+        read is one public packed transfer of the pose block. With ``packet``
+        it is the pose block of that caller's plan, which must request exactly
+        this pose axis, and a read never transfers.
+        """
+        from unisim.backend.body_pose_packet import PacketBodyPoseSource
+
+        reads_packet = packet is None
+        if packet is None:
+            packet = self.bind_host_bridge_io(
+                TensorIOSpec(
+                    body_names=rows.body_names, body_fields=("pos_w", "quat_w"), device=device
+                )
+            )
+        elif (
+            tuple(packet.spec.body_names) != rows.body_names
+            or set(packet.spec.body_fields) != {"pos_w", "quat_w"}
+            or device is not None
+        ):
+            raise ValueError(
+                "a shared pose packet must request exactly the pose axis "
+                f"{rows.body_names} with body_fields ('pos_w', 'quat_w'); its plan requests "
+                f"{tuple(packet.spec.body_names)} with {tuple(packet.spec.body_fields)}"
+            )
+        return PacketBodyPoseSource(
+            packet,
+            body_names=rows.body_names,
+            num_envs=self.num_envs,
+            device=packet.device,
+            reads_packet=reads_packet,
+        )
+
+    def _body_pose_rows(self, body_names: Sequence[str] | None) -> BodyPoseRows:
+        """Resolve a requested body axis into runtime rows and constant rows.
+
+        Protected protocol of :meth:`bind_body_pose` and of the host-bridge
+        plans. The default publishes every requested body from the tracked
+        namespace and selects that namespace for ``None``; adapters add the
+        constant rows of the bodies physics cannot move.
+        """
+        if body_names is None:
+            return BodyPoseRows(tuple(self.get_tracked_body_views(None).body_names))
+        return BodyPoseRows(tuple(body_names))
 
     def get_entity_names(self) -> tuple[str, ...]:
         """Return materialized physical entity names in the frozen public order."""
@@ -3010,9 +3194,7 @@ class SimBackend(abc.ABC):
         The default fails closed for adapters without this explicit boundary.
         """
         del rows
-        raise NotImplementedError(
-            f"{self.backend_type} does not support complete sensor refresh"
-        )
+        raise NotImplementedError(f"{self.backend_type} does not support complete sensor refresh")
 
     def get_sensor_names(self) -> tuple[str, ...]:
         """Return the complete public named-sensor namespace."""
