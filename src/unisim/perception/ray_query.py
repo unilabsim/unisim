@@ -306,7 +306,8 @@ class RayCasterCapabilities:
     exact CUDA indices using the same spelling as the backend tensor contract.
     ``stream_event_ownership`` names the ordering policy for the tensor path;
     the current profile is ``caller`` only. The remaining flags declare the
-    optional result fields a caster can serve.
+    optional result fields a caster can serve, and ``supports_rebuild`` the
+    cold-path :meth:`RayCaster.rebuild` of a materialized caster.
     """
 
     supports_per_env_rays: bool = False
@@ -322,6 +323,7 @@ class RayCasterCapabilities:
     supports_body_id: bool = False
     supports_static_filter: bool = False
     supports_min_distance: bool = False
+    supports_rebuild: bool = False
 
     def __post_init__(self) -> None:
         if self.supports_tensor_geometry_sync and not self.supports_tensor_pose_sync:
@@ -581,6 +583,21 @@ class RayCaster(abc.ABC):
             f"{type(self).__name__} does not support tensor ray tracing "
             "(get_ray_capabilities().supports_tensor_rays is False); use a "
             "tensor-capable caster plugin"
+        )
+
+    def rebuild(self, collision: RayCollisionDescription) -> None:
+        """Replace the materialized scene and its companion on the cold path.
+
+        Topology, sizes, mesh assets, and geometry identity change only here.
+        The replacement invalidates the pose layout, every trace filter, and
+        every previously returned result view; the caller binds the layout
+        again before tracing. Casters without ``supports_rebuild`` keep this
+        fail-closed default.
+        """
+        raise UnsupportedCapabilityError(
+            f"{type(self).__name__} does not support rebuild "
+            "(get_ray_capabilities().supports_rebuild is False); close it and "
+            "materialize a new caster"
         )
 
     @abc.abstractmethod

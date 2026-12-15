@@ -42,7 +42,7 @@ The tensor profile follows the ray tensor lifecycle. `update_pose_tensor()` alia
 
 ### A declared plugin identity is not a released plugin
 
-`BATCH_RENDERER_SPECS` declares `uniraster` with the status `planned`. The base package documents and dispatches the plugin boundary, but it does not claim that a renderer exists before its package is released and validated. The status becomes `available` in the UniSim change that accepts the plugin.
+`BATCH_RENDERER_SPECS` declares `uniraster` with the status `available`, promoted by the [perception co-design](adr-perception-codesign.md) (#632); a missing package still fails closed with an actionable dependency diagnostic. The base package documents and dispatches the plugin boundary and does not itself claim renderer fidelity, which stays the plugin's acceptance item.
 
 ## Consequences
 

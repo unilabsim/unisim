@@ -125,7 +125,7 @@ Drake 的 portable-entity profile 覆盖无 variant 场景和实际使用的同�
 
 Drake 适配器转发可选的引擎物理配置：`create_backend("drake", ..., drake_physics=<DrakePhysicsConfig>)` 将类型化的 `drake_uni.runtime.DrakePhysicsConfig`（contact model、离散接触近似、penetration allowance、命名几何材料、摩擦损耗正则化、重力补偿处理）原样传入适配器构建的每个 `DrakeBatchConfig`，因此所有 fixed-variant runtime group 共享同一份物理配置。省略 `drake_physics` 时保持已发布 `drake-uni==0.1.0` 的旧行为；在旧版 drake-uni（无 `DrakePhysicsConfig`）下提供该选项会抛出指明所需版本的可操作 `ImportError`，而不是静默丢弃设置，非 `DrakePhysicsConfig` 的值则以 `TypeError` 拒绝。`DrakeBackend.get_effective_physics()` 按 variant 升序返回每个 runtime group 的原生 `effective_physics()` 报告——各字段的 applied/approximated/ignored/unsupported 状态、被忽略的 MJCF 物理字段以及原生 Drake 版本——当安装的 DrakeUni runtime 早于该报告 API 时以 `NotImplementedError` 快速失败。
 
-批量相机渲染是一项独立的插件契约，目前没有已发布的渲染器插件：`unisim.create_batch_renderer("fake")` 选择 NumPy 参考渲染器，已声明的 `uniraster` 身份状态为 `planned` 并以 `BackendError` fail closed，此处不对 GPU 渲染器、吞吐或 CUDA Graph 作任何声明。契约只使用 OpenGL 相机坐标系且只提供 tensor profile，不包含 NumPy 位姿或 host-readback 路径。MuJoCo 与 MJWarp 后端在冷路径通过 `SimBackend.get_render_scene_description()` 与 `SimBackend.get_render_cameras()` 投影单一 canonical 视觉场景及其固定相机；逐环境 fixed variant、生成地形、跟踪相机与纹理会被拒绝，且投影之后 reset 不得改变同时被渲染并被仿真的 geom 的尺寸。参考渲染器的深度与表面轮廓已对照 MuJoCo 自身的离屏渲染器校验，场景包含静态与动态基元以及一个动态 mesh。见 [batch-render 契约](batch-render.md) 及其 [ADR](adr-batch-render.md)。
+批量相机渲染是一项独立的插件契约：`unisim.create_batch_renderer("fake")` 选择 NumPy 参考渲染器，已声明的 `uniraster` 身份状态为 `available` 并被惰性分发；后端 × 感知矩阵见[感知 co-design](perception-codesign.md)，此处不对 GPU 渲染器、吞吐或 CUDA Graph 作任何声明。契约只使用 OpenGL 相机坐标系且只提供 tensor profile，不包含 NumPy 位姿或 host-readback 路径。MuJoCo 与 MJWarp 后端在冷路径通过 `SimBackend.get_render_scene_description()` 与 `SimBackend.get_render_cameras()` 投影单一 canonical 视觉场景及其固定相机；逐环境 fixed variant、生成地形、跟踪相机与纹理会被拒绝，且投影之后 reset 不得改变同时被渲染并被仿真的 geom 的尺寸。参考渲染器的深度与表面轮廓已对照 MuJoCo 自身的离屏渲染器校验，场景包含静态与动态基元以及一个动态 mesh。见 [batch-render 契约](batch-render.md) 及其 [ADR](adr-batch-render.md)。
 
 ## 语义清单
 
@@ -183,6 +183,17 @@ Drake 适配器转发可选的引擎物理配置：`create_backend("drake", ...,
 | `tensor.torch_devices` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
 | `tensor.tracked_body_views` | unknown | unknown | exact | unknown | exact | exact | unknown | unknown | unknown | exact |
 | `tensor.batched_body_pair_contacts` | unknown | unknown | unknown | unknown | exact | exact | unknown | unknown | unknown | unknown |
+| `perception.ray_scene` | exact | exact | unsupported | unsupported | exact | unsupported | unsupported | unsupported | unsupported | unsupported |
+| `perception.ray_collision` | exact | exact | unsupported | unsupported | exact | unsupported | unsupported | unsupported | unsupported | unsupported |
+| `perception.ray_collision.mesh` | exact | unsupported | unsupported | unsupported | exact | unsupported | unsupported | unsupported | unsupported | unsupported |
+| `perception.ray_collision.heightfield` | exact | exact | unsupported | unsupported | exact | unsupported | unsupported | unsupported | unsupported | unsupported |
+| `perception.ray_geometry_state` | exact | unsupported | unsupported | unsupported | exact | unsupported | unsupported | unsupported | unsupported | unsupported |
+| `perception.ray_site_frames` | exact | unsupported | unsupported | unsupported | exact | unsupported | unsupported | unsupported | unsupported | unsupported |
+| `perception.render_scene` | exact | unsupported | unsupported | unsupported | exact | unsupported | unsupported | unsupported | unsupported | unsupported |
+| `perception.render_cameras` | exact | unsupported | unsupported | unsupported | exact | unsupported | unsupported | unsupported | unsupported | unsupported |
+| `perception.body_pose` | exact | exact | unsupported | unsupported | exact | unsupported | unsupported | unsupported | unsupported | unsupported |
+| `perception.body_pose.static_bodies` | exact | exact | unsupported | unsupported | exact | unsupported | unsupported | unsupported | unsupported | unsupported |
+| `perception.body_pose.transfer` | exact | exact | unsupported | unsupported | exact | unsupported | unsupported | unsupported | unsupported | unsupported |
 <!-- semantic-inventory:end -->
 
 DR、播放、body wrench 和 fixed-variant 能力仍由既有实例 API 提供权威信息。静态清单有意将依赖这些来源的项目保留为 unknown；`backend.get_capabilities()` 聚合实例权威声明。多个逻辑实体分区不代表任意多 articulation 组合。URDF 调研和未合并分支不构成当前支持。IsaacSim legacy 路径预留的零接触缓冲区既不代表有效接触查询，也不代表没有物理接触。映射场景把具名 geom-pair `contact data="force" reduce="netforce"` 声明近似为有序 rigid-body pair reporter 并路由到专用 PhysX 碰撞对力槽位：力报告在 source body 上，并跨其与 target body 的全部 collision shape 和 patch 聚合；塌缩到同一有序 body pair 的重复声明快速失败。Wildcard body-net force（省略 `geom2`）与 body-net `data="found"` 标志路由到批量逐 entity PhysX contact view；model-file 场景的一切 contact 声明均快速失败。Isaac worker 的传感器支持 gyro 重建，但拒绝 accelerometer。

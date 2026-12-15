@@ -77,11 +77,20 @@ class MuJoCoHostBridgeTransferPlan(HostBridgeTransferPlan):
             if name not in backend._sensor_views:
                 raise KeyError(f"unknown MuJoCo sensor {name!r}")
         body_block = compile_body_pose_packet_block(spec, owner="MuJoCo")
-        native_bodies = tuple(getattr(backend, "_valid_bnames", ()) or ())
         if body_block is not None:
-            validate_known_body_names(body_block.body_names, native_bodies, owner="MuJoCo")
-            self._packet_body_ids = np.asarray(
-                backend.get_body_ids(body_block.body_names), dtype=np.intp
+            # The backend resolves the axis into the rows its tracking sensors
+            # publish and the constant rows of the bodies physics cannot move;
+            # only the runtime rows name tracked bodies.
+            body_rows = backend._body_pose_rows(tuple(spec.body_names))
+            body_block = compile_body_pose_packet_block(
+                spec, owner="MuJoCo", rows=body_rows, num_envs=backend.num_envs
+            )
+            native_bodies = tuple(getattr(backend, "_valid_bnames", ()) or ())
+            validate_known_body_names(body_rows.runtime_names, native_bodies, owner="MuJoCo")
+            self._packet_body_ids = (
+                np.asarray(backend.get_body_ids(body_rows.runtime_names), dtype=np.intp)
+                if body_rows.runtime_names
+                else np.empty(0, dtype=np.intp)
             )
         else:
             self._packet_body_ids = np.empty(0, dtype=np.intp)
@@ -260,6 +269,12 @@ class MuJoCoHostBridgeTransferPlan(HostBridgeTransferPlan):
             self._backend._host_get_body_pose_w_rows(rows, self._tracked_body_ids)
 
     def _read_packet_body_poses(self, rows: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+        if not self._packet_body_ids.size:
+            # Every requested body is a constant row; the adapter read is empty.
+            count = self._backend.num_envs if rows is None else int(np.asarray(rows).shape[0])
+            return np.empty((count, 0, 3), dtype=np.float32), np.empty(
+                (count, 0, 4), dtype=np.float32
+            )
         if rows is None:
             return self._backend._host_get_body_state_w(self._packet_body_ids)[:2]
         return self._backend._host_get_body_pose_w_rows(rows, self._packet_body_ids)
@@ -328,9 +343,7 @@ class MuJoCoHostBridgeTransferPlan(HostBridgeTransferPlan):
         if self._body_block is None:
             raise RuntimeError("MuJoCo packed tensor I/O plan did not request body poses")
         if not self._published:
-            raise RuntimeError(
-                "MuJoCo packed body pose views require a completed packed read"
-            )
+            raise RuntimeError("MuJoCo packed body pose views require a completed packed read")
         return body_pose_packet_views(
             self._device_packet,
             self._body_block,

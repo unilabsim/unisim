@@ -271,9 +271,7 @@ class CameraSpec:
                 f"{self._FLOAT16_MAX}, got {far!r}"
             )
         object.__setattr__(self, "far", far)
-        object.__setattr__(
-            self, "offset_pos", _camera_vector(self.offset_pos, "offset_pos", 3)
-        )
+        object.__setattr__(self, "offset_pos", _camera_vector(self.offset_pos, "offset_pos", 3))
         quat = _camera_vector(self.offset_quat, "offset_quat", 4)
         if not np.isclose(np.linalg.norm(quat), 1.0, rtol=1e-5, atol=1e-6):
             raise ValueError("camera offset_quat must be a unit wxyz quaternion")
@@ -620,9 +618,7 @@ class BatchRenderer(abc.ABC):
         if any(not isinstance(spec, CameraSpec) for spec in specs):
             raise TypeError("cameras must contain CameraSpec values")
         if len(specs) != self.num_cameras:
-            raise ValueError(
-                f"must bind exactly {self.num_cameras} cameras, got {len(specs)}"
-            )
+            raise ValueError(f"must bind exactly {self.num_cameras} cameras, got {len(specs)}")
         names = tuple(spec.name for spec in specs)
         if len(set(names)) != len(names):
             raise ValueError(f"camera names must be unique: {names}")
@@ -639,9 +635,7 @@ class BatchRenderer(abc.ABC):
         """Validate an environment selection against the fixed batch."""
         return selected_state_rows(env_ids, self.num_envs)
 
-    def _resolve_env_origins(
-        self, env_origins: np.ndarray | None, rows: np.ndarray
-    ) -> np.ndarray:
+    def _resolve_env_origins(self, env_origins: np.ndarray | None, rows: np.ndarray) -> np.ndarray:
         """Validate a full-batch origin array and return the selected rows."""
         if env_origins is None:
             return np.zeros((rows.size, 3), dtype=np.float64)
@@ -662,7 +656,10 @@ class BatchRenderer(abc.ABC):
 # released; the factory then dispatches it lazily and fails closed with an
 # actionable dependency diagnostic when the package or entry point is missing.
 BATCH_RENDERER_SPECS: tuple[PluginSpec, ...] = (
-    PluginSpec("uniraster", "uniraster", "planned"),
+    # ``uniraster`` is a separately distributed plugin package exposing
+    # ``create_batch_renderer(num_envs=..., num_cameras=..., width=..., height=...,
+    # **kwargs) -> BatchRenderer``.
+    PluginSpec("uniraster", "uniraster", "available"),
 )
 
 

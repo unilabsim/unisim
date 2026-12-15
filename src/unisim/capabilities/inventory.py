@@ -80,7 +80,75 @@ FEATURES = (
     "tensor.torch_devices",
     "tensor.tracked_body_views",
     "tensor.batched_body_pair_contacts",
+    "perception.ray_scene",
+    "perception.ray_collision",
+    "perception.ray_collision.mesh",
+    "perception.ray_collision.heightfield",
+    "perception.ray_geometry_state",
+    "perception.ray_site_frames",
+    "perception.render_scene",
+    "perception.render_cameras",
+    "perception.body_pose",
+    "perception.body_pose.static_bodies",
+    "perception.body_pose.transfer",
 )
+
+# The ``perception.*`` features of ``unisim.perception.providers`` spelled in
+# inventory form; a test keeps the two lists in sync.
+_PERCEPTION_FEATURES = (
+    "ray_scene",
+    "ray_collision",
+    "ray_collision.mesh",
+    "ray_collision.heightfield",
+    "ray_geometry_state",
+    "ray_site_frames",
+    "render_scene",
+    "render_cameras",
+    "body_pose",
+    "body_pose.static_bodies",
+    "body_pose.transfer",
+)
+
+#: Reviewed class-level perception support per adapter. A scene narrows it:
+#: ``SimBackend.get_perception_capabilities()`` is authoritative for a
+#: constructed backend and this table only says what the adapter implements.
+_PERCEPTION_SERVED: dict[str, tuple[str, ...]] = {
+    "mujoco": _PERCEPTION_FEATURES,
+    "mjwarp": _PERCEPTION_FEATURES,
+    "motrix": (
+        "ray_scene",
+        "ray_collision",
+        "ray_collision.heightfield",
+        "body_pose",
+        "body_pose.static_bodies",
+        "body_pose.transfer",
+    ),
+}
+_PERCEPTION_REASONS: dict[str, str] = {
+    "ray_scene": "Collision primitives projected through the MuJoCo-family ray projection",
+    "ray_collision": (
+        "Collision geometry, identity, tags, and mesh topology projected through the "
+        "MuJoCo-family ray projection"
+    ),
+    "ray_collision.mesh": "Collision mesh assets carry their triangle topology",
+    "ray_collision.heightfield": "Heightfields are triangulated as closed solids",
+    "ray_geometry_state": "Per-row geometry served by get_ray_geometry_state()",
+    "ray_site_frames": "Site-to-body frames served by get_ray_site_frames()",
+    "render_scene": "Canonical visual scene served by get_render_scene_description()",
+    "render_cameras": "Fixed cameras served by get_render_cameras()",
+    "body_pose": "Pose-only plane served by bind_body_pose()",
+    "body_pose.static_bodies": "Bodies physics cannot move are constant rows of the pose plane",
+    "body_pose.transfer": "The pose transfer is declared and counted by the pose source",
+}
+_PERCEPTION_GAPS: dict[tuple[str, str], str] = {
+    ("motrix", "ray_collision.mesh"): (
+        "motrixsim exposes no mesh vertex or face introspection, so a collision mesh fails closed"
+    ),
+    ("motrix", "ray_geometry_state"): "motrix does not implement get_ray_geometry_state()",
+    ("motrix", "ray_site_frames"): "motrix does not implement get_ray_site_frames()",
+    ("motrix", "render_scene"): "motrix has no visual-scene projection",
+    ("motrix", "render_cameras"): "motrix has no camera projection",
+}
 
 
 @dataclass(frozen=True)
@@ -232,6 +300,18 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
     )
     tensor_features = tuple(feature for feature in FEATURES if feature.startswith("tensor."))
     known_profile = profile == "default"
+    if known_profile:
+        served = _PERCEPTION_SERVED.get(name, ())
+        for feature in _PERCEPTION_FEATURES:
+            if feature in served:
+                declare("perception." + feature, exact, _PERCEPTION_REASONS[feature])
+            else:
+                gap = _PERCEPTION_GAPS.get((name, "perception." + feature))
+                declare(
+                    "perception." + feature,
+                    unsupported,
+                    gap or f"{name} does not implement the perception.{feature} projection",
+                )
     if not known_profile:
         pass
     elif name == "mjwarp":
@@ -620,8 +700,7 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
         declare(
             "tensor.selected_reset",
             exact,
-            "Selected-row tensor reset for single-articulation and portable "
-            "multi-entity scenes",
+            "Selected-row tensor reset for single-articulation and portable multi-entity scenes",
             newton_tensor,
         )
         declare(

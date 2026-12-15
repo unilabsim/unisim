@@ -6,12 +6,14 @@ fixtures and expensive differential tests belong to adapter-owned suites.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Callable, Sequence
 from os import PathLike
 from typing import Any
 
 import numpy as np
 
-from .backend.base import SimBackend
+from .backend.base import SimBackend, TensorExecution
 from .backend.floating_root_servo import FloatingRootServoConfig, FloatingRootServoGainRandomization
 from .dr.types import RESET_TERM_SPECS, TensorResetRandomizationPayload
 from .errors import BackendCapability, BackendError, UnsupportedCapabilityError
@@ -21,13 +23,16 @@ from .perception.batch_render import (
     RenderSceneDescription,
     RenderTensorResult,
 )
+from .perception.contract_scene import CONTRACT_QPOS, contract_pose
 from .perception.descriptors import GeomType, MeshDescription, PoseTensorView
+from .perception.providers import PoseTransfer, require_perception_support
 from .perception.ray_query import (
     RayCaster,
     RaySceneDescription,
     RayTraceFilter,
     RayTraceOutputs,
 )
+from .perception.stack import PerceptionStack, RayCasterFactory, RendererFactory
 
 _RESET_DELTA_TERMS = frozenset(spec.name for spec in RESET_TERM_SPECS if spec.is_delta)
 _RESET_TERM_TAIL_NDIMS = {spec.name: spec.tail_ndim for spec in RESET_TERM_SPECS}
@@ -230,8 +235,14 @@ def _render_conformance_scene(
         body_names=("slab",),
         geom_types=(GeomType.PLANE, GeomType.BOX),
         geom_sizes=np.array(
-            [[0.0, 0.0, 0.0], [_CONFORMANCE_SLAB_HALF_EXTENT, _CONFORMANCE_SLAB_HALF_EXTENT,
-                              _CONFORMANCE_SLAB_HALF_HEIGHT]]
+            [
+                [0.0, 0.0, 0.0],
+                [
+                    _CONFORMANCE_SLAB_HALF_EXTENT,
+                    _CONFORMANCE_SLAB_HALF_EXTENT,
+                    _CONFORMANCE_SLAB_HALF_HEIGHT,
+                ],
+            ]
         ),
         geom_local_pos=np.zeros((2, 3), dtype=np.float64),
         geom_local_quat=np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (2, 1)),
@@ -264,9 +275,7 @@ def _render_conformance_mesh_scene() -> RenderSceneDescription:
     )
 
 
-def assert_batch_renderer_conformance(
-    renderer: BatchRenderer, *, depth_atol: float = 0.02
-) -> None:
+def assert_batch_renderer_conformance(renderer: BatchRenderer, *, depth_atol: float = 0.02) -> None:
     """Run lifecycle and camera checks against a fresh tensor-only renderer.
 
     The canonical scene is one infinite ground plane under a wide thin slab
@@ -373,13 +382,19 @@ def _assert_device_only_batch_renderer_conformance(
     assert_depth(result, slab_depth)
     assert torch.all(result.rgb[..., 0] > result.rgb[..., 2]), "the slab must be red"
     origins = torch.zeros((num_envs, 3), dtype=torch.float32, device=device)
-    origins[:, 0] = 3.0 * torch.arange(num_envs, device=device)
-    origins[:, 1] = -1.5
+    origins[:, 0] = 0.5 * torch.arange(num_envs, device=device)
+    origins[:, 1] = -0.5
     assert_depth(renderer.render_tensor(origins), slab_depth)
     selected = renderer.render_tensor(origins, torch.arange(1, dtype=torch.int64, device=device))
     assert tuple(selected.rgbd.shape) == (1, num_cameras, renderer.height, renderer.width, 4)
     repeated = renderer.render_tensor(origins)
     assert repeated.rgbd is result.rgbd
+    # A fixed camera belongs to its environment frame: lifting the frame lifts
+    # the camera with the static ground, which then hides the world-posed slab
+    # and stays one camera height below.
+    lifted = origins.clone()
+    lifted[:, 2] = 1.0
+    assert_depth(renderer.render_tensor(lifted), _CONFORMANCE_CAMERA_HEIGHT)
 
     renderer.bind_cameras(camera_set(far=1.5))
     assert_depth(renderer.render_tensor(origins), 1.5, atol=1e-5)
@@ -487,9 +502,7 @@ def assert_generalized_force_conformance(backend: SimBackend) -> None:
         return
     if "cpu" in capabilities.torch_devices:
         device = torch.device("cpu")
-    elif any(
-        label.split(":", maxsplit=1)[0] == "cuda" for label in capabilities.torch_devices
-    ):
+    elif any(label.split(":", maxsplit=1)[0] == "cuda" for label in capabilities.torch_devices):
         if not torch.cuda.is_available():
             return
         device = torch.device("cuda", index=torch.cuda.current_device())
@@ -739,3 +752,491 @@ def _assert_playback_model_loadable(backend: SimBackend) -> None:
         mujoco.MjModel.from_binary_path(path)
     else:
         mujoco.MjModel.from_xml_path(path)
+
+
+def _expect_error(error_type: type[Exception], fn, *args, **kwargs) -> None:
+    """Fail unless ``fn(*args, **kwargs)`` raises ``error_type``."""
+    try:
+        fn(*args, **kwargs)
+    except error_type:
+        return
+    raise AssertionError(f"expected {error_type.__name__}")
+
+
+def _assert_pose_view(view: Any, body_names: Sequence[str], num_envs: int) -> Any:
+    """Check one pose view against the shape, dtype, layout, and quaternion contract."""
+    import torch
+
+    count = len(body_names)
+    assert isinstance(view, PoseTensorView), (
+        f"a pose view must be a PoseTensorView, got {type(view).__name__}"
+    )
+    assert tuple(view.body_names) == tuple(body_names), (
+        f"pose view bodies {tuple(view.body_names)} do not match the bound order "
+        f"{tuple(body_names)}"
+    )
+    device = None
+    for label, tensor, width in (("pos_w", view.pos_w, 3), ("quat_w", view.quat_w, 4)):
+        assert isinstance(tensor, torch.Tensor), f"pose {label} must be a Torch tensor"
+        assert tensor.dtype == torch.float32, f"pose {label} must be float32, got {tensor.dtype}"
+        assert tuple(tensor.shape) == (num_envs, count, width), (
+            f"pose {label} must have shape {(num_envs, count, width)}, got {tuple(tensor.shape)}"
+        )
+        assert bool(torch.isfinite(tensor).all()), f"pose {label} must be finite"
+        strides = tensor.stride()
+        assert strides[-1] == 1 and all(step > 0 for step in strides), (
+            f"pose {label} must have positive strides with innermost stride one, got {strides}"
+        )
+        if device is None:
+            device = tensor.device
+        assert tensor.device == device, "pose pos_w and quat_w must share one device"
+    norms = view.quat_w.norm(dim=-1)
+    assert bool(torch.allclose(norms, torch.ones_like(norms), atol=1e-4)), (
+        "pose quaternions must be unit wxyz"
+    )
+    return device
+
+
+def assert_body_pose_provider_conformance(backend: SimBackend, *, device: Any = None) -> None:
+    """Assert that ``backend`` serves the body-pose plane of the perception contract.
+
+    The check drives the public surface only: the capability negotiation,
+    body order and selection, stable storage, the device and transfer
+    declaration, repeated reads, close, and the error diagnostics of
+    :meth:`~unisim.backend.base.SimBackend.bind_body_pose`. It reads the
+    current physics state and never steps.
+    """
+    import torch
+
+    require_perception_support(backend.get_perception_capabilities(), "body_pose")
+    source = backend.bind_body_pose(device=device)
+    try:
+        names: tuple[str, ...] = tuple(source.body_names)
+        num_envs = int(backend.num_envs)
+        assert names, "a body pose source must name at least one body"
+        first, *_rest = names
+        assert source.num_envs == num_envs
+        view = source.pose_view()
+        device = _assert_pose_view(view, names, num_envs)
+        declared = torch.device(source.device)
+        assert declared.type == device.type and declared.index in (None, device.index), (
+            f"the pose source declares device {source.device} but publishes on {device}"
+        )
+        again = source.pose_view()
+        assert again.pos_w.data_ptr() == view.pos_w.data_ptr(), "pose pos_w storage must be stable"
+        assert again.quat_w.data_ptr() == view.quat_w.data_ptr(), (
+            "pose quat_w storage must be stable"
+        )
+        stats = source.transfer_stats
+        for key in _POSE_TRANSFER_STATS:
+            assert key in stats, f"a pose source must count {key} in transfer_stats"
+        assert stats["publication_count"] >= 2
+        bridge = backend.get_tensor_execution() is TensorExecution.HOST_BRIDGE
+        expected_transfer = PoseTransfer.PACKED_PACKET if bridge else PoseTransfer.ALIASED
+        assert source.transfer is (
+            PoseTransfer.PACKED_PACKET if bridge else PoseTransfer.ALIASED
+        ), (
+            f"a {backend.get_tensor_execution()} backend must declare its pose transfer as "
+            f"{expected_transfer}, got {source.transfer}"
+        )
+        if not bridge:
+            assert (
+                stats["h2d_count"] == stats["d2h_count"] == stats["synchronization_count"] == 0
+            ), "an aliased pose source must not transfer or synchronize"
+        positions = view.pos_w.detach().to("cpu", torch.float64).numpy()
+        quaternions = view.quat_w.detach().to("cpu", torch.float64).numpy()
+        selections: list[tuple[str, ...]] = [(names[-1],)]
+        if len(names) >= 2:
+            selections.append((names[1], names[0]))
+        for selection in selections:
+            chosen = backend.bind_body_pose(selection, device=device)
+            try:
+                chosen_view = chosen.pose_view()
+                _assert_pose_view(chosen_view, selection, num_envs)
+                columns = [names.index(name) for name in selection]
+                np.testing.assert_allclose(
+                    chosen_view.pos_w.detach().to("cpu", torch.float64).numpy(),
+                    positions[:, columns],
+                    atol=1e-6,
+                )
+                np.testing.assert_allclose(
+                    chosen_view.quat_w.detach().to("cpu", torch.float64).numpy(),
+                    quaternions[:, columns],
+                    atol=1e-6,
+                )
+            finally:
+                chosen.close()
+        _expect_error(TypeError, backend.bind_body_pose, first, device=device)
+        _expect_error(ValueError, backend.bind_body_pose, (), device=device)
+        _expect_error(ValueError, backend.bind_body_pose, (first, first), device=device)
+        _expect_error(KeyError, backend.bind_body_pose, ("__unisim_missing_body__",), device=device)
+    finally:
+        source.close()
+    _expect_error(RuntimeError, source.pose_view)
+    source.close()
+    _expect_error(RuntimeError, source.pose_view)
+
+
+#: Maximum trace distance of the contract rays; a miss reports exactly it.
+_CONTRACT_MAX_DISTANCE = 6.0
+
+#: Frozen hit distance of every contract ray: one row per environment of
+#: :data:`~unisim.perception.contract_scene.CONTRACT_QPOS`, one column per
+#: ray of :func:`_contract_rays`. A face ray meets a flat face of the body's
+#: collision cube at ``_CONTRACT_FACE`` and, once the body has yaws by 45
+#: degrees, meets it edge-on at ``_CONTRACT_EDGE``.
+_CONTRACT_FACE = 0.95
+_CONTRACT_EDGE = 1.0 - 0.05 * 2**0.5
+_CONTRACT_RAY_DISTANCE = np.array(
+    [
+        [
+            0.65,
+            0.65,
+            0.48,
+            2.0,
+            _CONTRACT_FACE,
+            _CONTRACT_FACE,
+            _CONTRACT_MAX_DISTANCE,
+            0.96 * 2**0.5,
+            1.00,
+        ],
+        [
+            1.00,
+            0.65,
+            0.48,
+            2.0,
+            _CONTRACT_FACE,
+            _CONTRACT_FACE,
+            _CONTRACT_MAX_DISTANCE,
+            0.96 * 2**0.5,
+            1.00,
+        ],
+        [
+            1.00,
+            0.65,
+            0.48,
+            2.0,
+            _CONTRACT_EDGE,
+            _CONTRACT_EDGE,
+            _CONTRACT_MAX_DISTANCE,
+            0.96 * 2**0.5,
+            0.65,
+        ],
+        [
+            1.00,
+            0.65,
+            0.48,
+            2.0,
+            _CONTRACT_EDGE,
+            _CONTRACT_EDGE,
+            _CONTRACT_MAX_DISTANCE,
+            0.96 * 2**0.5,
+            1.00,
+        ],
+    ]
+)
+
+#: The geom every contract ray hits, or ``None`` for a miss.
+_CONTRACT_RAY_GEOMS: tuple[tuple[str | None, ...], ...] = (
+    ("pad", "pad", "table_top", "floor", "pad", "pad", None, "table_top", "floor"),
+    ("floor", "pad", "table_top", "floor", "pad", "pad", None, "table_top", "floor"),
+    ("floor", "pad", "table_top", "floor", "pad", "pad", None, "table_top", "pad"),
+    ("floor", "pad", "table_top", "floor", "pad", "pad", None, "table_top", "floor"),
+)
+
+#: Width and height in pixels of the contract render vector.
+_CONTRACT_IMAGE_SIZE = 64
+
+#: Contract render vector through the ``top`` camera: a world-space target on
+#: a surface, the geom that must show there, and the surface's z-depth. The
+#: ball target slides with ``base``; the others are static.
+_CONTRACT_TOP_TARGETS: tuple[tuple[tuple[float, float, float], str, float], ...] = (
+    ((-1.0, 0.0, 0.4), "ball", 2.6),
+    ((0.5, 0.0, 0.52), "table_top", 2.48),
+    ((1.0, -1.0, 0.0), "floor", 3.0),
+)
+
+_POSE_TRANSFER_STATS = (
+    "publication_count",
+    "h2d_count",
+    "h2d_bytes",
+    "d2h_count",
+    "d2h_bytes",
+    "synchronization_count",
+)
+
+
+def _contract_rays() -> tuple[np.ndarray, np.ndarray]:
+    """Return the per-environment origins and unit directions of the contract rays.
+
+    Columns 1, 4, and 5 start from where the contract scene puts the body's
+    off-axis collision cube and look down at it or into its ``+x`` and ``-y``
+    faces. Column 0 looks down at the cube's rest position, column 8 at where
+    a positive yaw carries it, so a body that slid, turned the wrong way, or
+    turned about the wrong axis is not where the ray looks. Column 2 lands on
+    the long side of the turned table, which an unturned table would miss;
+    column 6 leaves the scene; column 7 is an oblique unit-length ray.
+    """
+    count = CONTRACT_QPOS.shape[0]
+    slide, yaw = CONTRACT_QPOS[:, 0], CONTRACT_QPOS[:, 1]
+    centre_x = -1.0 + slide + 0.15 * np.cos(yaw)
+    centre_y = 0.15 * np.sin(yaw)
+    directions = np.zeros((count, 9, 3), dtype=np.float64)
+    for index, direction in enumerate(
+        (
+            (0.0, 0.0, -1.0),
+            (0.0, 0.0, -1.0),
+            (0.0, 0.0, -1.0),
+            (0.0, 0.0, -1.0),
+            (-1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+            (0.0, 0.0, 1.0),
+            (0.0, 2**-0.5, -(2**-0.5)),
+            (0.0, 0.0, -1.0),
+        )
+    ):
+        directions[:, index] = direction
+    origins = np.zeros((count, 9, 3), dtype=np.float64)
+    origins[:, 0] = (-0.85, 0.0, 1.0)
+    origins[:, 1] = np.stack((centre_x, centre_y, np.ones(count)), axis=1)
+    origins[:, 2] = (0.5, 0.25, 1.0)
+    origins[:, 3] = (3.0, 3.0, 2.0)
+    origins[:, 4] = np.stack((centre_x + 1.0, centre_y, np.full(count, 0.3)), axis=1)
+    origins[:, 5] = np.stack((centre_x, centre_y - 1.0, np.full(count, 0.3)), axis=1)
+    origins[:, 6] = (-1.0, 0.0, 1.0)
+    origins[:, 7] = (0.5, -1.0, 1.48)
+    origins[:, 8] = (-1.0 + 0.15 * 2**-0.5, 0.15 * 2**-0.5, 1.0)
+    return origins, directions
+
+
+def _assert_contract_pose(view: Any, qpos: np.ndarray) -> None:
+    """Check that a pose view reproduces the analytic pose of the contract scene."""
+    import torch
+
+    expected = contract_pose(qpos)
+    positions = view.pos_w.detach().to("cpu", torch.float64).numpy()
+    quaternions = view.quat_w.detach().to("cpu", torch.float64).numpy()
+    for column, name in enumerate(view.body_names):
+        np.testing.assert_allclose(positions[:, column], expected[name][0], atol=2e-5)
+        np.testing.assert_allclose(quaternions[:, column], expected[name][1], atol=2e-5)
+
+
+#: Contract rays whose origin does not depend on the body state, so they give
+#: the same answer wherever a selected reset left the other environments.
+_CONTRACT_FIXED_RAYS = (0, 2, 3, 6, 7, 8)
+
+
+def _assert_contract_rays(
+    stack: PerceptionStack,
+    device: Any,
+    state_rows: Sequence[int],
+    *,
+    columns: Sequence[int] = tuple(range(9)),
+) -> None:
+    """Trace the contract rays and compare every hit with the frozen vector.
+
+    ``state_rows`` names, per environment, the row of the frozen vector that
+    holds its state. The origins of the other rays follow the authored body
+    state of :data:`~unisim.perception.contract_scene.CONTRACT_QPOS`, so after
+    a selected reset pass ``_CONTRACT_FIXED_RAYS`` as ``columns``.
+    """
+    import torch
+
+    caster, collision = stack.ray_caster, stack.collision
+    assert caster is not None and collision is not None
+    origins, directions = _contract_rays()
+    geom_ids = caster.get_ray_capabilities().supports_geom_id
+    result = caster.trace_tensor(
+        torch.tensor(origins, dtype=torch.float32, device=device),
+        torch.tensor(directions, dtype=torch.float32, device=device),
+        _CONTRACT_MAX_DISTANCE,
+        outputs=RayTraceOutputs(geom_id=geom_ids),
+    )
+    row_ids = np.asarray(state_rows, dtype=np.intp)
+    column_ids = np.asarray(columns, dtype=np.intp)
+    expected = _CONTRACT_RAY_DISTANCE[row_ids][:, column_ids]
+    np.testing.assert_allclose(
+        result.distance.detach().to("cpu", torch.float64).numpy()[:, column_ids],
+        expected,
+        atol=2e-4,
+    )
+    np.testing.assert_array_equal(
+        result.hit.detach().to("cpu").numpy()[:, column_ids], expected != _CONTRACT_MAX_DISTANCE
+    )
+    if geom_ids:
+        names = tuple(collision.geom_names)
+        wanted = np.array(
+            [
+                [names.index(name) if name is not None else -1 for name in _CONTRACT_RAY_GEOMS[row]]
+                for row in row_ids
+            ]
+        )[:, column_ids]
+        assert result.geom_id is not None
+        np.testing.assert_array_equal(
+            result.geom_id.detach().to("cpu").numpy()[:, column_ids], wanted
+        )
+
+
+def _top_camera_pixel(
+    point: Sequence[float], camera: CameraSpec, *, lift: float = 0.0
+) -> tuple[int, int, float, bool]:
+    """Project ``point`` of the environment frame through the ``top`` camera.
+
+    Returns the ``(row, column, z-depth)`` and whether the pixel lies inside
+    the image. ``lift`` raises the camera above its frame, which is what an
+    environment origin does to a camera that looks at a world-posed body.
+    """
+    depth = float(camera.offset_pos[2]) + lift - point[2]
+    scale = (camera.height / 2) / (depth * math.tan(math.radians(camera.fov_y) / 2))
+    row = int(math.floor(camera.height / 2 - point[1] * scale))
+    column = int(math.floor(camera.width / 2 + point[0] * scale))
+    inside = 0 <= row < camera.height and 0 <= column < camera.width
+    return row, column, depth, inside
+
+
+def _assert_contract_render(
+    stack: PerceptionStack,
+    camera: CameraSpec,
+    slide: np.ndarray,
+    *,
+    env_origins: Any = None,
+) -> None:
+    """Render the ``top`` camera and compare target pixels with the frozen vector.
+
+    A fixed camera belongs to its environment frame, so under ``env_origins``
+    it moves with the static geometry while a posed body stays where its
+    world-space pose put it.
+    """
+    import torch
+
+    renderer, scene = stack.renderer, stack.render_scene
+    assert renderer is not None and scene is not None
+    count = CONTRACT_QPOS.shape[0]
+    result = renderer.render_tensor(env_origins=env_origins)
+    assert tuple(result.rgbd.shape) == (count, 1, camera.height, camera.width, 4), (
+        f"the render result must have shape {(count, 1, camera.height, camera.width, 4)}, "
+        f"got {tuple(result.rgbd.shape)}"
+    )
+    rgb = result.rgb.detach().to("cpu", torch.float64).numpy()[:, 0]
+    depth = result.depth.detach().to("cpu", torch.float64).numpy()[:, 0, :, :, 0]
+    names, colors = tuple(scene.geom_names), np.asarray(scene.geom_colors, dtype=np.float64)[:, :3]
+    origins = (
+        np.zeros((count, 3), dtype=np.float64)
+        if env_origins is None
+        else env_origins.detach().to("cpu", torch.float64).numpy()
+    )
+    for point, geom, surface in _CONTRACT_TOP_TARGETS:
+        posed = geom == "ball"
+        for env in range(count):
+            origin = origins[env]
+            x = point[0] + (float(slide[env]) if posed else 0.0)
+            relative = (x - origin[0], point[1] - origin[1], point[2]) if posed else (x, *point[1:])
+            row, column, expected, inside = _top_camera_pixel(
+                relative, camera, lift=origin[2] if posed else 0.0
+            )
+            if not inside:
+                assert posed, f"static {geom} must stay in view of its environment's camera"
+                continue
+            nearest = names[int(np.argmin(np.linalg.norm(colors - rgb[env, row, column], axis=1)))]
+            assert nearest == geom, (
+                f"environment {env} pixel ({row}, {column}) must show {geom}, got {nearest} "
+                f"with rgb {rgb[env, row, column].tolist()}"
+            )
+            np.testing.assert_allclose(depth[env, row, column], expected, atol=0.03)
+
+
+def assert_perception_stack_conformance(
+    backend: SimBackend,
+    set_qpos: Callable[[np.ndarray], None],
+    reset: Callable[[np.ndarray | None], None],
+    *,
+    ray_caster: RayCasterFactory | None = None,
+    renderer: RendererFactory | None = None,
+    device: Any = None,
+) -> None:
+    """Run the frozen perception contract vectors through plugins and a backend.
+
+    ``backend`` must serve the canonical scene of
+    :mod:`unisim.perception.contract_scene` with one environment per row of
+    :data:`~unisim.perception.contract_scene.CONTRACT_QPOS`. ``set_qpos``
+    commits ``(num_envs, 2)`` contract joint coordinates and ``reset``
+    restores the authored pose of the selected environment rows, or of every
+    row for ``None``. ``ray_caster`` and ``renderer`` are the factories the
+    reference consumer, :class:`~unisim.perception.PerceptionStack`, builds
+    its plugins from, and the function closes what they build. The vectors
+    cover body order, the quaternion convention, static and dynamic rows,
+    selected rows, reset, rebuild, close, and the error diagnostics.
+    Engine-specific fixtures belong to the adapter suites; this is the shared
+    core they all run.
+    """
+    import torch
+
+    count = CONTRACT_QPOS.shape[0]
+    assert int(backend.num_envs) == count, (
+        f"the perception contract vectors need {count} environments, the backend has "
+        f"{backend.num_envs}"
+    )
+    _expect_error(ValueError, PerceptionStack, backend)
+    stack = PerceptionStack(backend, ray_caster=ray_caster, renderer=renderer, device=device)
+    caster, raster = stack.ray_caster, stack.renderer
+    camera = None
+    try:
+        set_qpos(CONTRACT_QPOS)
+        view = stack.publish()
+        device = _assert_pose_view(view, stack.body_names, count)
+        _assert_contract_pose(view, CONTRACT_QPOS)
+        assert stack.publish().pos_w.data_ptr() == view.pos_w.data_ptr()
+        if caster is not None:
+            _assert_contract_rays(stack, device, range(count))
+        if raster is not None:
+            camera = backend.get_render_cameras(
+                ("top",), width=_CONTRACT_IMAGE_SIZE, height=_CONTRACT_IMAGE_SIZE, far=8.0
+            )[0]
+            raster.bind_cameras((camera,))
+            _assert_contract_render(stack, camera, CONTRACT_QPOS[:, 0])
+            # A fixed camera follows its environment frame wherever it is placed.
+            _assert_contract_render(
+                stack,
+                camera,
+                CONTRACT_QPOS[:, 0],
+                env_origins=torch.tensor(
+                    [[3.0, -2.0, 0.5], [0.0, 0.0, 0.0], [-40.0, 25.0, 1.0], [1.0, 1.0, 1.0]],
+                    dtype=torch.float32,
+                    device=device,
+                ),
+            )
+
+        # A selected reset restores rows 1 and 3 and leaves rows 0 and 2 alone.
+        reset(np.array([1, 3]))
+        restored_rows = (0, 0, 2, 0)
+        _assert_contract_pose(stack.publish(), CONTRACT_QPOS[list(restored_rows)])
+        if caster is not None:
+            _assert_contract_rays(stack, device, restored_rows, columns=_CONTRACT_FIXED_RAYS)
+        if raster is not None and camera is not None:
+            _assert_contract_render(stack, camera, CONTRACT_QPOS[list(restored_rows), 0])
+
+        reset(None)
+        _assert_contract_pose(stack.publish(), np.zeros_like(CONTRACT_QPOS))
+        if raster is not None and camera is not None:
+            _assert_contract_render(stack, camera, np.zeros(count))
+
+        rebuildable = all(
+            plugin is None or getattr(plugin, read)().supports_rebuild
+            for plugin, read in (
+                (caster, "get_ray_capabilities"),
+                (raster, "get_render_capabilities"),
+            )
+        )
+        if rebuildable:
+            set_qpos(CONTRACT_QPOS)
+            stack.rebuild()
+            _assert_contract_pose(stack.publish(), CONTRACT_QPOS)
+            if caster is not None:
+                _assert_contract_rays(stack, device, range(count))
+            if raster is not None and camera is not None:
+                raster.bind_cameras((camera,))
+                _assert_contract_render(stack, camera, CONTRACT_QPOS[:, 0])
+    finally:
+        stack.close()
+    stack.close()
+    _expect_error(RuntimeError, stack.publish)
