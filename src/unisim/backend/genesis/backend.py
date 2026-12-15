@@ -2224,7 +2224,7 @@ class GenesisBackend(SimBackend):
                     envs_idx=env_indices,
                 )
         if body_ipos is not None:
-            base_ipos = self._tensor_body_ipos_baseline()
+            base_ipos = self._tensor_body_ipos_baseline().index_select(0, env_indices)
             for runtime in self._reset_runtimes():
                 body_ids = runtime.tensor_body_ids
                 native_body_ids = runtime.tensor_native_body_ids

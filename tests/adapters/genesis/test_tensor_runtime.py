@@ -43,6 +43,7 @@ class _FakeGenesisBackend(Enum):
 
 class _FakeEntity:
     def __init__(self, qpos: torch.Tensor, qvel: torch.Tensor, device: torch.device) -> None:
+        num_envs = int(qpos.shape[0])
         self.qpos = qpos.as_subclass(_NoHostTensor)
         self.qvel = qvel.as_subclass(_NoHostTensor)
         self.links_pos = (
@@ -51,7 +52,7 @@ class _FakeEntity:
                 dtype=torch.float32,
                 device=device,
             )
-            .repeat(2, 1, 1)
+            .repeat(num_envs, 1, 1)
             .as_subclass(_NoHostTensor)
         )
         self.links_pos_reads = 0
@@ -61,7 +62,7 @@ class _FakeEntity:
                 dtype=torch.float32,
                 device=device,
             )
-            .repeat(2, 3, 1)
+            .repeat(num_envs, 3, 1)
             .as_subclass(_NoHostTensor)
         )
         self.links_vel = (
@@ -70,7 +71,7 @@ class _FakeEntity:
                 dtype=torch.float32,
                 device=device,
             )
-            .repeat(2, 1, 1)
+            .repeat(num_envs, 1, 1)
             .as_subclass(_NoHostTensor)
         )
         self.links_ang = (
@@ -79,29 +80,29 @@ class _FakeEntity:
                 dtype=torch.float32,
                 device=device,
             )
-            .repeat(2, 1, 1)
+            .repeat(num_envs, 1, 1)
             .as_subclass(_NoHostTensor)
         )
         self.device = device
         self.links_inertial_mass = torch.ones(
-            (2, 3), dtype=torch.float32, device=device
+            (num_envs, 3), dtype=torch.float32, device=device
         ).as_subclass(_NoHostTensor)
-        self.com_shifts = torch.zeros((2, 3, 3), dtype=torch.float32, device=device).as_subclass(
+        self.com_shifts = torch.zeros(
+            (num_envs, 3, 3), dtype=torch.float32, device=device
+        ).as_subclass(_NoHostTensor)
+        self.dofs_kp = torch.ones((num_envs, 1), dtype=torch.float32, device=device).as_subclass(
             _NoHostTensor
         )
-        self.dofs_kp = torch.ones((2, 1), dtype=torch.float32, device=device).as_subclass(
-            _NoHostTensor
-        )
-        self.dofs_kv = torch.full((2, 1), 2.0, dtype=torch.float32, device=device).as_subclass(
-            _NoHostTensor
-        )
+        self.dofs_kv = torch.full(
+            (num_envs, 1), 2.0, dtype=torch.float32, device=device
+        ).as_subclass(_NoHostTensor)
         self.links_net_contact_force = (
             torch.asarray(
                 ((2.0, 0.0, 0.0), (4.0, 0.0, 0.0), (0.1, 0.0, 0.0)),
                 dtype=torch.float32,
                 device=device,
             )
-            .repeat(2, 1, 1)
+            .repeat(num_envs, 1, 1)
             .as_subclass(_NoHostTensor)
         )
         self.controls: list[torch.Tensor] = []
@@ -181,10 +182,10 @@ class _FakeEntity:
         links_idx_local: object = None,
         envs_idx: torch.Tensor | None = None,
     ) -> None:
-        assert envs_idx is not None and com_shift.is_cuda
+        assert envs_idx is not None and com_shift.device == self.device
         assert links_idx_local is not None
-        assert com_shift.shape[0] == 1 or com_shift.shape[0] == self.com_shifts.shape[0]
         rows = self._selected_rows(envs_idx)
+        assert com_shift.shape[0] == int(rows.shape[0])
         links = links_idx_local.flatten()
         selected = self.com_shifts.index_select(1, links).index_select(0, rows)
         selected.copy_(com_shift if com_shift.shape == selected.shape else com_shift[rows])
@@ -307,11 +308,13 @@ def test_host_reset_rejects_actuator_mask_fields_before_native_reset(
         )
 
 
-def _backend(device: torch.device) -> tuple[GenesisBackend, _FakeEntity, _FakeScene]:
+def _backend(
+    device: torch.device, num_envs: int = 2
+) -> tuple[GenesisBackend, _FakeEntity, _FakeScene]:
     backend = object.__new__(GenesisBackend)
     entity = _FakeEntity(
-        torch.zeros((2, 8), dtype=torch.float32, device=device),
-        torch.arange(14, dtype=torch.float32, device=device).reshape(2, 7),
+        torch.zeros((num_envs, 8), dtype=torch.float32, device=device),
+        torch.arange(num_envs * 7, dtype=torch.float32, device=device).reshape(num_envs, 7),
         device,
     )
     scene = _FakeScene(entity)
@@ -409,7 +412,7 @@ def _backend(device: torch.device) -> tuple[GenesisBackend, _FakeEntity, _FakeSc
         ),
     )
     backend._body_ids = {"world": 0, "base": 1, "arm": 2}
-    backend._num_envs = 2
+    backend._num_envs = num_envs
     backend._sim_dt = 0.5
     backend._actuated_dofs = [0]
     backend._tensor_actuated_dofs = torch.asarray((0,), dtype=torch.int64, device=device)
@@ -434,7 +437,7 @@ def _backend(device: torch.device) -> tuple[GenesisBackend, _FakeEntity, _FakeSc
     backend._attribution_diagnostics = True
     backend._completion_sequence = 0
     backend._completion_producer_id = "genesis-test"
-    backend._time_cache = np.asarray((1.0, 2.0), dtype=np.float32)
+    backend._time_cache = np.arange(1, num_envs + 1, dtype=np.float32)
     backend._contact_sensor_rows_valid = np.ones((2,), dtype=np.bool_)
     backend._pre_step_control_fn = None
     backend._viewer = None
@@ -827,6 +830,50 @@ def test_genesis_packed_mask_reset_preserves_false_rows_and_model_fields() -> No
         entity.com_shifts[1], torch.full((3, 3), 0.125, device=backend._device)
     )
     torch.testing.assert_close(entity.com_shifts[0], torch.zeros((3, 3), device=backend._device))
+
+
+@pytest.mark.parametrize("selected_rows", [(1,), (0, 2)])
+@pytest.mark.parametrize("use_base_offset", [False, True])
+def test_genesis_partial_tensor_reset_com_baseline_matches_selected_rows(
+    selected_rows: tuple[int, ...],
+    use_base_offset: bool,
+) -> None:
+    """A strict-subset COM reset must index the IPOS baseline by env row (#635)."""
+
+    from unisim.dr.types import RESET_TERM_BODY_IPOS
+
+    num_envs = 4
+    backend, entity, _ = _backend(torch.device("cpu"), num_envs=num_envs)
+    ipos_default = (np.arange(9, dtype=np.float32).reshape(3, 3) + 1.0) * 0.01
+    backend.get_reset_term_default = lambda term: {
+        RESET_TERM_BODY_IPOS: ipos_default,
+    }[term]
+    base_ipos = torch.as_tensor(ipos_default, device=backend._device)
+    row_count = len(selected_rows)
+    env_indices = torch.asarray(selected_rows, dtype=torch.int64, device=backend._device)
+    if use_base_offset:
+        full_offset = torch.full((num_envs, 3), 0.25, device=backend._device)
+        randomization = TensorResetRandomizationPayload(
+            base_com_offset=full_offset.index_select(0, env_indices)
+        )
+    else:
+        full_ipos = torch.full((num_envs, 3, 3), 0.125, device=backend._device)
+        randomization = TensorResetRandomizationPayload(
+            body_ipos=full_ipos.index_select(0, env_indices)
+        )
+
+    backend._apply_tensor_reset_randomization(env_indices, randomization)
+
+    expected = torch.zeros((row_count, 3, 3), device=backend._device)
+    if use_base_offset:
+        expected[:, backend._base_link_idx, :] = 0.25
+    else:
+        expected = torch.full((row_count, 3, 3), 0.125, device=backend._device) - base_ipos
+    torch.testing.assert_close(entity.com_shifts[list(selected_rows)], expected)
+    untouched = [row for row in range(num_envs) if row not in selected_rows]
+    torch.testing.assert_close(
+        entity.com_shifts[untouched], torch.zeros((num_envs - row_count, 3, 3))
+    )
 
 
 def test_genesis_selected_reset_avoids_scalar_index_uploads(
