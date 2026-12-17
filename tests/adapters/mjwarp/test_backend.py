@@ -1091,6 +1091,28 @@ def test_mjwarp_mocap_mirror_survives_sensor_refresh_and_partial_host_write(
     backend.close()
 
 
+def test_mjwarp_selected_reset_calls_mocap_default_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    backend = _make_backend(tmp_path, "mocap-selected.xml", xml=MOCAP_MODEL)
+    rows = torch.tensor([1], dtype=torch.int64, device="cuda")
+    qpos = torch.zeros((1, backend._nq), dtype=torch.float32, device="cuda")
+    qvel = torch.zeros((1, backend._nv), dtype=torch.float32, device="cuda")
+    calls: list[torch.Tensor] = []
+    restore = backend._reset_mocap_rows
+
+    def counted_restore(selected: torch.Tensor) -> None:
+        calls.append(selected.clone())
+        restore(selected)
+
+    monkeypatch.setattr(backend, "_reset_mocap_rows", counted_restore)
+    backend.set_state_tensor(rows, qpos, qvel)
+    assert len(calls) == 1
+    torch.testing.assert_close(calls[0], rows)
+    backend.close()
+
+
 def test_mjwarp_public_mocap_quaternion_tolerance_boundary(tmp_path: Path) -> None:
     torch = pytest.importorskip("torch")
     backend = _make_backend(tmp_path, "mocap-tolerance.xml", xml=MOCAP_MODEL)

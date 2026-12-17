@@ -1249,8 +1249,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
         return result
 
     def get_entity_state(self, entity: str) -> Mapping[str, np.ndarray]:
-        if getattr(self, "_host_cache_stale", False):
-            self._sync_host_cache()
+        # State and mocap mirrors have independent freshness flags; this public
+        # host read must service either one before exposing entity roots.
+        self._sync_host_cache()
         layout = self.get_scene_layout()
         item = layout.get_entity(entity)
         if item.root_mode == "floating":
@@ -2267,7 +2268,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         """
         if (
             self._fixed_variant_plan is not None
-            or hasattr(self, "_entity_defaults")
+            or (hasattr(self, "_entity_defaults") and bool(self._nmocap))
             or not self._can_use_reset_scratch(int(rows.shape[0]))
         ):
             return False
@@ -5522,6 +5523,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
                     self._tensor_reset_defaults = defaults
                 self._save_persistent_joint_force()
                 self._execute_device_reset()
+                self._reset_mocap_rows(rows)
                 self._synchronize()
                 self._stable_tensor_field_view("qpos").index_copy_(0, rows, qpos_tensor)
                 self._stable_tensor_field_view("qvel").index_copy_(0, rows, qvel_tensor)
