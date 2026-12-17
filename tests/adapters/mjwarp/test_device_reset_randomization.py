@@ -866,3 +866,94 @@ def test_mask_reset_randomization_under_external_capture_skips_stream_ordering(
     np.testing.assert_array_equal(mass[1], [5.0, 7.0])
     np.testing.assert_array_equal(mass[2], [6.0, 8.0])
     backend.close()
+
+
+MOCAP_GEOM_MODEL = """<mujoco model='unisim-test-mjwarp-mocap-packed'>
+  <option timestep='0.01'/>
+  <worldbody>
+    <body name='robot'><joint name='slide' type='slide' axis='1 0 0'/>
+      <geom name='robot_geom' type='box' size='0.05 0.05 0.05'/>
+    </body>
+    <body name='box0' mocap='true' pos='0 0 0.4'>
+      <geom name='box0_geom' type='box' size='0.04 0.04 0.04'/>
+    </body>
+    <body name='box1' mocap='true' pos='1 0 0.4'>
+      <geom name='box1_geom' type='box' size='0.04 0.04 0.04'/>
+    </body>
+  </worldbody>
+</mujoco>"""
+
+
+def test_packed_reset_combines_robot_mocap_and_geom_size_selected_rows(
+    tmp_path: Path,
+) -> None:
+    backend = _make_backend(tmp_path, xml=MOCAP_GEOM_MODEL, num_envs=4)
+    transaction = backend.bind_packed_reset()
+    rows = torch.tensor([3, 1], dtype=torch.int64, device="cuda")
+    transaction.set_state_default(
+        torch.zeros(backend._nq, dtype=torch.float32, device="cuda"),
+        torch.zeros(backend._nv, dtype=torch.float32, device="cuda"),
+    )
+    transaction.begin_state(rows)
+    qpos, _ = transaction.state_views()
+    qpos[rows, 0] = torch.tensor([0.2, 0.4], device="cuda")
+    box0 = torch.tensor(
+        [[0.3, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0], [0.8, 0.0, 0.6, 1.0, 0.0, 0.0, 0.0]],
+        device="cuda",
+    )
+    box1 = torch.tensor(
+        [[1.3, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0], [1.8, 0.0, 0.6, 1.0, 0.0, 0.0, 0.0]],
+        device="cuda",
+    )
+    transaction.write_mocap_pose("box0", rows, box0)
+    transaction.write_mocap_pose("box1", rows, box1)
+    sizes = torch.full(
+        (2, backend._cpu_model.ngeom, 3), 0.04, dtype=torch.float32, device="cuda"
+    )
+    transaction.write_model_field("geom_size", rows, sizes)
+    transaction.commit(rows)
+
+    state = backend.get_state_views(("qpos",))["qpos"].cpu()
+    torch.testing.assert_close(state[[3, 1], 0], torch.tensor([0.2, 0.4]))
+    snapshot = backend.get_physics_state()
+    layout = backend.get_physics_state_layout()
+    parts = layout.split_state(snapshot)
+    assert parts.mocap_pos is not None
+    np.testing.assert_allclose(parts.mocap_pos[[3, 1], 0], box0[:, :3].cpu(), atol=1e-6)
+    np.testing.assert_allclose(parts.mocap_pos[[3, 1], 1], box1[:, :3].cpu(), atol=1e-6)
+    np.testing.assert_allclose(
+        parts.mocap_pos[[0, 2]], [[[0, 0, 0.4], [1, 0, 0.4]]] * 2, atol=1e-6
+    )
+    np.testing.assert_allclose(backend._device_model.geom_size.numpy()[[3, 1], 1], 0.04)
+    np.testing.assert_allclose(
+        backend._device_model.geom_rbound.numpy()[[3, 1], 1], np.sqrt(3 * 0.04**2)
+    )
+    backend.close()
+
+
+def test_mask_reset_combines_mocap_defaults_and_geom_size_isolation(tmp_path: Path) -> None:
+    backend = _make_backend(tmp_path, xml=MOCAP_GEOM_MODEL, num_envs=4)
+    mask = torch.tensor([False, True, False, True], dtype=torch.bool, device="cuda")
+    qpos = backend.get_state_views(("qpos",))["qpos"].clone()
+    qvel = backend.get_state_views(("qvel",))["qvel"].clone()
+    sizes = backend._model_torch_view("geom_size").clone()
+    sizes[1, 1] = 0.1
+    sizes[3, 1] = 0.2
+    backend.set_state_tensor_mask(
+        mask,
+        qpos,
+        qvel,
+        TensorResetRandomizationPayload(geom_size=sizes),
+    )
+    actual = backend._device_model.geom_size.numpy()
+    np.testing.assert_allclose(actual[1, 1], 0.1)
+    np.testing.assert_allclose(actual[3, 1], 0.2)
+    np.testing.assert_array_equal(actual[[0, 2]], backend._dr_geom_size[[0, 2]])
+    snapshot = backend.get_physics_state()
+    layout = backend.get_physics_state_layout()
+    parts = layout.split_state(snapshot)
+    assert parts.mocap_pos is not None
+    np.testing.assert_allclose(
+        parts.mocap_pos[[1, 3]], [[[0, 0, 0.4], [1, 0, 0.4]]] * 2, atol=1e-6
+    )
+    backend.close()

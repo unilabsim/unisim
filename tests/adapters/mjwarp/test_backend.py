@@ -1042,7 +1042,9 @@ def test_mjwarp_device_push_rejects_host_payload_and_input_hazards(tmp_path: Pat
     assert backend._device_xfrc_pending
 
 
-def test_mjwarp_tensor_reset_rejects_pending_wrench_and_mocap(tmp_path: Path) -> None:
+def test_mjwarp_tensor_reset_rejects_pending_wrench_and_supports_mocap(
+    tmp_path: Path,
+) -> None:
     torch = pytest.importorskip("torch")
     pushed = _make_backend(tmp_path, "pushed.xml", base_name="base")
     pushed.push_robots(_push_payload(torch, torch.ones((pushed.num_envs, 3))))
@@ -1057,8 +1059,13 @@ def test_mjwarp_tensor_reset_rejects_pending_wrench_and_mocap(tmp_path: Path) ->
         "<body name='marker' mocap='true'><geom type='sphere' size='0.01'/></body></worldbody>",
     )
     mocap = _make_backend(tmp_path, "mocap.xml", xml=mocap_model)
-    with pytest.raises(NotImplementedError, match="mocap"):
-        mocap.set_state_tensor(rows, qpos, qvel)
+    mocap.set_state_tensor(rows, qpos, qvel)
+    binding = mocap.bind_mocap_pose("marker")
+    pose = torch.tensor([[0.25, 0.0, 0.8, 1.0, 0.0, 0.0, 0.0]], device="cuda")
+    mocap.set_mocap_pose_tensor("marker", rows, pose)
+    mocap.flush_mocap_tensor_scatter()
+    np.testing.assert_allclose(binding.read()[0, :3], pose[0, :3].cpu().numpy(), atol=1e-6)
+    mocap.close()
 
 
 def test_mjwarp_host_step_tensor_sensor_view_refreshes_tracking(tmp_path: Path) -> None:

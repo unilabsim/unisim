@@ -659,6 +659,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._body_pair_sensor_plans: dict[str, MjwarpBodyPairContactPlan] = {}
         self._mocap_pose_bindings: dict[str, MocapPoseBinding] = {}
         self._mocap_tensor_pending = False
+        self._mocap_mirror_stale = False
         self._body_pair_contact_views: dict[str, BodyPairContactData] = {}
         self._body_pair_contact_batches: dict[tuple[str, ...], BodyPairContactBatch] = {}
         self._body_pair_contacts_stale = False
@@ -2300,6 +2301,8 @@ class MjwarpBackend(RenderProjection, SimBackend):
             return
         self._publish_tensor_state_derived_views()
         self._refresh_host_cache()
+        if self._mocap_mirror_stale:
+            self._refresh_mocap_mirrors()
         self._time_cache[:] = self._device_data.time.numpy()
         self._ctrl_staging[:] = self._device_data.ctrl.numpy()
         self._host_cache_stale = False
@@ -2411,7 +2414,11 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 & (value[..., 4] >= 1).all()
             )
         if rule == "unit_quat":
-            return torch.isfinite(value).all() & ((value.norm(dim=-1) - 1.0).abs() <= 1e-5).all()
+            # Match PackedResetTransaction's allclose(norm, 1, rtol=1e-5,
+            # atol=1e-6) acceptance boundary.
+            return torch.isfinite(value).all() & (
+                (value.norm(dim=-1) - 1.0).abs() <= 1e-6 + 1e-5
+            ).all()
         if rule == "servo_target":
             quat = value[..., 3:7]
             return (quat.norm(dim=-1) > torch.finfo(value.dtype).tiny).all()
@@ -3469,7 +3476,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             if pending_device_xfrc is not None:
                 self._stable_device_xfrc_view().copy_(pending_device_xfrc)
             if self._mocap_tensor_pending:
-                self._refresh_mocap_mirrors()
+                self._mocap_mirror_stale = bool(self._nmocap)
                 self._mocap_tensor_pending = False
             self._refresh_host_cache()
             self._ctrl_staging[:] = self._device_data.ctrl.numpy()
@@ -4237,6 +4244,55 @@ class MjwarpBackend(RenderProjection, SimBackend):
             _writer=partial(self._write_mocap_pose, mocap_id),
         )
 
+    def _tensor_mocap_default_views(self, device: Any) -> tuple[Any, Any] | None:
+        """Return cached per-environment mocap defaults on one Torch device."""
+        import torch
+
+        if not self._nmocap or not hasattr(self, "_entity_defaults"):
+            # Ordinary model-file reset_data already restores body_pos/body_quat;
+            # avoid allocating a duplicate default table on that hot path.
+            return None
+        defaults = getattr(self, "_tensor_mocap_defaults", None)
+        if defaults is None or defaults[0].device != device:
+            if "mocap_pos" in self._entity_defaults:
+                pos = np.ascontiguousarray(self._entity_defaults["mocap_pos"])
+                quat = np.ascontiguousarray(self._entity_defaults["mocap_quat"])
+            else:
+                return None
+            defaults = (
+                torch.as_tensor(pos, dtype=torch.float32, device=device),
+                torch.as_tensor(quat, dtype=torch.float32, device=device),
+            )
+            self._tensor_mocap_defaults = defaults
+        return defaults
+
+    def _reset_mocap_rows(self, rows: Any) -> None:
+        """Restore compiled mocap defaults for selected device rows."""
+        device = self._stable_tensor_field_view("qpos").device
+        defaults = self._tensor_mocap_default_views(device)
+        if defaults is None:
+            return
+        self._torch_view(self._device_data.mocap_pos).index_copy_(
+            0, rows, defaults[0].index_select(0, rows)
+        )
+        self._torch_view(self._device_data.mocap_quat).index_copy_(
+            0, rows, defaults[1].index_select(0, rows)
+        )
+
+    def _reset_mocap_mask(self, reset_mask: Any) -> None:
+        """Restore compiled mocap defaults using a fixed-width device mask."""
+        import torch
+
+        device = self._stable_tensor_field_view("qpos").device
+        defaults = self._tensor_mocap_default_views(device)
+        if defaults is None:
+            return
+        position = self._torch_view(self._device_data.mocap_pos)
+        quaternion = self._torch_view(self._device_data.mocap_quat)
+        expanded = reset_mask.reshape(-1, 1, 1)
+        position.copy_(torch.where(expanded, defaults[0], position))
+        quaternion.copy_(torch.where(expanded, defaults[1], quaternion))
+
     def set_mocap_pose_tensor(self, body_name: str, env_indices: Any, poses: Any) -> None:
         """Scatter one selected mocap write on device without a forward.
 
@@ -4253,13 +4309,41 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._require_mocap_body(body_name)
         if not isinstance(env_indices, torch.Tensor) or not isinstance(poses, torch.Tensor):
             raise TypeError("MJWarp tensor mocap rows and poses must be torch.Tensor values")
-        rows = env_indices.detach().to(dtype=torch.int64)
+        rows = self._validate_torch_operand(
+            "mocap env_indices",
+            env_indices,
+            shape=(int(env_indices.shape[0]),),
+            dtype_name="torch.int64",
+            check_finite=False,
+        )
+        poses = self._validate_torch_operand(
+            "mocap poses", poses, shape=(rows.shape[0], 7), check_finite=False
+        )
+        checks: list[tuple[str, str, Any, Any]] = []
+        if rows.numel():
+            checks.append(("mocap env_indices", "rows", rows, self._torch_rows_flag(rows)))
+        checks.append(("mocap poses", "finite", poses, self._torch_value_flag("finite", poses)))
+        checks.append(
+            (
+                "mocap poses",
+                "unit_quat",
+                poses[:, 3:],
+                self._torch_value_flag("unit_quat", poses[:, 3:]),
+            )
+        )
+        self._validate_torch_fused(checks)
+        if self._external_capture is not None:
+            raise GraphCaptureError("mjwarp tensor mocap writes cannot be graph captured")
+        if self._tensor_validation_deferred:
+            self.flush_tensor_validation()
         mocap_id = self._mocap_id_of(body_name)
-        mocap_pos = self._torch_view(self._device_data.mocap_pos)
-        mocap_quat = self._torch_view(self._device_data.mocap_quat)
-        mocap_pos[rows, mocap_id] = poses[:, :3]
-        mocap_quat[rows, mocap_id] = poses[:, 3:]
+        with self._torch_execution_context(poses.device):
+            mocap_pos = self._torch_view(self._device_data.mocap_pos)
+            mocap_quat = self._torch_view(self._device_data.mocap_quat)
+            mocap_pos[rows, mocap_id] = poses[:, :3]
+            mocap_quat[rows, mocap_id] = poses[:, 3:]
         self._mocap_tensor_pending = True
+        self._mocap_mirror_stale = bool(self._nmocap)
         self._host_cache_stale = True
 
     def flush_mocap_tensor_scatter(self) -> None:
@@ -4267,19 +4351,22 @@ class MjwarpBackend(RenderProjection, SimBackend):
         if not getattr(self, "_mocap_tensor_pending", False):
             return
         self._execute_device_forward()
-        self._refresh_mocap_mirrors()
+        self._mocap_mirror_stale = bool(self._nmocap)
         self._mocap_tensor_pending = False
         self._tracked_body_state_dirty = False
         self._authored_sensor_state_dirty = False
 
     def _refresh_mocap_mirrors(self) -> None:
         """Pull the device mocap arrays back into the host mirrors."""
+        if not self._nmocap:
+            return
         import numpy as np
 
         pos = self._torch_view(self._device_data.mocap_pos).detach().cpu().numpy()
         quat = self._torch_view(self._device_data.mocap_quat).detach().cpu().numpy()
         np.copyto(self._mocap_pos, pos.reshape(self._mocap_pos.shape))
         np.copyto(self._mocap_quat, quat.reshape(self._mocap_quat.shape))
+        self._mocap_mirror_stale = False
 
     def _mocap_id_of(self, body_name: str) -> int:
         body_id = self._body_ids[body_name]
@@ -4301,6 +4388,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
 
     def _write_mocap_pose(self, mocap_id: int, rows: np.ndarray, poses: np.ndarray) -> None:
         self._require_entity_healthy()
+        # Host writes merge against the complete current device mirror so they
+        # cannot overwrite tensor-written poses in other environments.
+        self._sync_host_cache()
         with np.errstate(over="ignore", invalid="ignore"):
             poses = np.asarray(poses, dtype=np.float32)
         if not np.isfinite(poses).all():
@@ -5310,34 +5400,20 @@ class MjwarpBackend(RenderProjection, SimBackend):
 
         self._require_entity_healthy()
         self._reject_floating_root_servo_randomization_capture()
-        device_randomization = None
-        if randomization is not None:
-            if not isinstance(randomization, TensorResetRandomizationPayload):
-                raise TypeError(
-                    "mjwarp tensor reset randomization must be a "
-                    "TensorResetRandomizationPayload or None"
-                )
-            if not randomization.is_empty():
-                if _reset_payload_plane_device(randomization).type == "cpu":
-                    updates = self._prepare_reset_randomization(
-                        env_indices.detach().cpu().numpy(), randomization
-                    )
-                    self._apply_model_updates(updates)
-                elif randomization.geom_size is not None:
-                    self._apply_device_reset_host_fallback(
-                        env_indices.detach().cpu().numpy(), randomization
-                    )
-                else:
-                    device_randomization = randomization
         if self._xfrc_pending or self._device_xfrc_pending:
             raise NotImplementedError(
                 "mjwarp tensor reset does not support pending interval body wrenches"
             )
-        if self._nmocap:
-            raise NotImplementedError("mjwarp tensor reset does not support mocap models")
+        if randomization is not None and not isinstance(
+            randomization, TensorResetRandomizationPayload
+        ):
+            raise TypeError(
+                "mjwarp tensor reset randomization must be a "
+                "TensorResetRandomizationPayload or None"
+            )
         if not isinstance(env_indices, torch.Tensor):
             raise TypeError("mjwarp tensor env_indices must be a torch.Tensor")
-        if env_indices.ndim != 1:
+        if env_indices.ndim != 1 or env_indices.dtype != torch.int64:
             raise TypeError("mjwarp tensor env_indices must be a contiguous 1-D int64 tensor")
         # Structural checks run host-side per operand; every value rule
         # (rows range/uniqueness, qpos/qvel finiteness, and, when present,
@@ -5366,6 +5442,35 @@ class MjwarpBackend(RenderProjection, SimBackend):
         validation.append(
             ("qvel", "finite", qvel_tensor, self._torch_value_flag("finite", qvel_tensor))
         )
+        # Validate state before preparing host geometry writes.  In particular,
+        # geom_size must never be committed when qpos/qvel or the row selector is
+        # invalid. Device-only fields join the same fused validation below so the
+        # CUDA path performs only one reduction.
+        device_randomization = None
+        host_updates: ModelUpdates | None = None
+        if randomization is not None and not randomization.is_empty():
+            plane = _reset_payload_plane_device(randomization)
+            if plane.type == "cpu" or randomization.geom_size is not None:
+                if self._external_capture is not None:
+                    raise GraphCaptureError(
+                        "mjwarp host-plane reset randomization cannot be graph captured"
+                    )
+                self._validate_torch_fused(validation)
+                if self._tensor_validation_deferred:
+                    self.flush_tensor_validation()
+                if plane.type != "cpu":
+                    host_values = reset_payload_to_host_dict(randomization)
+                    randomization = TensorResetRandomizationPayload(
+                        **{name: torch.as_tensor(value) for name, value in host_values.items()}
+                    )
+                host_updates = self._prepare_reset_randomization(
+                    rows.detach().cpu().numpy(), randomization
+                )
+            else:
+                device_randomization = randomization
+        else:
+            self._validate_torch_fused(validation)
+
         # Device randomization scatters must commit before the reset graph
         # replays; keep the same top-of-reset ordering as the NumPy path.
         model_update_ms = 0.0
@@ -5374,8 +5479,11 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 t0 = time.perf_counter()
                 self._apply_tensor_reset_randomization(rows, device_randomization, validation)
                 model_update_ms = (time.perf_counter() - t0) * 1000.0
-            else:
-                self._validate_torch_fused(validation)
+            elif host_updates is not None:
+                # Host-plane model writes are already accounted for by the
+                # explicit adapter boundary; retain the legacy zero timing for
+                # this tensor entry point.
+                self._apply_model_updates(host_updates)
             if rows.shape[0] == 0:
                 return {
                     "timing": {
@@ -5446,6 +5554,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 self._entity_faulted = True
                 raise
             forward_ms = (time.perf_counter() - t0) * 1000.0
+        self._mocap_mirror_stale = bool(self._nmocap)
         self._host_cache_stale = True
         return {
             "timing": {
@@ -5475,20 +5584,13 @@ class MjwarpBackend(RenderProjection, SimBackend):
 
         self._require_entity_healthy()
         self._reject_floating_root_servo_randomization_capture()
-        if randomization is not None:
-            if not isinstance(randomization, TensorResetRandomizationPayload):
-                raise TypeError(
-                    "mjwarp mask reset randomization must be a "
-                    "TensorResetRandomizationPayload or None"
-                )
-            if not randomization.is_empty() and (
-                _reset_payload_plane_device(randomization).type == "cpu"
-            ):
-                raise NotImplementedError(
-                    "mjwarp mask reset requires a device-resident (non-torch.cpu) "
-                    "randomization payload; the host plane is not supported on "
-                    "the mask path"
-                )
+        if randomization is not None and not isinstance(
+            randomization, TensorResetRandomizationPayload
+        ):
+            raise TypeError(
+                "mjwarp mask reset randomization must be a "
+                "TensorResetRandomizationPayload or None"
+            )
         if reset_mask is None:
             raise TypeError("mjwarp tensor reset_mask must be a torch.Tensor")
         mask_tensor = self._validate_torch_operand(
@@ -5515,18 +5617,41 @@ class MjwarpBackend(RenderProjection, SimBackend):
             ("qvel", "finite", qvel_tensor, self._torch_value_flag("finite", qvel_tensor)),
         ]
 
+        # Fail closed on the state/mask operands before preparing the geometry
+        # host fallback.  The fallback also validates every derived bounds row
+        # before applying any model write.
+        self._validate_torch_fused(validation)
+        host_updates: ModelUpdates | None = None
+        if randomization is not None and not randomization.is_empty():
+            plane = _reset_payload_plane_device(randomization)
+            if plane.type == "cpu":
+                raise NotImplementedError(
+                    "mjwarp mask reset requires a device-resident (non-torch.cpu) "
+                    "randomization payload; the host plane is not supported on the mask path"
+                )
+            validate_tensor_reset_payload(
+                randomization,
+                device=mask_tensor.device,
+                allow_actuator_gain_masks=True,
+            )
+            if randomization.geom_size is not None:
+                if self._external_capture is not None:
+                    raise GraphCaptureError(
+                        "mjwarp geom_size mask reset randomization uses a host fallback "
+                        "and cannot be graph captured"
+                    )
+                if self._tensor_validation_deferred:
+                    self.flush_tensor_validation()
+                _, host_updates = self._prepare_masked_geom_size_host_updates(
+                    mask_tensor, randomization
+                )
+
         model_update_ms = 0.0
         with self._torch_execution_context(mask_tensor.device):
-            if randomization is not None:
+            if randomization is not None and not randomization.is_empty():
                 t0 = time.perf_counter()
-                if randomization.geom_size is not None:
-                    if self._external_capture is not None:
-                        raise GraphCaptureError(
-                            "mjwarp geom_size mask reset randomization uses a host fallback "
-                            "and cannot be graph captured"
-                        )
-                    self._apply_masked_device_reset_host_fallback(mask_tensor, randomization)
-                    self._validate_torch_fused(validation)
+                if host_updates is not None:
+                    self._apply_model_updates(host_updates)
                 else:
                     self._apply_tensor_reset_randomization(
                         None,
@@ -5535,8 +5660,6 @@ class MjwarpBackend(RenderProjection, SimBackend):
                         reset_mask=mask_tensor,
                     )
                 model_update_ms = (time.perf_counter() - t0) * 1000.0
-            else:
-                self._validate_torch_fused(validation)
             self._randomize_floating_root_servos_device(reset_mask=mask_tensor)
 
             # Publish the caller's fixed-width mask directly into the stable graph
@@ -5557,6 +5680,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
                     self._tensor_reset_defaults = defaults
                 self._save_persistent_joint_force()
                 self._execute_device_reset()
+                self._reset_mocap_mask(mask_tensor)
                 stable_qpos = self._stable_tensor_field_view("qpos")
                 stable_qvel = self._stable_tensor_field_view("qvel")
                 stable_qpos.copy_(torch.where(mask_tensor[:, None], qpos_tensor, stable_qpos))
@@ -5585,7 +5709,11 @@ class MjwarpBackend(RenderProjection, SimBackend):
                     "set_state_tensor_mask",
                     partial(self._after_mask_reset_host, bool(full_refresh)),
                 )
-                sensor_refresh_ms = (time.perf_counter() - sensor_refresh_started) * 1000.0
+                sensor_refresh_ms = (
+                    0.0
+                    if not full_refresh
+                    else (time.perf_counter() - sensor_refresh_started) * 1000.0
+                )
                 for view in self._physics_step_tensor_views:
                     view._reset_mask(mask_tensor)
             except BaseException:
@@ -5604,6 +5732,10 @@ class MjwarpBackend(RenderProjection, SimBackend):
 
     def _after_mask_reset_host(self, full_refresh: bool) -> None:
         """Host bookkeeping of one mask reset (re-applied after graph replay)."""
+        # Device-to-host mocap copies are deliberately deferred to the next
+        # ordinary host read; this transition must remain graph-capture safe.
+        self._mocap_mirror_stale = bool(self._nmocap)
+        self._host_cache_stale = True
         self._device_xfrc_pending = False
         self._tracked_body_state_dirty = not full_refresh and bool(self._tracked_body_names)
         self._authored_sensor_state_dirty = not full_refresh
@@ -6103,44 +6235,33 @@ class MjwarpBackend(RenderProjection, SimBackend):
         # correct option upstream exposes.
         self._refresh_derived_constants(refresh, restore=False)
 
-    def _apply_device_reset_host_fallback(
-        self,
-        rows: np.ndarray,
-        randomization: TensorResetRandomizationPayload,
-    ) -> None:
-        """Apply one validated device payload through the private host model boundary."""
-        import torch
-
-        host_values = reset_payload_to_host_dict(randomization)
-        host_payload = TensorResetRandomizationPayload(
-            **{name: torch.as_tensor(values) for name, values in host_values.items()}
-        )
-        updates = self._prepare_reset_randomization(rows, host_payload)
-        self._apply_model_updates(updates)
-
-    def _apply_masked_device_reset_host_fallback(
+    def _prepare_masked_geom_size_host_updates(
         self,
         reset_mask: Any,
         randomization: TensorResetRandomizationPayload,
-    ) -> None:
-        """Compact a full-width device payload before the geom-size host fallback."""
+    ) -> tuple[np.ndarray, ModelUpdates]:
+        """Select mask rows on device before the explicit geom-size host bridge."""
         import torch
 
-        rows = np.flatnonzero(reset_mask.detach().cpu().numpy())
-        if rows.size == 0:
-            return
-        row_ids = torch.as_tensor(rows, dtype=torch.int64, device=reset_mask.device)
-        selected = TensorResetRandomizationPayload(
+        selected_rows = torch.nonzero(reset_mask, as_tuple=False).flatten()
+        rows = selected_rows.detach().cpu().numpy()
+        if not rows.size:
+            return rows, ModelUpdates()
+        selected_device = TensorResetRandomizationPayload(
             **{
                 name: (
                     getattr(randomization, name)
                     if name in ACTUATOR_GAIN_MASK_FIELDS
-                    else getattr(randomization, name).index_select(0, row_ids)
+                    else getattr(randomization, name).index_select(0, selected_rows)
                 )
                 for name in randomization.requested_fields()
             }
         )
-        self._apply_device_reset_host_fallback(rows, selected)
+        host_values = reset_payload_to_host_dict(selected_device)
+        host_payload = TensorResetRandomizationPayload(
+            **{name: torch.as_tensor(value) for name, value in host_values.items()}
+        )
+        return rows, self._prepare_reset_randomization(rows, host_payload)
 
     def _prepare_reset_randomization(
         self,

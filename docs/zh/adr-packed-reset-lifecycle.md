@@ -31,10 +31,10 @@ UniSim 拥有 backend-neutral 的 staged packed reset 事务：
 
 - MuJoCo（`HOST_BRIDGE`）在同一显式 tensor-to-host reset 边界内接受 selected-row 与 full-width mask 形态的 `TensorResetRandomizationPayload`，先同步一次再转换为 adapter 私有的 host 数组。持久的 `HostBridgeTransferPlan.apply_reset()` 仍是 selected-row ID 的单包快速路径。
 - MotrixSim（`HOST_BRIDGE`）在其运行时协商的字段子集内接受同样的 selected-row 与 full-width mask 形态，在 host reset 边界内转换 payload，并权威发布选中行且没有单独 full-refresh 阶段。
-- MJWarp（`DEVICE_RESIDENT`）在 device 上组合，并通过 device-side scatter 提交，发布语义为 `AUTHORITATIVE_VIEWS`。包含 `geom_size` 的 device payload 使用 backend 私有 host fallback，使派生的 `geom_rbound`/`geom_aabb` bounds 保持权威。
+- MJWarp（`DEVICE_RESIDENT`）在 device 上组合，并通过 device-side scatter 提交，发布语义为 `AUTHORITATIVE_VIEWS`。包含 `geom_size` 的 device payload 使用 backend 私有 host fallback，使派生的 `geom_rbound`/`geom_aabb` bounds 保持权威。单一完整 MJCF model-file 场景也支持 packed mocap：selected state commit 先恢复 mocap 默认值，再在一次前推前覆盖任意数量 mocap body 的 staged pose；mocap-only commit 保留广义状态。fixed-width mask 对 state、模型字段和 mocap 默认值保留 false 行。
 - Genesis 与 Newton（`DEVICE_RESIDENT`）用窄的最终值字段子集提交 selected-row 状态：Genesis 在[统一 Genesis DR 生命周期](adr-genesis-dr-lifecycle.md)下于 whole-MJCF 与 portable 场景暴露 `body_mass`、`kp`、`kd`；Newton 通过 MuJoCo-family actuator array 暴露 `kp`、`kd`。Newton 使用 SolverMuJoCo 显式的 control-source/index 映射，把公开的 motor、position、velocity 执行器行解析到原生行；映射缺失、存在歧义或不构成排列时快速失败。
 - IsaacGym 与 IsaacSim（`EXTERNAL_WORKER` / `CUDA_IPC`）把 selected-row `kp`/`kd` stage 到 device arena。worker 拥有一个显式命名的 reset-only property bridge，用于 CPU-native engine setter；step/state/control/sensor 热路径绝不进入该 bridge。backend-owned mask boundary 可以在公开 `set_state_tensor_mask()` 契约之后自行压缩 true rows。
-- MuJoCo 为 kinematic entity root 声明 packed reset mocap 支持；选中 Torch 行与 pose 只在提交时通过显式 host 边界。本阶段 MJWarp 的 mocap 写入保持快速失败。
+- MuJoCo 为 kinematic entity root 声明 packed reset mocap 支持；选中 Torch 行与 pose 只在提交时通过显式 host 边界。MJWarp 对完整 model-file MJCF 场景声明同样的 packed mocap 能力；entity-assets 组合路径留待后续阶段。
 - 不支持字段、未获实例能力协商的 fixed variants、未明确支持的 model-file tensor lane 与其余适配器保持快速失败；不进行 backend-private probing。
 
 ### 显式排除

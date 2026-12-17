@@ -509,6 +509,19 @@ def test_composer_deferred_validation_covers_mocap_and_columns() -> None:
     assert transaction.take_verdict() == (f"{RESET_TERM_KP}:columns", "mocap_quaternion_norm")
 
 
+def test_composer_mocap_quaternion_tolerance_boundary() -> None:
+    backend = _ComposerBackend(packed_reset_mocap=True)
+    transaction = PackedResetTransaction(backend)
+    rows = torch.tensor([0], dtype=torch.int64)
+    accepted = torch.tensor([[0.0, 0.0, 0.0, 1.0000105, 0.0, 0.0, 0.0]], dtype=torch.float32)
+    transaction.write_mocap_pose("palm", rows, accepted)
+    assert transaction.take_verdict() == ()
+
+    rejected = torch.tensor([[0.0, 0.0, 0.0, 1.00002, 0.0, 0.0, 0.0]], dtype=torch.float32)
+    transaction.write_mocap_pose("palm", rows, rejected)
+    assert transaction.take_verdict() == ("mocap_quaternion_norm",)
+
+
 def test_composer_strict_validation_raises_at_the_write() -> None:
     backend = _ComposerBackend(packed_reset_mocap=True)
     transaction = PackedResetTransaction(backend, validation="strict")
