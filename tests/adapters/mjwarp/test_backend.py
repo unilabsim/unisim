@@ -1068,6 +1068,29 @@ def test_mjwarp_tensor_reset_rejects_pending_wrench_and_supports_mocap(
     mocap.close()
 
 
+def test_mjwarp_mocap_mirror_survives_sensor_refresh_and_partial_host_write(
+    tmp_path: Path,
+) -> None:
+    torch = pytest.importorskip("torch")
+    backend = _make_backend(tmp_path, "mocap-mirror.xml", xml=MOCAP_MODEL)
+    binding = backend.bind_mocap_pose("palm")
+    device_pose = torch.tensor(
+        [[2.0, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0]], device="cuda"
+    )
+    backend.set_mocap_pose_tensor("palm", torch.tensor([0], device="cuda"), device_pose)
+    backend.flush_mocap_tensor_scatter()
+    backend.refresh_sensors()
+    np.testing.assert_allclose(binding.read()[0, :3], [2.0, 0.0, 0.5], atol=1e-6)
+    binding.write(
+        np.array([1], dtype=np.int32),
+        np.array([[3.0, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+    )
+    np.testing.assert_allclose(binding.read()[:, 0], [2.0, 3.0], atol=1e-6)
+    playback, _ = backend.get_playback_mocap_state(0)
+    np.testing.assert_allclose(playback[0, 0], 2.0, atol=1e-6)
+    backend.close()
+
+
 def test_mjwarp_host_step_tensor_sensor_view_refreshes_tracking(tmp_path: Path) -> None:
     pytest.importorskip("torch")
     backend = _make_backend(tmp_path, add_body_sensors=True)

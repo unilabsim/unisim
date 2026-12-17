@@ -2265,8 +2265,10 @@ class MjwarpBackend(RenderProjection, SimBackend):
         The full-width refresh remains the correctness fallback for overflow,
         model randomization, fixed variants, and graphs being unavailable.
         """
-        if self._fixed_variant_plan is not None or not self._can_use_reset_scratch(
-            int(rows.shape[0])
+        if (
+            self._fixed_variant_plan is not None
+            or hasattr(self, "_entity_defaults")
+            or not self._can_use_reset_scratch(int(rows.shape[0]))
         ):
             return False
 
@@ -2296,18 +2298,18 @@ class MjwarpBackend(RenderProjection, SimBackend):
         return True
 
     def _sync_host_cache(self) -> None:
-        """Lazily publish a tensor step/reset to host NumPy consumers."""
-        if not getattr(self, "_host_cache_stale", False):
-            return
-        self._publish_tensor_state_derived_views()
-        self._refresh_host_cache()
+        """Lazily publish tensor state and independently stale mocap mirrors."""
+        host_stale = bool(getattr(self, "_host_cache_stale", False))
+        if host_stale:
+            self._publish_tensor_state_derived_views()
+            self._refresh_host_cache()
+            self._time_cache[:] = self._device_data.time.numpy()
+            self._ctrl_staging[:] = self._device_data.ctrl.numpy()
+            self._host_cache_stale = False
+            self._tracked_body_state_dirty = False
+            self._tracked_body_host_dirty = False
         if self._mocap_mirror_stale:
             self._refresh_mocap_mirrors()
-        self._time_cache[:] = self._device_data.time.numpy()
-        self._ctrl_staging[:] = self._device_data.ctrl.numpy()
-        self._host_cache_stale = False
-        self._tracked_body_state_dirty = False
-        self._tracked_body_host_dirty = False
 
     def _torch_view(self, device_array: Any, *, require_contiguous: bool = True) -> Any:
         """Return one live DLPack view of a stable Warp state array."""
@@ -2414,6 +2416,10 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 & (value[..., 4] >= 1).all()
             )
         if rule == "unit_quat":
+            return torch.isfinite(value).all() & (
+                (value.norm(dim=-1) - 1.0).abs() <= 1e-5
+            ).all()
+        if rule == "mocap_unit_quat":
             # Match PackedResetTransaction's allclose(norm, 1, rtol=1e-5,
             # atol=1e-6) acceptance boundary.
             return torch.isfinite(value).all() & (
@@ -2447,7 +2453,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             return (
                 f"mjwarp tensor {name} requires impedance [0,1], width>0, midpoint (0,1), power>=1"
             )
-        if rule == "unit_quat":
+        if rule in {"unit_quat", "mocap_unit_quat"}:
             return f"mjwarp tensor {name} requires unit wxyz quaternions"
         if rule == "actuator_targets":
             return f"mjwarp tensor {name} explicitly selects an incompatible actuator"
@@ -3479,6 +3485,8 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 self._mocap_mirror_stale = bool(self._nmocap)
                 self._mocap_tensor_pending = False
             self._refresh_host_cache()
+            if self._mocap_mirror_stale:
+                self._refresh_mocap_mirrors()
             self._ctrl_staging[:] = self._device_data.ctrl.numpy()
             self._host_cache_stale = False
             self._tracked_body_host_dirty = False
@@ -4326,7 +4334,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         checks.append(
             (
                 "mocap poses",
-                "unit_quat",
+                "mocap_unit_quat",
                 poses[:, 3:],
                 self._torch_value_flag("unit_quat", poses[:, 3:]),
             )
@@ -4395,11 +4403,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
             poses = np.asarray(poses, dtype=np.float32)
         if not np.isfinite(poses).all():
             raise ValueError("mjwarp mocap poses must be finite float32 values")
-        # The mocap mirrors are maintained synchronously by every state commit,
-        # so this write never needs to read the host state cache.  Uploads and
-        # the forward replay are stream-ordered after any in-flight physics;
-        # publish the refreshed device state to host readers lazily instead of
-        # paying a device-wide synchronize and full download per write.
+        # The complete host mirror was synchronized above before merging this
+        # partial host write. Uploads and the forward replay are stream-ordered;
+        # generalized host state remains lazily published after the write.
         self._mocap_pos[rows, mocap_id] = poses[:, :3]
         self._mocap_quat[rows, mocap_id] = poses[:, 3:]
         self._upload(self._device_data.mocap_pos, self._mocap_pos)
@@ -5617,10 +5623,16 @@ class MjwarpBackend(RenderProjection, SimBackend):
             ("qvel", "finite", qvel_tensor, self._torch_value_flag("finite", qvel_tensor)),
         ]
 
-        # Fail closed on the state/mask operands before preparing the geometry
-        # host fallback.  The fallback also validates every derived bounds row
-        # before applying any model write.
-        self._validate_torch_fused(validation)
+        # Device randomization joins this validation in its single fused call;
+        # host geometry fallback must validate before its explicit model bridge.
+        device_randomization = (
+            randomization is not None
+            and not randomization.is_empty()
+            and randomization.geom_size is None
+            and _reset_payload_plane_device(randomization).type != "cpu"
+        )
+        if not device_randomization:
+            self._validate_torch_fused(validation)
         host_updates: ModelUpdates | None = None
         if randomization is not None and not randomization.is_empty():
             plane = _reset_payload_plane_device(randomization)
@@ -5709,11 +5721,11 @@ class MjwarpBackend(RenderProjection, SimBackend):
                     "set_state_tensor_mask",
                     partial(self._after_mask_reset_host, bool(full_refresh)),
                 )
-                sensor_refresh_ms = (
-                    0.0
-                    if not full_refresh
-                    else (time.perf_counter() - sensor_refresh_started) * 1000.0
-                )
+                # The non-full path performs no sensor forward. Keep this
+                # metric at zero rather than charging host bookkeeping time.
+                sensor_refresh_ms = 0.0 if not full_refresh else (
+                    time.perf_counter() - sensor_refresh_started
+                ) * 1000.0
                 for view in self._physics_step_tensor_views:
                     view._reset_mask(mask_tensor)
             except BaseException:
