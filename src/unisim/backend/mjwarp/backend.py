@@ -4336,7 +4336,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 "mocap poses",
                 "mocap_unit_quat",
                 poses[:, 3:],
-                self._torch_value_flag("unit_quat", poses[:, 3:]),
+                self._torch_value_flag("mocap_unit_quat", poses[:, 3:]),
             )
         )
         self._validate_torch_fused(checks)

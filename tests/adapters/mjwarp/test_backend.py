@@ -1091,6 +1091,23 @@ def test_mjwarp_mocap_mirror_survives_sensor_refresh_and_partial_host_write(
     backend.close()
 
 
+def test_mjwarp_public_mocap_quaternion_tolerance_boundary(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    backend = _make_backend(tmp_path, "mocap-tolerance.xml", xml=MOCAP_MODEL)
+    rows = torch.tensor([0], dtype=torch.int64, device="cuda")
+    accepted = torch.tensor(
+        [[0.0, 0.0, 0.5, 1.0000105, 0.0, 0.0, 0.0]], device="cuda"
+    )
+    backend.set_mocap_pose_tensor("palm", rows, accepted)
+    backend.flush_mocap_tensor_scatter()
+    rejected = torch.tensor(
+        [[0.0, 0.0, 0.5, 1.0000120, 0.0, 0.0, 0.0]], device="cuda"
+    )
+    with pytest.raises(ValueError, match="unit wxyz"):
+        backend.set_mocap_pose_tensor("palm", rows, rejected)
+    backend.close()
+
+
 def test_mjwarp_host_step_tensor_sensor_view_refreshes_tracking(tmp_path: Path) -> None:
     pytest.importorskip("torch")
     backend = _make_backend(tmp_path, add_body_sensors=True)
