@@ -1042,7 +1042,7 @@ def test_mjwarp_device_push_rejects_host_payload_and_input_hazards(tmp_path: Pat
     assert backend._device_xfrc_pending
 
 
-def test_mjwarp_tensor_reset_rejects_pending_wrench_and_mocap(tmp_path: Path) -> None:
+def test_mjwarp_tensor_reset_rejects_pending_wrench(tmp_path: Path) -> None:
     torch = pytest.importorskip("torch")
     pushed = _make_backend(tmp_path, "pushed.xml", base_name="base")
     pushed.push_robots(_push_payload(torch, torch.ones((pushed.num_envs, 3))))
@@ -1051,14 +1051,6 @@ def test_mjwarp_tensor_reset_rejects_pending_wrench_and_mocap(tmp_path: Path) ->
     qvel = torch.zeros_like(qpos)
     with pytest.raises(NotImplementedError, match="pending interval body wrenches"):
         pushed.set_state_tensor(rows, qpos, qvel)
-
-    mocap_model = MODEL.replace(
-        "</worldbody>",
-        "<body name='marker' mocap='true'><geom type='sphere' size='0.01'/></body></worldbody>",
-    )
-    mocap = _make_backend(tmp_path, "mocap.xml", xml=mocap_model)
-    with pytest.raises(NotImplementedError, match="mocap"):
-        mocap.set_state_tensor(rows, qpos, qvel)
 
 
 def test_mjwarp_host_step_tensor_sensor_view_refreshes_tracking(tmp_path: Path) -> None:

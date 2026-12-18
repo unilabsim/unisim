@@ -13,7 +13,9 @@
 
 适配器应用姿态写入，前推物理以刷新派生状态，并在返回前刷新传感器与状态缓存。广义位置、速度以及未选中的 mocap 姿态被保留。消费者不得保留原生 model/data 句柄，也不得在 reset 或 step 代码中解析名称。未知名称、非 mocap body、非法形状、dtype 或 ID、非有限值，以及非单位四元数都会显式失败。其他后端的默认实现在绑定时抛出 `NotImplementedError`；不能从类名或私有方法推断能力。
 
-`set_state_tensor` 保留局部重置语义：被选中的环境将 mocap 姿态重置为模型默认值。同时修改广义状态与 mocap 姿态的消费者先提交 `set_state_tensor`，再执行绑定 mocap 姿态写入。这些是有顺序的操作，不是跨后端原子事务。环境 owner 仍负责组合重置的顺序与预校验。既有绑定在重置和步进后保持有效。
+`set_state_tensor` 与 `set_state_tensor_mask` 保留局部重置语义：被选中的环境将 mocap 姿态重置为模型默认值，未选中的环境保留当前姿态。MJWarp 在 selected-row 与全宽 mask 两条路径上都使用与 host reset 相同的权威默认值。重置后的 forward 发布对应 body 状态，tensor-to-host 发布除广义状态和传感器外也会刷新 mocap 镜像。
+
+同时修改广义状态与 mocap 姿态的消费者先提交状态重置，再执行绑定 mocap 姿态写入。这些是有顺序的操作，不是跨后端原子事务。packed reset 遵循相同顺序：先应用状态重置，再应用全部已暂存的 public mocap 写入，包括为重置行集合之外的行暂存的写入。既有绑定在重置和步进后保持有效。在 MJWarp 上，device reset 后的 host binding 写入会在上传完整数组前刷新 mocap 镜像，因此不会把其他行或 body 的陈旧姿态写回。环境 owner 仍负责组合重置的顺序与预校验。
 
 ## 重置随机化表
 
@@ -35,6 +37,6 @@ MJWarp 在改变状态或上传模型数据前校验新表。Solref 接受两个
 
 ## 证据与限制
 
-`tests/contract/test_reset_capabilities.py` 覆盖严格绑定、默认后端行为和未支持项的 fail-closed 拒绝。`tests/adapters/mjwarp/test_required_capabilities.py` 覆盖选中世界的 mocap 平移/旋转与重置、几何和接触效果、接触参数力变化、阻尼与摩擦运动效果、非法请求，以及对照官方 MuJoCo 编译的基本几何包围盒。数值测试需要 4.0 MJWarp extra 和 CUDA；被跳过的运行时测试不是支持声明的数值证据。
+`tests/contract/test_reset_capabilities.py` 覆盖严格绑定、默认后端行为和未支持项的 fail-closed 拒绝。`tests/adapters/mjwarp/test_required_capabilities.py` 覆盖选中世界的 mocap 平移/旋转与重置、几何和接触效果、接触参数力变化、阻尼与摩擦运动效果、非法请求，以及对照官方 MuJoCo 编译的基本几何包围盒。`tests/adapters/mjwarp/test_mocap_tensor_reset.py` 覆盖 selected-row 与 masked 默认值、未选行保留、重置后 forward 与 host 镜像、后续 host binding 写入，以及 16 个 mocap body 上的 packed commit。数值测试需要 MJWarp extra 和 CUDA；被跳过的运行时测试不是支持声明的数值证据。
 
 本变更不添加相机或 raycast 地形、后子步传感器钩子、任意场景变体、力矩扰动或 mesh 缩放。既有原生命名传感器绑定仍是接触、执行器力和 site 速度读取机制。
