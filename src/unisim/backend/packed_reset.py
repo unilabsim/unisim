@@ -477,6 +477,7 @@ class PackedResetTransaction:
         commit_started = time.perf_counter()
         result = self.backend.set_state_tensor(rows, qpos, qvel, payload)
         self._apply_mocap_poses()
+        self._flush_mocap_tensor_scatter()
         commit_ms = (time.perf_counter() - commit_started) * 1000.0
         for field, staged_final in finals.items():
             baseline = self.baseline(field)
@@ -515,6 +516,7 @@ class PackedResetTransaction:
         result = self.backend.set_state_tensor_mask(mask, qpos, qvel, payload, full_refresh=False)
         self._apply_mocap_poses()
         self._apply_mocap_pose_masks(mask)
+        self._flush_mocap_tensor_scatter()
         commit_ms = (time.perf_counter() - commit_started) * 1000.0
         for field, staged_final in finals.items():
             baseline = self.baseline(field)
@@ -532,6 +534,24 @@ class PackedResetTransaction:
         )
         return {"timing": timing}
 
+    def _validate_mocap_target(self, body_name: str, *, masked: bool = False) -> None:
+        """Validate mocap body and writer support before state mutation."""
+        writer_name = "set_mocap_pose_tensors_mask" if masked else "set_mocap_pose_tensors"
+        if masked:
+            method = getattr(type(self.backend), writer_name, None)
+            supported = callable(method) and method.__module__ != "unisim.backend.base"
+        else:
+            supported = getattr(self.backend, writer_name, None) is not None or getattr(
+                self.backend, "set_mocap_pose_tensor", None
+            ) is not None
+        if not supported:
+            raise NotImplementedError(
+                f"{self.backend.backend_type} does not support packed reset mocap writer"
+            )
+        binder = getattr(self.backend, "bind_mocap_pose", None)
+        if binder is not None:
+            binder(body_name)
+
     def write_mocap_pose(self, body_name: str, rows: Any, poses: Any) -> None:
         """Stage selected-row world-space poses for one mocap body."""
         capabilities = self.backend.get_tensor_capabilities()
@@ -541,6 +561,7 @@ class PackedResetTransaction:
             )
         if not isinstance(body_name, str) or not body_name:
             raise TypeError("packed reset mocap body_name must be a non-empty string")
+        self._validate_mocap_target(body_name)
         rows = self._validate_rows(rows)
         poses = self._validate_mocap_poses(poses, rows)
         previous = self._mocap_staged.get(body_name)
@@ -564,6 +585,7 @@ class PackedResetTransaction:
             )
         if not isinstance(body_name, str) or not body_name:
             raise TypeError("packed reset mocap body_name must be a non-empty string")
+        self._validate_mocap_target(body_name, masked=True)
         mask = self._validate_state_mask(reset_mask)
         if not isinstance(poses, self._torch.Tensor):
             raise TypeError("packed reset mocap poses must be a torch.Tensor")
@@ -594,6 +616,7 @@ class PackedResetTransaction:
             raise ValueError("masked mocap writes require commit_state_mask")
         started = time.perf_counter()
         self._apply_mocap_poses()
+        self._flush_mocap_tensor_scatter()
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         return {
             "timing": {
@@ -616,9 +639,6 @@ class PackedResetTransaction:
                 self.backend.set_mocap_pose_tensor(body_name, rows, poses)
         else:
             batch_writer(writes)
-        flush = getattr(self.backend, "flush_mocap_tensor_scatter", None)
-        if flush is not None:
-            flush()
         self._mocap_staged.clear()
 
     def _apply_mocap_pose_masks(self, reset_mask: Any) -> None:
@@ -630,10 +650,12 @@ class PackedResetTransaction:
                 raise ValueError("masked mocap writes must use the commit reset mask")
             writes[body_name] = (reset_mask, poses)
         self.backend.set_mocap_pose_tensors_mask(writes)
+        self._mocap_mask_staged.clear()
+
+    def _flush_mocap_tensor_scatter(self) -> None:
         flush = getattr(self.backend, "flush_mocap_tensor_scatter", None)
         if flush is not None:
             flush()
-        self._mocap_mask_staged.clear()
 
     def _validate_field(self, field: str) -> None:
         _validate_reset_term(field)

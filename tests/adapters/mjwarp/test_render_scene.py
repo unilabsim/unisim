@@ -239,6 +239,7 @@ def test_mjwarp_projection_pins_the_sizes_of_rendered_simulated_geoms(tmp_path: 
     path.write_text(MODEL)
     backend = _make_backend(SceneCfg(model_file=str(path)))
     try:
+        backend._geom_pinned_torch_metadata(backend._persistent_joint_f.device)
         backend.get_render_scene_description()
         authored = backend._dr_geom_size.copy()
         table = backend._cpu_model.geom("table_top").id

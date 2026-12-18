@@ -329,8 +329,9 @@ def test_device_geom_size_updates_selected_rows_and_derived_bounds(
     np.testing.assert_array_equal(backend._device_model.geom_aabb.numpy()[1:], before_aabb[1:])
     np.testing.assert_array_equal(backend._device_model.body_mass.numpy()[0], [5.0, 2.0])
     assert "geom_size" in backend._dr_mirror_stale
-    backend._require_fresh_dr_mirror("geom_size")
+    ray_state = backend.get_ray_geometry_state()
     np.testing.assert_allclose(backend._dr_geom_size[0], 0.1)
+    np.testing.assert_allclose(ray_state.geom_sizes[0], 0.1)
     assert "geom_size" not in backend._dr_mirror_stale
     backend.close()
 

@@ -693,6 +693,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._mocap_batch_cache: dict[tuple[Any, tuple[int, ...]], tuple[Any, Any]] = {}
         self._geom_bounds_torch_cache: dict[Any, tuple[Any, Any, Any, Any, Any, Any]] = {}
         self._geom_pinned_torch_cache: dict[Any, tuple[Any, Any]] = {}
+        self._geom_pinned_torch_signature: tuple[Any, ...] | None = None
         self._dr_mirror_stale: set[str] = set()
 
         self._mujoco = deps.mujoco
@@ -1094,6 +1095,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             for index in range(int(self._cpu_model.ngeom))
         )
         selected = np.asarray([all_names.index(name) for name in names], dtype=np.intp)
+        self._require_fresh_dr_mirror("geom_size")
         sizes = np.asarray(self._dr_geom_size, dtype=np.float64)[:, selected].copy()
         realization = self._fixed_variant_realization
         if realization is None:
@@ -1519,6 +1521,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._mocap_batch_cache.clear()
         self._geom_bounds_torch_cache.clear()
         self._geom_pinned_torch_cache.clear()
+        self._geom_pinned_torch_signature = None
         self.cleanup_scene_assets()
 
     # ------------------------------------------------------------------ #
@@ -4372,9 +4375,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             mocap_quat = self._torch_view(self._device_data.mocap_quat)
             mocap_pos[rows, mocap_id] = poses[:, :3]
             mocap_quat[rows, mocap_id] = poses[:, 3:]
-        self._mocap_tensor_pending = True
-        self._mocap_mirror_stale = bool(self._nmocap)
-        self._host_cache_stale = True
+        self._host_transition("mocap_tensor_scatter", self._mark_mocap_tensor_pending)
 
     def set_mocap_pose_tensors(self, writes: Mapping[str, tuple[Any, Any]]) -> None:
         """Scatter selected-row mocap writes with one batch path for shared rows."""
@@ -4465,10 +4466,11 @@ class MjwarpBackend(RenderProjection, SimBackend):
                     ),
                     dim=2,
                 )
+                row_valid = (rows >= 0) & (rows < self._num_envs)
                 pose_valid = torch.isfinite(active_batch).all(dim=2) & (
                     (torch.linalg.vector_norm(active_batch[:, :, 3:], dim=2) - 1.0).abs()
                     <= 1e-6 + 1e-5
-                )
+                ) & row_valid[:, None]
                 safe_pose = torch.where(pose_valid[:, :, None], active_batch, existing)
                 position[write_rows[:, None], body_ids[None, :]] = safe_pose[:, :, :3]
                 quaternion[write_rows[:, None], body_ids[None, :]] = safe_pose[:, :, 3:]
@@ -4514,16 +4516,15 @@ class MjwarpBackend(RenderProjection, SimBackend):
                     existing = torch.cat(
                         (position[write_rows, mocap_id], quaternion[write_rows, mocap_id]), dim=1
                     )
+                    row_valid = (rows >= 0) & (rows < self._num_envs)
                     pose_valid = torch.isfinite(values).all(dim=1) & (
                         (torch.linalg.vector_norm(values[:, 3:], dim=1) - 1.0).abs()
                         <= 1e-6 + 1e-5
-                    )
+                    ) & row_valid
                     safe_pose = torch.where(pose_valid[:, None], values, existing)
                     position[write_rows, mocap_id] = safe_pose[:, :3]
                     quaternion[write_rows, mocap_id] = safe_pose[:, 3:]
-        self._mocap_tensor_pending = True
-        self._mocap_mirror_stale = bool(self._nmocap)
-        self._host_cache_stale = True
+        self._host_transition("mocap_tensor_scatter", self._mark_mocap_tensor_pending)
 
     def set_mocap_pose_tensors_mask(self, writes: Mapping[str, tuple[Any, Any]]) -> None:
         """Scatter active rows of fixed-width poses with two fused Warp kernels."""
@@ -4603,6 +4604,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 ],
                 device=self._device_data.qpos.device,
             )
+        self._host_transition("mocap_tensor_scatter", self._mark_mocap_tensor_pending)
+
+    def _mark_mocap_tensor_pending(self) -> None:
         self._mocap_tensor_pending = True
         self._mocap_mirror_stale = bool(self._nmocap)
         self._host_cache_stale = True
@@ -6213,6 +6217,13 @@ class MjwarpBackend(RenderProjection, SimBackend):
         """Return the cold-path render-pinned geometry mask and authored sizes."""
         import torch
 
+        signature = tuple(
+            (name, int(geom_id), tuple(np.asarray(size, dtype=np.float32).tolist()))
+            for name, geom_id, size in self._render_pinned_sizes or ()
+        )
+        if signature != self._geom_pinned_torch_signature:
+            self._geom_pinned_torch_cache.clear()
+            self._geom_pinned_torch_signature = signature
         cached = self._geom_pinned_torch_cache.get(device)
         if cached is not None:
             return cached

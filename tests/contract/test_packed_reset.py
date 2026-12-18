@@ -323,6 +323,29 @@ def test_composer_stages_merges_and_commits_mocap_poses() -> None:
     assert backend.mocap_writes[-1][1].tolist() == [3]
 
 
+def test_mocap_target_validation_precedes_state_commit() -> None:
+    backend = _ComposerBackend(packed_reset_mocap=True)
+
+    def reject_body(_name):
+        raise KeyError("unknown mocap body")
+
+    backend.bind_mocap_pose = reject_body
+    transaction = PackedResetTransaction(backend)
+    with pytest.raises(KeyError, match="unknown mocap body"):
+        transaction.write_mocap_pose(
+            "missing", torch.tensor([0]), torch.tensor([[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]])
+        )
+    assert not backend.commits
+
+    with pytest.raises(NotImplementedError, match="mocap writer"):
+        transaction.write_mocap_pose_mask(
+            "palm",
+            torch.ones(4, dtype=torch.bool),
+            torch.tensor([[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]] * 4),
+        )
+    assert not backend.mask_commits
+
+
 def test_composer_promotes_only_committed_rows() -> None:
     backend = _ComposerBackend()
     transaction = PackedResetTransaction(backend)

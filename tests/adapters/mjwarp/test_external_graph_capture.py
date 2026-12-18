@@ -262,6 +262,51 @@ def test_external_graph_replays_geometry_and_multi_mocap_mask(tmp_path: Path) ->
     backend.close()
 
 
+def test_packed_mask_transaction_replays_on_one_external_graph(tmp_path: Path) -> None:
+    backend = _backend(tmp_path, "packed-mocap", model=MOCAP_MODEL)
+    transaction = backend.bind_packed_reset()
+    mask = torch.zeros(NUM_ENVS, dtype=torch.bool, device="cuda")
+    mask[[1, 5]] = True
+    views = backend.get_state_views(("qpos", "qvel"))
+    qpos = views["qpos"].clone()
+    qvel = views["qvel"].clone()
+    pose = torch.zeros((NUM_ENVS, 7), dtype=torch.float32, device="cuda")
+    pose[:, 3] = 1.0
+    pose[mask, :3] = torch.tensor([2.0, 3.0, 4.0], device="cuda")
+
+    # Eagerly warm the packed transaction and all backend workspaces.
+    transaction.write_mocap_pose_mask("marker_a", mask, pose)
+    transaction.commit_state_mask(mask, qpos, qvel)
+    transaction.write_mocap_pose_mask("marker_a", mask, pose)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        with backend.torch_graph_capture_scope() as capture:
+            transaction.commit_state_mask(mask, qpos, qvel)
+
+    graph.replay()
+    capture.replay_host_transitions()
+    backend.flush_mocap_tensor_scatter()
+    np.testing.assert_allclose(
+        backend._device_data.mocap_pos.numpy()[[1, 5], 0], [[2.0, 3.0, 4.0]] * 2
+    )
+
+    # Restage only public transaction inputs and replay the same graph again.
+    mask.copy_(
+        torch.tensor([True, False, True, False, False, False, True, False], device="cuda")
+    )
+    pose.zero_()
+    pose[:, 3] = 1.0
+    pose[mask, :3] = torch.tensor([8.0, 9.0, 10.0], device="cuda")
+    transaction.write_mocap_pose_mask("marker_a", mask, pose)
+    graph.replay()
+    capture.replay_host_transitions()
+    backend.flush_mocap_tensor_scatter()
+    np.testing.assert_allclose(
+        backend._device_data.mocap_pos.numpy()[[0, 2, 6], 0], [[8.0, 9.0, 10.0]] * 3
+    )
+    backend.close()
+
+
 def test_captured_step_and_mask_reset_match_eager(tmp_path: Path) -> None:
     eager = _backend(tmp_path, "eager")
     graphed = _backend(tmp_path, "graphed")
