@@ -22,6 +22,14 @@ MODEL = """<mujoco model='unisim-test-mjwarp-device-dr'>
   <actuator><position joint='slide' kp='1' kv='1' ctrlrange='-10 10'/></actuator>
 </mujoco>"""
 
+MOCAP_MODEL = """<mujoco model='unisim-test-mjwarp-device-mocap'>
+  <option timestep='0.01'/>
+  <worldbody>
+    <body name='marker_a' mocap='true' pos='0 0 0.4'><geom type='sphere' size='0.03'/></body>
+    <body name='marker_b' mocap='true' pos='1 0 0.4'><geom type='box' size='0.03 0.02 0.01'/></body>
+  </worldbody>
+</mujoco>"""
+
 COM_MODEL = """<mujoco model='unisim-test-mjwarp-device-dr-com'>
   <option timestep='0.01'/>
   <worldbody><body name='base'><joint name='slide' type='slide' axis='1 0 0'/>
@@ -296,7 +304,7 @@ def test_device_payload_accepts_negative_body_ipos(tmp_path: Path) -> None:
     backend.close()
 
 
-def test_device_geom_size_fallback_updates_selected_rows_and_derived_bounds(
+def test_device_geom_size_updates_selected_rows_and_derived_bounds(
     tmp_path: Path,
 ) -> None:
     backend = _make_backend(tmp_path)
@@ -320,18 +328,40 @@ def test_device_geom_size_fallback_updates_selected_rows_and_derived_bounds(
     np.testing.assert_allclose(backend._device_model.geom_aabb.numpy()[0, 0, 1], 0.1)
     np.testing.assert_array_equal(backend._device_model.geom_aabb.numpy()[1:], before_aabb[1:])
     np.testing.assert_array_equal(backend._device_model.body_mass.numpy()[0], [5.0, 2.0])
+    assert "geom_size" in backend._dr_mirror_stale
+    backend._require_fresh_dr_mirror("geom_size")
     np.testing.assert_allclose(backend._dr_geom_size[0], 0.1)
-    assert not backend._dr_mirror_stale
+    assert "geom_size" not in backend._dr_mirror_stale
     backend.close()
 
 
-def test_mask_geom_size_fallback_preserves_unselected_rows(tmp_path: Path) -> None:
+def test_device_geom_size_invalid_input_preserves_model(tmp_path: Path) -> None:
+    backend = _make_backend(tmp_path)
+    rows, qpos, qvel = _rows_qpos_qvel(backend, [0])
+    before_size = backend._device_model.geom_size.numpy().copy()
+    before_rbound = backend._device_model.geom_rbound.numpy().copy()
+    before_aabb = backend._device_model.geom_aabb.numpy().copy()
+    invalid = torch.full(
+        (1, int(backend._cpu_model.ngeom), 3), -1.0, dtype=torch.float32, device="cuda"
+    )
+    with pytest.raises(ValueError, match="geom_size"):
+        backend.set_state_tensor(
+            rows, qpos, qvel, TensorResetRandomizationPayload(geom_size=invalid)
+        )
+    np.testing.assert_array_equal(backend._device_model.geom_size.numpy(), before_size)
+    np.testing.assert_array_equal(backend._device_model.geom_rbound.numpy(), before_rbound)
+    np.testing.assert_array_equal(backend._device_model.geom_aabb.numpy(), before_aabb)
+    backend.close()
+
+
+def test_mask_geom_size_preserves_unselected_rows(tmp_path: Path) -> None:
     backend = _make_backend(tmp_path)
     mask = torch.tensor([False, True, True], dtype=torch.bool, device="cuda")
     qpos = backend.get_state_views(("qpos",))["qpos"].clone()
     qvel = backend.get_state_views(("qvel",))["qvel"].clone()
     before_size = backend._device_model.geom_size.numpy().copy()
     full_size = backend._model_torch_view("geom_size").clone()
+    full_size[0] = torch.nan
     full_size[1] = 0.1
     full_size[2] = 0.2
     backend.set_state_tensor_mask(
@@ -344,6 +374,43 @@ def test_mask_geom_size_fallback_preserves_unselected_rows(tmp_path: Path) -> No
     np.testing.assert_allclose(sizes[2], 0.2)
     np.testing.assert_allclose(backend._device_model.geom_rbound.numpy()[1], np.sqrt(0.03))
     np.testing.assert_allclose(backend._device_model.geom_rbound.numpy()[2], np.sqrt(0.12))
+    backend.close()
+
+
+def test_masked_mocap_writes_share_mask_and_preserve_inactive_rows(tmp_path: Path) -> None:
+    backend = _make_backend(tmp_path, MOCAP_MODEL, num_envs=4)
+    mask = torch.tensor([False, True, False, True], dtype=torch.bool, device="cuda")
+    pose_a = torch.zeros((4, 7), dtype=torch.float32, device="cuda")
+    pose_b = torch.zeros((4, 7), dtype=torch.float32, device="cuda")
+    pose_a[:, 3] = 1.0
+    pose_b[:, 3] = 1.0
+    pose_a[mask, :3] = torch.tensor([2.0, 3.0, 4.0], device="cuda")
+    pose_b[mask, :3] = torch.tensor([5.0, 6.0, 7.0], device="cuda")
+    backend.set_mocap_pose_tensors_mask(
+        {"marker_a": (mask, pose_a), "marker_b": (mask, pose_b)}
+    )
+    backend.flush_mocap_tensor_scatter()
+    actual = backend._device_data.mocap_pos.numpy()
+    np.testing.assert_allclose(actual[[1, 3], 0], [[2.0, 3.0, 4.0], [2.0, 3.0, 4.0]])
+    np.testing.assert_allclose(actual[[1, 3], 1], [[5.0, 6.0, 7.0], [5.0, 6.0, 7.0]])
+    np.testing.assert_allclose(actual[[0, 2], 0], [[0.0, 0.0, 0.4]] * 2)
+    np.testing.assert_allclose(actual[[0, 2], 1], [[1.0, 0.0, 0.4]] * 2)
+    backend.close()
+
+
+def test_masked_mocap_invalid_active_pose_does_not_scatter(tmp_path: Path) -> None:
+    backend = _make_backend(tmp_path, MOCAP_MODEL, num_envs=2)
+    mask = torch.ones(2, dtype=torch.bool, device="cuda")
+    pose = torch.zeros((2, 7), dtype=torch.float32, device="cuda")
+    pose[:, 3] = 1.0
+    backend.set_mocap_pose_tensors_mask({"marker_a": (mask, pose)})
+    backend.flush_mocap_tensor_scatter()
+    before = backend._device_data.mocap_pos.numpy().copy()
+    bad = pose.clone()
+    bad[0, 3] = 2.0
+    with pytest.raises(ValueError, match="unit wxyz"):
+        backend.set_mocap_pose_tensors_mask({"marker_a": (mask, bad)})
+    np.testing.assert_array_equal(backend._device_data.mocap_pos.numpy(), before)
     backend.close()
 
 

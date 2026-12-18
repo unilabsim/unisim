@@ -248,6 +248,7 @@ def test_mjwarp_projection_pins_the_sizes_of_rendered_simulated_geoms(tmp_path: 
         resized_pad = authored.copy()
         resized_pad[:, pad] *= 0.5
         _resize_geoms(backend, resized_pad)
+        backend._require_fresh_dr_mirror("geom_size")
         np.testing.assert_allclose(
             backend._dr_geom_size[:, pad], authored[:, pad] * 0.5, rtol=1e-6
         )

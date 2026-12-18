@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Changed MJWarp device-resident reset randomization so primitive `geom_size` updates derive `geom_rbound`/`geom_aabb` on the declared Torch device without a host fallback, while unsupported and render-pinned geometry remains fail-closed. Added fixed-width multi-body mocap writes that reuse the packed commit mask, preserve inactive rows, and are safe to replay through an external CUDA graph.
+
 ## 2.11.1 - 2026-12-15
 
 - Added MJWarp tensor reset support for complete model-file MJCF scenes with mocap bodies. Selected and fixed-width mask resets restore selected mocap defaults, packed transactions can combine robot state, multiple mocap poses, and per-environment primitive `geom_size`, and the adapter derives authoritative `geom_rbound`/`geom_aabb` bounds. Invalid state or geometry requests fail closed before model/state mutation; entity-assets composition remains a follow-up.

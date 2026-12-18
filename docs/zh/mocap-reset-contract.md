@@ -13,7 +13,7 @@
 
 适配器应用姿态写入，前推物理以刷新派生状态，并在返回前刷新传感器与状态缓存。广义位置、速度以及未选中的 mocap 姿态被保留。消费者不得保留原生 model/data 句柄，也不得在 reset 或 step 代码中解析名称。未知名称、非 mocap body、非法形状、dtype 或 ID、非有限值，以及非单位四元数都会显式失败。其他后端的默认实现在绑定时抛出 `NotImplementedError`；不能从类名或私有方法推断能力。
 
-`set_state_tensor` 保留局部重置语义：被选中的环境将 mocap 姿态重置为模型默认值。同时修改广义状态与 mocap 姿态的消费者使用共享的 `PackedResetTransaction`：一次提交广义状态/模型字段，然后应用所有 staged mocap 姿态，并只执行一次派生状态前推。`commit_mocap_poses()` 仍是只修改 mocap 且保留广义状态的边界。这些操作在事务内由后端排序和拥有；环境 owner 仍负责组合请求与预校验。既有绑定在重置和步进后保持有效。
+`set_state_tensor` 保留局部重置语义：被选中的环境将 mocap 姿态重置为模型默认值。同时修改广义状态与 mocap 姿态的消费者使用共享的 `PackedResetTransaction`：一次提交广义状态/模型字段，然后应用所有 staged mocap 姿态，并只执行一次派生状态前推。`write_mocap_pose_mask(body_name, reset_mask, poses)` 为 mask commit 暂存固定宽度候选姿态；多个 body 共享同一个 mask，未激活行保持不变，激活行的非法姿态会在 state commit 前失败。`commit_mocap_poses()` 仍是只修改 mocap 且保留广义状态的边界。这些操作在事务内由后端排序和拥有；环境 owner 仍负责组合请求与预校验。既有绑定在重置和步进后保持有效。
 
 ## 重置随机化表
 

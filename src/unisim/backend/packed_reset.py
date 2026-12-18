@@ -106,6 +106,7 @@ class PackedResetTransaction:
                 raise ValueError(f"packed reset {term} target mask must be one-dimensional bool")
             self._target_masks[term] = torch.as_tensor(mask_array, device=self.device)
         self._mocap_staged: dict[str, tuple[Any, Any]] = {}
+        self._mocap_mask_staged: dict[str, tuple[Any, Any]] = {}
         # Device column selections keyed by their host spelling: re-uploading
         # a host list every reset is a pageable H2D copy, which a CUDA graph
         # capture rejects.
@@ -158,6 +159,23 @@ class PackedResetTransaction:
         slots = self.take_verdict()
         if slots:
             raise ValueError("packed reset deferred validation failed for: " + ", ".join(slots))
+
+    def _raise_mocap_verdicts(self) -> None:
+        """Reject invalid mocap staging before a state commit without consuming other verdicts."""
+        indices = tuple(
+            _PACKED_RESET_SLOT_INDEX[name]
+            for name in ("mocap_poses", "mocap_quaternion_norm")
+        )
+        flags = self._verdict_slots.detach().to(device="cpu").tolist()
+        failed = tuple(
+            name
+            for name, index in zip(("mocap_poses", "mocap_quaternion_norm"), indices)
+            if flags[index]
+        )
+        if failed:
+            for index in indices:
+                self._verdict_slots[index] = False
+            raise ValueError("packed reset deferred validation failed for: " + ", ".join(failed))
 
     def _capturing(self) -> bool:
         return getattr(self.backend, "_external_capture", None) is not None
@@ -274,6 +292,7 @@ class PackedResetTransaction:
         if field is None:
             self._staged.clear()
             self._mocap_staged.clear()
+            self._mocap_mask_staged.clear()
             return
         self._validate_field(field)
         self._staged.pop(field, None)
@@ -442,6 +461,8 @@ class PackedResetTransaction:
         baselines are promoted only for the committed rows.
         """
         rows = self._validate_rows(rows)
+        if self._mocap_mask_staged:
+            raise ValueError("masked mocap writes require commit_state_mask")
         started = time.perf_counter()
         finals = {field: self._staged_final(field) for field in self._staged}
         payload = self._reset_payload(
@@ -451,6 +472,8 @@ class PackedResetTransaction:
             }
         )
         compose_ms = (time.perf_counter() - started) * 1000.0
+        if not self._capturing() and (self._mocap_staged or self._mocap_mask_staged):
+            self._raise_mocap_verdicts()
         commit_started = time.perf_counter()
         result = self.backend.set_state_tensor(rows, qpos, qvel, payload)
         self._apply_mocap_poses()
@@ -472,6 +495,9 @@ class PackedResetTransaction:
     def commit_state_mask(self, reset_mask: Any, qpos: Any, qvel: Any) -> dict:
         """Commit full-width state plus staged writes selected by a bool mask."""
         mask = self._validate_state_mask(reset_mask)
+        for staged_mask, _poses in self._mocap_mask_staged.values():
+            if staged_mask.data_ptr() != mask.data_ptr():
+                raise ValueError("masked mocap writes must use the commit reset mask")
         started = time.perf_counter()
         finals = {field: self._staged_final(field) for field in self._staged}
         payload = self._reset_payload(
@@ -483,9 +509,12 @@ class PackedResetTransaction:
             }
         )
         compose_ms = (time.perf_counter() - started) * 1000.0
+        if not self._capturing() and (self._mocap_staged or self._mocap_mask_staged):
+            self._raise_mocap_verdicts()
         commit_started = time.perf_counter()
         result = self.backend.set_state_tensor_mask(mask, qpos, qvel, payload, full_refresh=False)
         self._apply_mocap_poses()
+        self._apply_mocap_pose_masks(mask)
         commit_ms = (time.perf_counter() - commit_started) * 1000.0
         for field, staged_final in finals.items():
             baseline = self.baseline(field)
@@ -526,8 +555,43 @@ class PackedResetTransaction:
             self._torch.cat((previous_poses[keep], poses)),
         )
 
+    def write_mocap_pose_mask(self, body_name: str, reset_mask: Any, poses: Any) -> None:
+        """Stage a full-width candidate pose selected by the transaction mask."""
+        capabilities = self.backend.get_tensor_capabilities()
+        if not capabilities.packed_reset_mocap:
+            raise NotImplementedError(
+                f"{self.backend.backend_type} does not support packed reset mocap writes"
+            )
+        if not isinstance(body_name, str) or not body_name:
+            raise TypeError("packed reset mocap body_name must be a non-empty string")
+        mask = self._validate_state_mask(reset_mask)
+        if not isinstance(poses, self._torch.Tensor):
+            raise TypeError("packed reset mocap poses must be a torch.Tensor")
+        if poses.dtype != self._torch.float32 or not poses.is_contiguous():
+            raise TypeError("packed reset mocap poses must be contiguous float32")
+        expected = (int(self.backend.num_envs), 7)
+        if tuple(poses.shape) != expected:
+            raise ValueError(f"packed reset mocap poses must have shape {expected}")
+        if poses.device != self.device:
+            raise ValueError(f"packed reset mocap poses must live on {self.device}")
+        active = mask[:, None]
+        self._record_violation(
+            "mocap_poses",
+            (active & ~self._torch.isfinite(poses)).any(),
+            "packed reset mocap poses must be finite",
+        )
+        norms = self._torch.linalg.vector_norm(poses[:, 3:], dim=1)
+        self._record_violation(
+            "mocap_quaternion_norm",
+            (mask & ((norms - 1.0).abs() > 1e-6 + 1e-5)).any(),
+            "packed reset mocap poses require unit wxyz quaternions",
+        )
+        self._mocap_mask_staged[body_name] = (mask, poses)
+
     def commit_mocap_poses(self) -> dict:
         """Commit only staged mocap poses without a generalized-state reset."""
+        if self._mocap_mask_staged:
+            raise ValueError("masked mocap writes require commit_state_mask")
         started = time.perf_counter()
         self._apply_mocap_poses()
         elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -540,13 +604,36 @@ class PackedResetTransaction:
         }
 
     def _apply_mocap_poses(self) -> None:
-        for body_name in sorted(self._mocap_staged):
-            rows, poses = self._mocap_staged[body_name]
-            self.backend.set_mocap_pose_tensor(body_name, rows, poses)
+        if not self._mocap_staged:
+            return
+        writes = {
+            body_name: (rows, poses)
+            for body_name, (rows, poses) in sorted(self._mocap_staged.items())
+        }
+        batch_writer = getattr(self.backend, "set_mocap_pose_tensors", None)
+        if batch_writer is None:
+            for body_name, (rows, poses) in writes.items():
+                self.backend.set_mocap_pose_tensor(body_name, rows, poses)
+        else:
+            batch_writer(writes)
         flush = getattr(self.backend, "flush_mocap_tensor_scatter", None)
         if flush is not None:
             flush()
         self._mocap_staged.clear()
+
+    def _apply_mocap_pose_masks(self, reset_mask: Any) -> None:
+        if not self._mocap_mask_staged:
+            return
+        writes: dict[str, tuple[Any, Any]] = {}
+        for body_name, (staged_mask, poses) in sorted(self._mocap_mask_staged.items()):
+            if staged_mask.data_ptr() != reset_mask.data_ptr():
+                raise ValueError("masked mocap writes must use the commit reset mask")
+            writes[body_name] = (reset_mask, poses)
+        self.backend.set_mocap_pose_tensors_mask(writes)
+        flush = getattr(self.backend, "flush_mocap_tensor_scatter", None)
+        if flush is not None:
+            flush()
+        self._mocap_mask_staged.clear()
 
     def _validate_field(self, field: str) -> None:
         _validate_reset_term(field)

@@ -32,6 +32,14 @@ MODEL = """<mujoco model='unisim-test-mjwarp-capture'>
   <actuator><motor joint='slide' ctrlrange='-10 10'/></actuator>
 </mujoco>"""
 
+MOCAP_MODEL = """<mujoco model='unisim-test-mjwarp-capture-mocap'>
+  <option timestep='0.01'/>
+  <worldbody>
+    <body name='marker_a' mocap='true' pos='0 0 0.4'><geom type='sphere' size='0.03'/></body>
+    <body name='marker_b' mocap='true' pos='1 0 0.4'><geom type='box' size='0.03 0.02 0.01'/></body>
+  </worldbody>
+</mujoco>"""
+
 NUM_ENVS = 8
 
 
@@ -138,7 +146,7 @@ def test_external_capture_capability_requires_cuda_mask_reset_and_stepping() -> 
 # --------------------------------------------------------------------------- #
 
 
-def _backend(tmp_path: Path, name: str, **options: object):
+def _backend(tmp_path: Path, name: str, *, model: str = MODEL, **options: object):
     pytest.importorskip("mujoco_warp")
     warp = pytest.importorskip("warp")
     from unisim import MjwarpBackend
@@ -148,7 +156,7 @@ def _backend(tmp_path: Path, name: str, **options: object):
     if not torch.cuda.is_available() or not bool(warp.get_device().is_cuda):
         pytest.skip("mjwarp capture tests require CUDA")
     path = tmp_path / f"{name}.xml"
-    path.write_text(MODEL)
+    path.write_text(model)
     return MjwarpBackend(
         SceneCfg(model_file=str(path)), num_envs=NUM_ENVS, sim_dt=0.01, **options
     )
@@ -188,6 +196,70 @@ def _capture_cycle(backend, inputs: _Inputs):
 def _state(backend) -> dict[str, torch.Tensor]:
     views = backend.get_state_views(("qpos", "qvel", "time"))
     return {name: value.clone() for name, value in views.items()}
+
+
+def test_external_graph_replays_geometry_and_multi_mocap_mask(tmp_path: Path) -> None:
+    from unisim.dr.types import TensorResetRandomizationPayload
+
+    backend = _backend(tmp_path, "geometry-mocap", model=MOCAP_MODEL)
+    mask = torch.zeros(NUM_ENVS, dtype=torch.bool, device="cuda")
+    mask[[1, 5]] = True
+    views = backend.get_state_views(("qpos", "qvel"))
+    qpos = views["qpos"].clone()
+    qvel = views["qvel"].clone()
+    geom = backend._model_torch_view("geom_size").clone()
+    geom[mask, 0] = torch.tensor([0.04, 0.0, 0.0], device="cuda")
+    geom[mask, 1] = torch.tensor([0.04, 0.03, 0.02], device="cuda")
+    pose_a = torch.zeros((NUM_ENVS, 7), dtype=torch.float32, device="cuda")
+    pose_b = torch.zeros_like(pose_a)
+    pose_a[:, 3] = 1.0
+    pose_b[:, 3] = 1.0
+    pose_a[mask, :3] = torch.tensor([2.0, 3.0, 4.0], device="cuda")
+    pose_b[mask, :3] = torch.tensor([5.0, 6.0, 7.0], device="cuda")
+    payload = TensorResetRandomizationPayload(geom_size=geom)
+
+    # Warm every fixed-address workspace before entering the external capture.
+    backend.set_state_tensor_mask(mask, qpos, qvel, payload)
+    backend.set_mocap_pose_tensors_mask(
+        {"marker_a": (mask, pose_a), "marker_b": (mask, pose_b)}
+    )
+    backend.flush_mocap_tensor_scatter()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        with backend.torch_graph_capture_scope():
+            backend.set_state_tensor_mask(mask, qpos, qvel, payload)
+            backend.set_mocap_pose_tensors_mask(
+                {"marker_a": (mask, pose_a), "marker_b": (mask, pose_b)}
+            )
+    graph.replay()
+    backend.flush_mocap_tensor_scatter()
+    np.testing.assert_allclose(backend._device_model.geom_size.numpy()[[1, 5], 0, 0], 0.04)
+    np.testing.assert_allclose(
+        backend._device_data.mocap_pos.numpy()[[1, 5], 0], [[2.0, 3.0, 4.0]] * 2
+    )
+    np.testing.assert_allclose(
+        backend._device_data.mocap_pos.numpy()[[1, 5], 1], [[5.0, 6.0, 7.0]] * 2
+    )
+
+    # Reuse the same graph with a different fixed-width mask and payloads.
+    mask.copy_(
+        torch.tensor([True, False, True, False, False, False, True, False], device="cuda")
+    )
+    geom.copy_(backend._model_torch_view("geom_size"))
+    geom[mask, 0] = torch.tensor([0.06, 0.0, 0.0], device="cuda")
+    pose_a.zero_()
+    pose_b.zero_()
+    pose_a[:, 3] = 1.0
+    pose_b[:, 3] = 1.0
+    pose_a[mask, :3] = torch.tensor([8.0, 9.0, 10.0], device="cuda")
+    pose_b[mask, :3] = torch.tensor([11.0, 12.0, 13.0], device="cuda")
+    graph.replay()
+    backend.flush_mocap_tensor_scatter()
+    np.testing.assert_allclose(backend._device_model.geom_size.numpy()[[0, 2, 6], 0, 0], 0.06)
+    np.testing.assert_allclose(
+        backend._device_data.mocap_pos.numpy()[[0, 2, 6], 0], [[8.0, 9.0, 10.0]] * 3
+    )
+    backend.close()
 
 
 def test_captured_step_and_mask_reset_match_eager(tmp_path: Path) -> None:

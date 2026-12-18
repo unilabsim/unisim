@@ -77,7 +77,6 @@ from unisim.capabilities.inspection import (
 )
 from unisim.dr._host import interval_payload_to_host, reset_payload_to_host_dict
 from unisim.dr.types import (
-    ACTUATOR_GAIN_MASK_FIELDS,
     INTERVAL_TERM_BODY_ANGULAR_VELOCITY_DELTA,
     INTERVAL_TERM_BODY_FORCE,
     INTERVAL_TERM_BODY_LINEAR_VELOCITY_DELTA,
@@ -688,6 +687,12 @@ class MjwarpBackend(RenderProjection, SimBackend):
         # Data-field views above) plus the set of host mirrors a device-side
         # scatter has left stale.
         self._model_torch_views: dict[str, Any] = {}
+        # Workspaces are keyed only by device and body layout, never by the
+        # number of selected rows, so repeated resets cannot grow allocations.
+        self._mocap_mask_cache: dict[tuple[Any, tuple[int, ...]], tuple[Any, Any, Any]] = {}
+        self._mocap_batch_cache: dict[tuple[Any, tuple[int, ...]], tuple[Any, Any]] = {}
+        self._geom_bounds_torch_cache: dict[Any, tuple[Any, Any, Any, Any, Any, Any]] = {}
+        self._geom_pinned_torch_cache: dict[Any, tuple[Any, Any]] = {}
         self._dr_mirror_stale: set[str] = set()
 
         self._mujoco = deps.mujoco
@@ -831,6 +836,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             self._refresh_fixed_variant_static_frames()
         self._bind_dr_host_mirrors()
         self._geom_bounds = PrimitiveGeomBounds(self._cpu_model.geom_type, deps.mujoco.mjtGeom)
+        self._geom_bounds_torch_metadata(self._torch_view(self._device_data.qpos).device)
         mocap_bodies = np.flatnonzero(self._cpu_model.body_mocapid >= 0)
         mocap_bodies = mocap_bodies[np.argsort(self._cpu_model.body_mocapid[mocap_bodies])]
         self._nmocap = len(mocap_bodies)
@@ -1251,7 +1257,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
     def get_entity_state(self, entity: str) -> Mapping[str, np.ndarray]:
         # State and mocap mirrors have independent freshness flags; this public
         # host read must service either one before exposing entity roots.
-        self._sync_host_cache()
+        sync_host_cache = getattr(self, "_sync_host_cache", None)
+        if sync_host_cache is not None:
+            sync_host_cache()
         layout = self.get_scene_layout()
         item = layout.get_entity(entity)
         if item.root_mode == "floating":
@@ -1507,6 +1515,10 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._body_pair_contact_scratch_ids = None
         self._body_pair_contact_scratch_force = None
         self._body_pair_contact_index = None
+        self._mocap_mask_cache.clear()
+        self._mocap_batch_cache.clear()
+        self._geom_bounds_torch_cache.clear()
+        self._geom_pinned_torch_cache.clear()
         self.cleanup_scene_assets()
 
     # ------------------------------------------------------------------ #
@@ -2458,6 +2470,12 @@ class MjwarpBackend(RenderProjection, SimBackend):
             return f"mjwarp tensor {name} requires unit wxyz quaternions"
         if rule == "actuator_targets":
             return f"mjwarp tensor {name} explicitly selects an incompatible actuator"
+        if rule == "masked_mocap":
+            return "mjwarp tensor mocap poses require finite values and unit wxyz quaternions"
+        if rule == "geometry":
+            return "mjwarp geom_size contains invalid or unsupported primitive dimensions"
+        if rule == "render_pinned":
+            return f"the projected render scene pins the size of {name}; resizing it is unsupported"
         raise ValueError(f"unknown mjwarp tensor value rule {rule!r}")
 
     def _validate_torch_fused(self, entries: list[tuple[str, str, Any, Any]]) -> None:
@@ -2492,7 +2510,10 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 continue
             if rule not in ("finite", "rows") and not bool(torch.isfinite(value).all()):
                 raise ValueError(f"mjwarp tensor {name} must contain finite values")
-            raise ValueError(self._torch_rule_error(name, rule))
+            message = self._torch_rule_error(name, rule)
+            if rule == "render_pinned":
+                raise NotImplementedError(message)
+            raise ValueError(message)
         raise ValueError("mjwarp tensor validation failed")
 
     def _release_cuda_graphs(self) -> None:
@@ -4355,6 +4376,237 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._mocap_mirror_stale = bool(self._nmocap)
         self._host_cache_stale = True
 
+    def set_mocap_pose_tensors(self, writes: Mapping[str, tuple[Any, Any]]) -> None:
+        """Scatter selected-row mocap writes with one batch path for shared rows."""
+        import torch
+
+        if not writes:
+            return
+        prepared: list[tuple[str, int, Any, Any]] = []
+        for body_name, (env_indices, poses) in writes.items():
+            self._require_mocap_body(body_name)
+            if not isinstance(env_indices, torch.Tensor) or not isinstance(poses, torch.Tensor):
+                raise TypeError("MJWarp tensor mocap rows and poses must be torch.Tensor values")
+            rows = self._validate_torch_operand(
+                f"mocap[{body_name}] env_indices",
+                env_indices,
+                shape=(int(env_indices.shape[0]),),
+                dtype_name="torch.int64",
+                check_finite=False,
+            )
+            values = self._validate_torch_operand(
+                f"mocap[{body_name}] poses", poses, shape=(rows.shape[0], 7), check_finite=False
+            )
+            prepared.append((body_name, self._mocap_id_of(body_name), rows, values))
+        first_rows = prepared[0][2]
+        shared_rows = all(
+            rows.data_ptr() == first_rows.data_ptr()
+            and rows.shape == first_rows.shape
+            and rows.device == first_rows.device
+            for _name, _mocap_id, rows, _values in prepared[1:]
+        )
+        device = first_rows.device
+        with self._torch_execution_context(device):
+            if shared_rows:
+                mocap_ids = tuple(item[1] for item in prepared)
+                key = (device, mocap_ids)
+                cached = self._mocap_batch_cache.get(key)
+                if cached is None:
+                    if self._external_capture is not None:
+                        raise GraphCaptureError(
+                            "batch mocap workspace must be warmed before CUDA graph capture"
+                        )
+                    cached = (
+                        torch.empty(
+                            (self._num_envs, len(prepared), 7),
+                            dtype=torch.float32,
+                            device=device,
+                        ),
+                        torch.as_tensor(mocap_ids, dtype=torch.int64, device=device),
+                    )
+                    self._mocap_batch_cache[key] = cached
+                pose_batch, body_ids = cached
+                rows = first_rows
+                active_batch = pose_batch[: rows.shape[0]]
+                torch.stack([item[3] for item in prepared], dim=1, out=active_batch)
+                checks: list[tuple[str, str, Any, Any]] = []
+                if rows.numel():
+                    checks.append(("mocap env_indices", "rows", rows, self._torch_rows_flag(rows)))
+                checks.append(
+                    (
+                        "mocap poses",
+                        "finite",
+                        active_batch,
+                        self._torch_value_flag("finite", active_batch),
+                    )
+                )
+                checks.append(
+                    (
+                        "mocap poses",
+                        "mocap_unit_quat",
+                        active_batch[:, :, 3:],
+                        self._torch_value_flag("mocap_unit_quat", active_batch[:, :, 3:]),
+                    )
+                )
+                self._validate_torch_fused(checks)
+                if self._tensor_validation_deferred and self._external_capture is None:
+                    self.flush_tensor_validation()
+                position = self._torch_view(self._device_data.mocap_pos)
+                quaternion = self._torch_view(self._device_data.mocap_quat)
+                write_rows = (
+                    rows.clamp(0, self._num_envs - 1)
+                    if self._tensor_validation_deferred and rows.numel()
+                    else rows
+                )
+                existing = torch.cat(
+                    (
+                        position[write_rows[:, None], body_ids[None, :]],
+                        quaternion[write_rows[:, None], body_ids[None, :]],
+                    ),
+                    dim=2,
+                )
+                pose_valid = torch.isfinite(active_batch).all(dim=2) & (
+                    (torch.linalg.vector_norm(active_batch[:, :, 3:], dim=2) - 1.0).abs()
+                    <= 1e-6 + 1e-5
+                )
+                safe_pose = torch.where(pose_valid[:, :, None], active_batch, existing)
+                position[write_rows[:, None], body_ids[None, :]] = safe_pose[:, :, :3]
+                quaternion[write_rows[:, None], body_ids[None, :]] = safe_pose[:, :, 3:]
+            else:
+                checks = []
+                for body_name, _mocap_id, rows, values in prepared:
+                    if rows.numel():
+                        checks.append(
+                            (
+                                f"mocap[{body_name}] env_indices",
+                                "rows",
+                                rows,
+                                self._torch_rows_flag(rows),
+                            )
+                        )
+                    checks.append(
+                        (
+                            f"mocap[{body_name}] poses",
+                            "finite",
+                            values,
+                            self._torch_value_flag("finite", values),
+                        )
+                    )
+                    checks.append(
+                        (
+                            f"mocap[{body_name}] poses",
+                            "mocap_unit_quat",
+                            values[:, 3:],
+                            self._torch_value_flag("mocap_unit_quat", values[:, 3:]),
+                        )
+                    )
+                self._validate_torch_fused(checks)
+                if self._tensor_validation_deferred and self._external_capture is None:
+                    self.flush_tensor_validation()
+                position = self._torch_view(self._device_data.mocap_pos)
+                quaternion = self._torch_view(self._device_data.mocap_quat)
+                for _body_name, mocap_id, rows, values in prepared:
+                    write_rows = (
+                        rows.clamp(0, self._num_envs - 1)
+                        if self._tensor_validation_deferred and rows.numel()
+                        else rows
+                    )
+                    existing = torch.cat(
+                        (position[write_rows, mocap_id], quaternion[write_rows, mocap_id]), dim=1
+                    )
+                    pose_valid = torch.isfinite(values).all(dim=1) & (
+                        (torch.linalg.vector_norm(values[:, 3:], dim=1) - 1.0).abs()
+                        <= 1e-6 + 1e-5
+                    )
+                    safe_pose = torch.where(pose_valid[:, None], values, existing)
+                    position[write_rows, mocap_id] = safe_pose[:, :3]
+                    quaternion[write_rows, mocap_id] = safe_pose[:, 3:]
+        self._mocap_tensor_pending = True
+        self._mocap_mirror_stale = bool(self._nmocap)
+        self._host_cache_stale = True
+
+    def set_mocap_pose_tensors_mask(self, writes: Mapping[str, tuple[Any, Any]]) -> None:
+        """Scatter active rows of fixed-width poses with two fused Warp kernels."""
+        import torch
+
+        from .reset_geometry import scatter_masked_mocap, validate_masked_mocap
+
+        if not writes:
+            return
+        prepared: list[tuple[str, int, Any]] = []
+        shared_mask: Any | None = None
+        for body_name, (reset_mask, poses) in writes.items():
+            self._require_mocap_body(body_name)
+            mask = self._validate_torch_operand(
+                f"mocap[{body_name}] reset_mask",
+                reset_mask,
+                shape=(self._num_envs,),
+                dtype_name="torch.bool",
+                check_finite=False,
+            )
+            values = self._validate_torch_operand(
+                f"mocap[{body_name}] poses",
+                poses,
+                shape=(self._num_envs, 7),
+                check_finite=False,
+            )
+            if not mask.is_contiguous():
+                raise ValueError(f"mocap[{body_name}] reset_mask must be contiguous")
+            if shared_mask is None:
+                shared_mask = mask
+            elif mask.data_ptr() != shared_mask.data_ptr():
+                raise ValueError("fixed-width masked mocap writes must share one reset mask")
+            prepared.append((body_name, self._mocap_id_of(body_name), values))
+        assert shared_mask is not None
+        device = shared_mask.device
+        body_ids_tuple = tuple(item[1] for item in prepared)
+        key = (device, body_ids_tuple)
+        cached = self._mocap_mask_cache.get(key)
+        if cached is None:
+            if self._external_capture is not None:
+                raise GraphCaptureError(
+                    "masked mocap workspace must be warmed before CUDA graph capture"
+                )
+            cached = (
+                torch.empty((self._num_envs, len(prepared), 7), dtype=torch.float32, device=device),
+                torch.as_tensor(body_ids_tuple, dtype=torch.int32, device=device),
+                torch.zeros((self._num_envs,), dtype=torch.int32, device=device),
+            )
+            self._mocap_mask_cache[key] = cached
+        pose_batch, body_ids, invalid = cached
+        with self._torch_execution_context(device):
+            torch.stack([item[2] for item in prepared], dim=1, out=pose_batch)
+            invalid.zero_()
+            self._warp.launch(
+                validate_masked_mocap,
+                dim=(self._num_envs, len(prepared)),
+                inputs=[
+                    self._warp.from_torch(pose_batch),
+                    self._warp.from_torch(shared_mask),
+                    self._warp.from_torch(invalid),
+                ],
+                device=self._device_data.qpos.device,
+            )
+            self._validate_torch_fused(
+                [("mocap poses", "masked_mocap", invalid, (invalid == 0).all())]
+            )
+            self._warp.launch(
+                scatter_masked_mocap,
+                dim=(self._num_envs, len(prepared)),
+                inputs=[
+                    self._warp.from_torch(pose_batch),
+                    self._warp.from_torch(shared_mask),
+                    self._warp.from_torch(body_ids),
+                    self._warp.from_torch(invalid),
+                    self._device_data.mocap_pos,
+                    self._device_data.mocap_quat,
+                ],
+                device=self._device_data.qpos.device,
+            )
+        self._mocap_tensor_pending = True
+        self._mocap_mirror_stale = bool(self._nmocap)
+        self._host_cache_stale = True
+
     def flush_mocap_tensor_scatter(self) -> None:
         """Publish all staged tensor mocap writes with one forward replay."""
         if not getattr(self, "_mocap_tensor_pending", False):
@@ -5457,7 +5709,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         host_updates: ModelUpdates | None = None
         if randomization is not None and not randomization.is_empty():
             plane = _reset_payload_plane_device(randomization)
-            if plane.type == "cpu" or randomization.geom_size is not None:
+            if plane.type == "cpu":
                 if self._external_capture is not None:
                     raise GraphCaptureError(
                         "mjwarp host-plane reset randomization cannot be graph captured"
@@ -5630,12 +5882,10 @@ class MjwarpBackend(RenderProjection, SimBackend):
         device_randomization = (
             randomization is not None
             and not randomization.is_empty()
-            and randomization.geom_size is None
             and _reset_payload_plane_device(randomization).type != "cpu"
         )
         if not device_randomization:
             self._validate_torch_fused(validation)
-        host_updates: ModelUpdates | None = None
         if randomization is not None and not randomization.is_empty():
             plane = _reset_payload_plane_device(randomization)
             if plane.type == "cpu":
@@ -5648,31 +5898,16 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 device=mask_tensor.device,
                 allow_actuator_gain_masks=True,
             )
-            if randomization.geom_size is not None:
-                if self._external_capture is not None:
-                    raise GraphCaptureError(
-                        "mjwarp geom_size mask reset randomization uses a host fallback "
-                        "and cannot be graph captured"
-                    )
-                if self._tensor_validation_deferred:
-                    self.flush_tensor_validation()
-                _, host_updates = self._prepare_masked_geom_size_host_updates(
-                    mask_tensor, randomization
-                )
-
         model_update_ms = 0.0
         with self._torch_execution_context(mask_tensor.device):
             if randomization is not None and not randomization.is_empty():
                 t0 = time.perf_counter()
-                if host_updates is not None:
-                    self._apply_model_updates(host_updates)
-                else:
-                    self._apply_tensor_reset_randomization(
-                        None,
-                        randomization,
-                        validation,
-                        reset_mask=mask_tensor,
-                    )
+                self._apply_tensor_reset_randomization(
+                    None,
+                    randomization,
+                    validation,
+                    reset_mask=mask_tensor,
+                )
                 model_update_ms = (time.perf_counter() - t0) * 1000.0
             self._randomize_floating_root_servos_device(reset_mask=mask_tensor)
 
@@ -5949,6 +6184,51 @@ class MjwarpBackend(RenderProjection, SimBackend):
         position, velocity = cached
         return position | velocity, position, velocity
 
+    def _geom_bounds_torch_metadata(self, device: Any) -> tuple[Any, Any, Any, Any, Any, Any]:
+        """Return immutable primitive-bound metadata on the model device."""
+        import torch
+
+        cached = self._geom_bounds_torch_cache.get(device)
+        if cached is not None:
+            return cached
+        count = int(self._cpu_model.ngeom)
+        supported = np.zeros(count, dtype=np.bool_)
+        supported[self._geom_bounds.supported_ids] = True
+        capsules = np.zeros(count, dtype=np.bool_)
+        capsules[self._geom_bounds.capsule_ids] = True
+        ellipsoids = np.zeros(count, dtype=np.bool_)
+        ellipsoids[self._geom_bounds.ellipsoid_ids] = True
+        cached = (
+            torch.as_tensor(self._geom_bounds.halfsize_map, dtype=torch.float32, device=device),
+            torch.as_tensor(self._geom_bounds.radius_axes, dtype=torch.float32, device=device),
+            torch.as_tensor(self._geom_bounds.required_positive, dtype=torch.bool, device=device),
+            torch.as_tensor(supported, dtype=torch.bool, device=device),
+            torch.as_tensor(capsules, dtype=torch.bool, device=device),
+            torch.as_tensor(ellipsoids, dtype=torch.bool, device=device),
+        )
+        self._geom_bounds_torch_cache[device] = cached
+        return cached
+
+    def _geom_pinned_torch_metadata(self, device: Any) -> tuple[Any, Any]:
+        """Return the cold-path render-pinned geometry mask and authored sizes."""
+        import torch
+
+        cached = self._geom_pinned_torch_cache.get(device)
+        if cached is not None:
+            return cached
+        count = int(self._cpu_model.ngeom)
+        pinned = np.zeros(count, dtype=np.bool_)
+        sizes = np.zeros((count, 3), dtype=np.float32)
+        for _name, geom_id, size in self._render_pinned_sizes or ():
+            pinned[geom_id] = True
+            sizes[geom_id] = np.asarray(size, dtype=np.float32)
+        cached = (
+            torch.as_tensor(pinned, dtype=torch.bool, device=device),
+            torch.as_tensor(sizes, dtype=torch.float32, device=device),
+        )
+        self._geom_pinned_torch_cache[device] = cached
+        return cached
+
     def _model_torch_view(self, name: str) -> Any:
         """Return a cached live Torch view of one per-world DR Model field."""
         view = self._model_torch_views.get(name)
@@ -5998,6 +6278,83 @@ class MjwarpBackend(RenderProjection, SimBackend):
             cache[key] = column
         return column
 
+    def _apply_tensor_geom_size(
+        self,
+        rows: Any | None,
+        payload: TensorResetRandomizationPayload,
+        validation: list[tuple[str, str, Any, Any]],
+        reset_mask: Any | None = None,
+    ) -> tuple[Any, Any, Any]:
+        """Validate and stage primitive geometry fields entirely on the device."""
+        import torch
+
+        values = payload.geom_size
+        assert values is not None
+        batch = self._num_envs if rows is None else int(rows.shape[0])
+        values = self._validate_torch_operand(
+            "geom_size", values, shape=(batch, int(self._cpu_model.ngeom), 3), check_finite=False
+        )
+        current_size = self._model_torch_view("geom_size")
+        current_rbound = self._model_torch_view("geom_rbound")
+        current_aabb = self._model_torch_view("geom_aabb")
+        if rows is not None:
+            current_size = current_size.index_select(0, rows)
+            current_rbound = current_rbound.index_select(0, rows)
+            current_aabb = current_aabb.index_select(0, rows)
+        halfsize_map, radius_axes, required_positive, supported, capsules, ellipsoids = (
+            self._geom_bounds_torch_metadata(values.device)
+        )
+        valid = torch.isfinite(values).all(dim=-1) & (values >= 0).all(dim=-1)
+        valid = valid & (~required_positive | (values > 0)).all(dim=-1)
+        valid = valid & ((values == current_size) | supported.reshape(1, -1, 1)).all(dim=-1)
+        pinned, pinned_sizes = self._geom_pinned_torch_metadata(values.device)
+        pinned_ok = torch.isclose(
+            values,
+            pinned_sizes.reshape(1, -1, 3),
+            rtol=1e-5,
+            atol=1e-6,
+        ).all(dim=-1)
+        pinned_invalid = pinned.reshape(1, -1) & ~pinned_ok
+        radius_vector = values * radius_axes.reshape(1, -1, 3)
+        radius = torch.linalg.vector_norm(radius_vector, dim=-1)
+        radius = torch.where(capsules.reshape(1, -1), radius_vector.sum(dim=-1), radius)
+        radius = torch.where(ellipsoids.reshape(1, -1), values.max(dim=-1).values, radius)
+        halves = torch.einsum("gaj,rgj->rga", halfsize_map, values)
+        valid = valid & torch.isfinite(radius) & torch.isfinite(halves).all(dim=-1)
+        geometry_valid = valid
+        active = torch.ones((batch,), dtype=torch.bool, device=values.device)
+        if reset_mask is not None:
+            active = reset_mask
+            geometry_valid = torch.where(
+                active[:, None], geometry_valid, torch.ones_like(geometry_valid)
+            )
+            pinned_invalid = torch.where(
+                active[:, None], pinned_invalid, torch.zeros_like(pinned_invalid)
+            )
+        geometry_invalid = ~geometry_valid
+        valid = ~(geometry_invalid | pinned_invalid)
+        validation.append(("geom_size", "geometry", geometry_invalid, (~geometry_invalid).all()))
+        pinned_names = self._render_pinned_sizes or ()
+        if pinned_names:
+            name = pinned_names[0][0]
+            validation.append(
+                (
+                    f"rendered geom {name!r}",
+                    "render_pinned",
+                    pinned_invalid,
+                    (~pinned_invalid).all(),
+                )
+            )
+        safe_size = torch.where(valid[..., None], values, current_size)
+        derived_radius = torch.where(supported.reshape(1, -1), radius, current_rbound)
+        safe_radius = torch.where(valid, derived_radius, current_rbound)
+        derived_aabb = torch.stack((torch.zeros_like(halves), halves), dim=2)
+        derived_aabb = torch.where(
+            supported.reshape(1, -1, 1, 1), derived_aabb, current_aabb
+        )
+        safe_aabb = torch.where(valid[..., None, None], derived_aabb, current_aabb)
+        return safe_size, safe_radius, safe_aabb
+
     def _apply_tensor_reset_randomization(
         self,
         rows: Any | None,
@@ -6013,13 +6370,11 @@ class MjwarpBackend(RenderProjection, SimBackend):
         is ``gravity``, ``body_mass``, ``body_ipos``, ``body_inertia``,
         ``body_iquat``, ``geom_friction``, ``geom_solref``, ``geom_solimp``,
         ``dof_armature``, ``dof_damping``, ``dof_frictionloss`` and the
-        actuator ``kp``/``kd`` gains, plus the delta terms
+        actuator ``kp``/``kd`` gains, plus primitive ``geom_size`` with its
+        derived ``geom_rbound``/``geom_aabb`` bounds and the delta terms
         ``base_mass_delta``/``base_com_offset`` whose merge with the immutable
-        per-env default column runs in Torch here, with value rules ported
-        from the host ``_validate_extended_randomization`` /
-        ``_prepare_reset_randomization`` checks. Payloads containing
-        ``geom_size`` use the backend-private host fallback before reaching
-        this scatter path. Field validation shares one fused device-side reduction (one D2H
+        per-env default column runs in Torch here. Field validation shares one
+        fused device-side reduction (one D2H
         sync) with the reset entry operands passed in ``validation``; a failed
         aggregate re-checks each operand on the cold path so the error still
         names its field.
@@ -6035,6 +6390,16 @@ class MjwarpBackend(RenderProjection, SimBackend):
         ngeom = int(self._cpu_model.ngeom)
         checks: list[tuple[str, str, Any, Any]] = list(validation) if validation else []
         staged: dict[str, Any] = {}
+        geometry_fields = (
+            {"geom_size", "geom_rbound", "geom_aabb"}
+            if payload.geom_size is not None
+            else set()
+        )
+        geometry_staging: tuple[Any, Any, Any] | None = None
+        if payload.geom_size is not None:
+            geometry_staging = self._apply_tensor_geom_size(
+                rows, payload, checks, reset_mask=reset_mask
+            )
         for name, tail, rule in (
             ("body_mass", (self._nbody,), "non_negative"),
             # body_ipos is a COM offset, not a magnitude, so it stays
@@ -6171,7 +6536,22 @@ class MjwarpBackend(RenderProjection, SimBackend):
 
         # Fail closed on any invalid field before the first device mutation.
         self._validate_torch_fused(checks)
-        stale_mirrors: set[str] = set()
+        if geometry_staging is not None:
+            safe_size, safe_radius, safe_aabb = geometry_staging
+            if rows is None:
+                target_size = self._model_torch_view("geom_size")
+                target_rbound = self._model_torch_view("geom_rbound")
+                target_aabb = self._model_torch_view("geom_aabb")
+                active = reset_mask
+                assert active is not None
+                target_size.copy_(torch.where(active[:, None, None], safe_size, target_size))
+                target_rbound.copy_(torch.where(active[:, None], safe_radius, target_rbound))
+                target_aabb.copy_(torch.where(active[:, None, None, None], safe_aabb, target_aabb))
+            else:
+                self._model_torch_view("geom_size").index_copy_(0, rows, safe_size)
+                self._model_torch_view("geom_rbound").index_copy_(0, rows, safe_radius)
+                self._model_torch_view("geom_aabb").index_copy_(0, rows, safe_aabb)
+        stale_mirrors: set[str] = set(geometry_fields)
 
         for name, values in staged.items():
             if rows is None:
@@ -6249,34 +6629,6 @@ class MjwarpBackend(RenderProjection, SimBackend):
         # correct option upstream exposes.
         self._refresh_derived_constants(refresh, restore=False)
 
-    def _prepare_masked_geom_size_host_updates(
-        self,
-        reset_mask: Any,
-        randomization: TensorResetRandomizationPayload,
-    ) -> tuple[np.ndarray, ModelUpdates]:
-        """Select mask rows on device before the explicit geom-size host bridge."""
-        import torch
-
-        selected_rows = torch.nonzero(reset_mask, as_tuple=False).flatten()
-        rows = selected_rows.detach().cpu().numpy()
-        if not rows.size:
-            return rows, ModelUpdates()
-        selected_device = TensorResetRandomizationPayload(
-            **{
-                name: (
-                    getattr(randomization, name)
-                    if name in ACTUATOR_GAIN_MASK_FIELDS
-                    else getattr(randomization, name).index_select(0, selected_rows)
-                )
-                for name in randomization.requested_fields()
-            }
-        )
-        host_values = reset_payload_to_host_dict(selected_device)
-        host_payload = TensorResetRandomizationPayload(
-            **{name: torch.as_tensor(value) for name, value in host_values.items()}
-        )
-        return rows, self._prepare_reset_randomization(rows, host_payload)
-
     def _prepare_reset_randomization(
         self,
         rows: np.ndarray,
@@ -6286,8 +6638,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
 
         The public payload is torch-first; CPU tensors are materialized to
         NumPy at this private boundary through :mod:`unisim.dr._host`. Device
-        payloads containing ``geom_size`` are converted by the backend before
-        reaching this preparation step.
+        payloads stay on the device path; this helper owns only the host plane.
         """
         if randomization is None:
             return ModelUpdates()
