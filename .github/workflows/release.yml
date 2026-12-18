@@ -48,7 +48,7 @@ jobs:
         run: |
           uv venv .release-venv
           uv pip install --python .release-venv/bin/python \
-            "uv_build>=0.12.1,<0.13" numpy
+            "uv_build>=0.12.1" numpy
       - name: Build source distribution and universal wheel
         run: uv build --sdist --wheel --out-dir dist
       - name: Verify the wheel is a pure-Python universal wheel
