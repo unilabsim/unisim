@@ -4635,6 +4635,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._mocap_tensor_pending = False
         self._tracked_body_state_dirty = False
         self._authored_sensor_state_dirty = False
+        self._contact_record_frozen = False
 
     def _refresh_mocap_mirrors(self) -> None:
         """Pull the device mocap arrays back into the host mirrors."""
