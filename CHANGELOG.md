@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed MJWarp selected-row, masked, and packed tensor resets rejecting models solely because they contain mocap bodies (#638). Reset rows now explicitly receive the same canonical mocap position and wxyz quaternion defaults as the host reset, while unselected rows retain their poses. Packed commits still apply generalized-state reset before every staged public mocap write, including writes staged for unselected rows. Tensor-to-host publication now refreshes the mocap mirrors, post-reset forward publishes the corresponding body state, and a host `MocapPoseBinding.write()` after a device reset refreshes the mirrors before its full-array upload so it cannot restore stale poses for another row or body. Real-CUDA coverage includes selected and masked resets, host-cache reads, subsequent public writes, and a packed reset with 16 mocap obstacles.
+
 ## 2.11.1 - 2026-12-15
 
 - Fixed the Genesis tensor reset broadcasting the full-width IPOS baseline over a strict subset of environments (#635). A partial mask (`0 < M < num_envs`) with `body_ipos` or `base_com_offset` randomization subtracted the un-indexed `(num_envs, nbody, 3)` baseline from the already-subsetted `(M, nbody, 3)` payload: a single-row reset raised `genesis.GenesisException: Invalid input shape ... Dimension 0 consistent with len(envs_idx)=1` from `set_COM_shift`, and a multi-row strict subset raised a Torch broadcast `RuntimeError`. The baseline is now indexed by the same `env_indices` before the subtraction, matching the body-mass branch. Regression coverage resets a strict subset of a four-environment backend through both COM terms.

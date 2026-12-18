@@ -2302,6 +2302,8 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._refresh_host_cache()
         self._time_cache[:] = self._device_data.time.numpy()
         self._ctrl_staging[:] = self._device_data.ctrl.numpy()
+        if self._nmocap:
+            self._refresh_mocap_mirrors()
         self._host_cache_stale = False
         self._tracked_body_state_dirty = False
         self._tracked_body_host_dirty = False
@@ -4305,11 +4307,13 @@ class MjwarpBackend(RenderProjection, SimBackend):
             poses = np.asarray(poses, dtype=np.float32)
         if not np.isfinite(poses).all():
             raise ValueError("mjwarp mocap poses must be finite float32 values")
-        # The mocap mirrors are maintained synchronously by every state commit,
-        # so this write never needs to read the host state cache.  Uploads and
-        # the forward replay are stream-ordered after any in-flight physics;
-        # publish the refreshed device state to host readers lazily instead of
-        # paying a device-wide synchronize and full download per write.
+        # A device reset or staged tensor write can leave only the mocap mirrors
+        # behind. Refresh them before this full-array upload so the host write
+        # cannot restore stale poses for other rows or bodies. The forward replay
+        # is stream-ordered after any in-flight physics; the remaining host state
+        # still publishes lazily instead of paying a full download per write.
+        if self._host_cache_stale:
+            self._refresh_mocap_mirrors()
         self._mocap_pos[rows, mocap_id] = poses[:, :3]
         self._mocap_quat[rows, mocap_id] = poses[:, 3:]
         self._upload(self._device_data.mocap_pos, self._mocap_pos)
@@ -5333,8 +5337,6 @@ class MjwarpBackend(RenderProjection, SimBackend):
             raise NotImplementedError(
                 "mjwarp tensor reset does not support pending interval body wrenches"
             )
-        if self._nmocap:
-            raise NotImplementedError("mjwarp tensor reset does not support mocap models")
         if not isinstance(env_indices, torch.Tensor):
             raise TypeError("mjwarp tensor env_indices must be a torch.Tensor")
         if env_indices.ndim != 1:
@@ -5405,6 +5407,18 @@ class MjwarpBackend(RenderProjection, SimBackend):
                         # full backend reset(), by contrast, restores keyframe
                         # ctrl/act defaults; keep those public semantics distinct.
                         defaults[name] = torch.zeros_like(self._stable_tensor_field_view(name))
+                    if self._nmocap:
+                        # Match the host reset's canonical defaults explicitly rather
+                        # than relying on per-world model rows in native reset_data.
+                        for name, host_default in (
+                            ("mocap_pos", self._default_mocap_pos),
+                            ("mocap_quat", self._default_mocap_quat),
+                        ):
+                            field = self._stable_tensor_field_view(name)
+                            value = torch.as_tensor(
+                                host_default, dtype=field.dtype, device=field.device
+                            )
+                            defaults[name] = value.expand(field.shape).clone()
                     self._tensor_reset_defaults = defaults
                 self._save_persistent_joint_force()
                 self._execute_device_reset()
@@ -5554,6 +5568,18 @@ class MjwarpBackend(RenderProjection, SimBackend):
                     defaults: dict[str, Any] = {}
                     for name in ("ctrl", "act", "qacc_warmstart"):
                         defaults[name] = torch.zeros_like(self._stable_tensor_field_view(name))
+                    if self._nmocap:
+                        # Match the host reset's canonical defaults explicitly rather
+                        # than relying on per-world model rows in native reset_data.
+                        for name, host_default in (
+                            ("mocap_pos", self._default_mocap_pos),
+                            ("mocap_quat", self._default_mocap_quat),
+                        ):
+                            field = self._stable_tensor_field_view(name)
+                            value = torch.as_tensor(
+                                host_default, dtype=field.dtype, device=field.device
+                            )
+                            defaults[name] = value.expand(field.shape).clone()
                     self._tensor_reset_defaults = defaults
                 self._save_persistent_joint_force()
                 self._execute_device_reset()
@@ -5563,9 +5589,13 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 stable_qvel.copy_(torch.where(mask_tensor[:, None], qvel_tensor, stable_qvel))
                 self._stable_tensor_field_view("time").masked_fill_(mask_tensor, 0.0)
                 assert self._tensor_reset_defaults is not None
-                for name in self._tensor_reset_defaults:
+                for name, values in self._tensor_reset_defaults.items():
                     current = self._stable_tensor_field_view(name)
-                    current.masked_fill_(mask_tensor.reshape(-1, *([1] * (current.ndim - 1))), 0)
+                    selected = mask_tensor.reshape(-1, *([1] * (current.ndim - 1)))
+                    if name.startswith("mocap_"):
+                        current.copy_(torch.where(selected, values, current))
+                    else:
+                        current.masked_fill_(selected, 0)
                 self._restore_persistent_generalized_forces()
 
                 # The default publication keeps derived tracked-body state lazy while
