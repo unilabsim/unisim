@@ -262,6 +262,39 @@ def test_external_graph_replays_geometry_and_multi_mocap_mask(tmp_path: Path) ->
     backend.close()
 
 
+def test_selected_batch_invalid_and_valid_rows_fail_closed_in_capture(tmp_path: Path) -> None:
+    backend = _backend(
+        tmp_path,
+        "batch-invalid-row",
+        model=MOCAP_MODEL,
+        defer_tensor_validation=True,
+    )
+    rows = torch.tensor([0, 1], dtype=torch.int64, device="cuda")
+    warm_poses = torch.zeros((2, 7), dtype=torch.float32, device="cuda")
+    warm_poses[:, 3] = 1.0
+    backend.set_mocap_pose_tensors({"marker_a": (rows, warm_poses)})
+    backend.flush_mocap_tensor_scatter()
+
+    rows.copy_(torch.tensor([-1, 0], device="cuda"))
+    poses = torch.zeros((2, 7), dtype=torch.float32, device="cuda")
+    poses[:, 3] = 1.0
+    poses[0, :3] = torch.tensor([9.0, 9.0, 9.0], device="cuda")
+    poses[1, :3] = torch.tensor([2.0, 3.0, 4.0], device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        with backend.torch_graph_capture_scope() as capture:
+            backend.set_mocap_pose_tensors({"marker_a": (rows, poses)})
+    graph.replay()
+    capture.replay_host_transitions()
+    backend.flush_mocap_tensor_scatter()
+    with pytest.raises(ValueError, match="env_indices"):
+        backend.flush_tensor_validation()
+    np.testing.assert_allclose(
+        backend._device_data.mocap_pos.numpy()[0, 0], [0.0, 0.0, 0.0]
+    )
+    backend.close()
+
+
 def test_packed_mask_transaction_replays_on_one_external_graph(tmp_path: Path) -> None:
     backend = _backend(tmp_path, "packed-mocap", model=MOCAP_MODEL)
     transaction = backend.bind_packed_reset()
@@ -285,7 +318,8 @@ def test_packed_mask_transaction_replays_on_one_external_graph(tmp_path: Path) -
 
     graph.replay()
     capture.replay_host_transitions()
-    backend.flush_mocap_tensor_scatter()
+    assert not backend._mocap_tensor_pending
+    assert not backend._tracked_body_state_dirty
     np.testing.assert_allclose(
         backend._device_data.mocap_pos.numpy()[[1, 5], 0], [[2.0, 3.0, 4.0]] * 2
     )
@@ -300,7 +334,8 @@ def test_packed_mask_transaction_replays_on_one_external_graph(tmp_path: Path) -
     transaction.write_mocap_pose_mask("marker_a", mask, pose)
     graph.replay()
     capture.replay_host_transitions()
-    backend.flush_mocap_tensor_scatter()
+    assert not backend._mocap_tensor_pending
+    assert not backend._tracked_body_state_dirty
     np.testing.assert_allclose(
         backend._device_data.mocap_pos.numpy()[[0, 2, 6], 0], [[8.0, 9.0, 10.0]] * 3
     )

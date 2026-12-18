@@ -4430,9 +4430,14 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 rows = first_rows
                 active_batch = pose_batch[: rows.shape[0]]
                 torch.stack([item[3] for item in prepared], dim=1, out=active_batch)
+                rows_valid = (
+                    self._torch_rows_flag(rows)
+                    if rows.numel()
+                    else self._torch_true_flag_value(rows.device)
+                )
                 checks: list[tuple[str, str, Any, Any]] = []
                 if rows.numel():
-                    checks.append(("mocap env_indices", "rows", rows, self._torch_rows_flag(rows)))
+                    checks.append(("mocap env_indices", "rows", rows, rows_valid))
                 checks.append(
                     (
                         "mocap poses",
@@ -4466,24 +4471,30 @@ class MjwarpBackend(RenderProjection, SimBackend):
                     ),
                     dim=2,
                 )
-                row_valid = (rows >= 0) & (rows < self._num_envs)
                 pose_valid = torch.isfinite(active_batch).all(dim=2) & (
                     (torch.linalg.vector_norm(active_batch[:, :, 3:], dim=2) - 1.0).abs()
                     <= 1e-6 + 1e-5
-                ) & row_valid[:, None]
+                ) & rows_valid
                 safe_pose = torch.where(pose_valid[:, :, None], active_batch, existing)
                 position[write_rows[:, None], body_ids[None, :]] = safe_pose[:, :, :3]
                 quaternion[write_rows[:, None], body_ids[None, :]] = safe_pose[:, :, 3:]
             else:
                 checks = []
+                row_validity: list[tuple[Any, Any]] = []
                 for body_name, _mocap_id, rows, values in prepared:
+                    rows_valid = (
+                        self._torch_rows_flag(rows)
+                        if rows.numel()
+                        else self._torch_true_flag_value(rows.device)
+                    )
+                    row_validity.append((rows, rows_valid))
                     if rows.numel():
                         checks.append(
                             (
                                 f"mocap[{body_name}] env_indices",
                                 "rows",
                                 rows,
-                                self._torch_rows_flag(rows),
+                                rows_valid,
                             )
                         )
                     checks.append(
@@ -4507,7 +4518,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
                     self.flush_tensor_validation()
                 position = self._torch_view(self._device_data.mocap_pos)
                 quaternion = self._torch_view(self._device_data.mocap_quat)
-                for _body_name, mocap_id, rows, values in prepared:
+                for (_body_name, mocap_id, rows, values), (_validated_rows, rows_valid) in zip(
+                    prepared, row_validity
+                ):
                     write_rows = (
                         rows.clamp(0, self._num_envs - 1)
                         if self._tensor_validation_deferred and rows.numel()
@@ -4516,11 +4529,10 @@ class MjwarpBackend(RenderProjection, SimBackend):
                     existing = torch.cat(
                         (position[write_rows, mocap_id], quaternion[write_rows, mocap_id]), dim=1
                     )
-                    row_valid = (rows >= 0) & (rows < self._num_envs)
                     pose_valid = torch.isfinite(values).all(dim=1) & (
                         (torch.linalg.vector_norm(values[:, 3:], dim=1) - 1.0).abs()
                         <= 1e-6 + 1e-5
-                    ) & row_valid
+                    ) & rows_valid
                     safe_pose = torch.where(pose_valid[:, None], values, existing)
                     position[write_rows, mocap_id] = safe_pose[:, :3]
                     quaternion[write_rows, mocap_id] = safe_pose[:, 3:]
@@ -4616,6 +4628,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
         if not getattr(self, "_mocap_tensor_pending", False):
             return
         self._execute_device_forward()
+        self._host_transition("mocap_tensor_flush", self._clear_mocap_tensor_pending)
+
+    def _clear_mocap_tensor_pending(self) -> None:
         self._mocap_mirror_stale = bool(self._nmocap)
         self._mocap_tensor_pending = False
         self._tracked_body_state_dirty = False
