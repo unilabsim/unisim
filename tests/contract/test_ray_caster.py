@@ -852,4 +852,3 @@ class TestRayTensorCapabilityValidation:
 class TestRayCasterConformance:
     def test_conformance_accepts_fake_caster(self) -> None:
         assert_ray_caster_conformance(FakeRayCaster(num_envs=2, num_rays=3))
-

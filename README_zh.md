@@ -54,6 +54,7 @@ backend.step(ctrl)         # 热路径：校验数组和缓存句柄
 - [UniLab 迁移](docs/zh/migration.md) — 从历史上的 UniLab 后端层迁移
 - [Mocap 与重置随机化](docs/zh/mocap-reset-contract.md) — 选中环境的 mocap 姿态与 MJWarp 重置字段
 - [Ray-Query 插件契约](docs/zh/ray-query.md) — backend-neutral 的 ray caster 生命周期、capability 与插件边界
+- [触觉传感器插件契约](docs/zh/tactile-sensors.md) — 后端中立的触觉生命周期、场景几何与观测元数据
 - [Ray tensor 生命周期](docs/zh/adr-ray-tensor-lifecycle.md) — 调用方持有的 pose source、packed/device-resident ray 数据面，以及 stream/output 所有权
 - [Batch-Render 插件契约](docs/zh/batch-render.md) — backend-neutral 的相机渲染生命周期、capability 与 MuJoCo 视觉场景投影
 - [Batch-Render 契约 ADR](docs/zh/adr-batch-render.md) — 单一 canonical 场景、冷路径相机绑定与输出所有权

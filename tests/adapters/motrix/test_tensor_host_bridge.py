@@ -263,6 +263,28 @@ def test_ray_projection_fails_closed_on_mesh_the_native_model_cannot_expose(
         backend.close()
 
 
+def test_ray_site_frames_project_body_local_pose(backend: MotrixBackend, tmp_path: Path) -> None:
+    model_path = tmp_path / "site-frame.xml"
+    model_path.write_text(
+        """<mujoco model='site-frame'>
+          <worldbody>
+            <body name='site_body' pos='1 2 3'>
+              <site name='tip' pos='0.1 0.2 0.3' quat='0.70710678 0 0 0.70710678'/>
+            </body>
+          </worldbody>
+        </mujoco>""",
+        encoding="utf-8",
+    )
+    backend._scene_model_file = str(model_path)
+
+    (frame,) = backend.get_ray_site_frames(("tip",))
+
+    assert frame.site_name == "tip"
+    assert frame.body_name == "site_body"
+    np.testing.assert_allclose(frame.pos, (0.1, 0.2, 0.3), atol=1e-7)
+    np.testing.assert_allclose(frame.quat, (np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)), atol=1e-7)
+
+
 def test_public_state_widths_match_tensor_reset_layout(backend: MotrixBackend) -> None:
     """The public width contract must agree with packed reset validation."""
 

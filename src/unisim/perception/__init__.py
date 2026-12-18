@@ -78,6 +78,13 @@ from .ray_query import (
     require_ray_trace_query,
 )
 from .stack import PerceptionStack, RayCasterFactory, RendererFactory
+from .tactile import (
+    TactileContactBatch,
+    TactileFieldSpec,
+    TactileSceneDescription,
+    TactileSensor,
+    TactileSensorCapabilities,
+)
 
 __all__ = [
     "BATCH_RENDERER_SPECS",
@@ -119,6 +126,11 @@ __all__ = [
     "RendererCapabilities",
     "RendererFactory",
     "SiteFrameDescription",
+    "TactileContactBatch",
+    "TactileFieldSpec",
+    "TactileSceneDescription",
+    "TactileSensor",
+    "TactileSensorCapabilities",
     "TrackedBodyStateProvider",
     "batch_renderer_spec",
     "contract_pose",

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Corrected MJWarp `BodyPairContactData.force_w` direction in both fallback and vectorized aggregation to match the public contract: world-frame force exerted by the declared second body on the declared first body. This is a public contact-data correctness fix; native contact sensors and `active`, `count`, and `position_w` aggregation semantics are unchanged.
+- Added ordered body-pair contact batches to the public backend contract, with native MuJoCo and Motrix aggregation and capacity validation.
+- Added lazy `unisim.tactile_sensors` entry-point discovery, optional collision-free tactile scenes, output input-dependency metadata, per-site `TactileContactBatch`, and selected-environment advance/contact updates. UniSim no longer imports the concrete `unitac` package from its tactile factory.
 - Fixed MJWarp selected-row, masked, and packed tensor resets rejecting models solely because they contain mocap bodies (#638). Reset rows now explicitly receive the same canonical mocap position and wxyz quaternion defaults as the host reset, while unselected rows retain their poses. Packed commits still apply generalized-state reset before every staged public mocap write, including writes staged for unselected rows. Tensor-to-host publication now refreshes the mocap mirrors, post-reset forward publishes the corresponding body state, and a host `MocapPoseBinding.write()` after a device reset refreshes the mirrors before its full-array upload so it cannot restore stale poses for another row or body. Real-CUDA coverage includes selected and masked resets, host-cache reads, subsequent public writes, and a packed reset with 16 mocap obstacles.
 
 ## 2.11.1 - 2026-12-15

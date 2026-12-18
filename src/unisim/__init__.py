@@ -70,7 +70,12 @@ from .errors import (
     OptionalDependencyError,
     UnsupportedCapabilityError,
 )
-from .factory import create_backend, create_batch_renderer, create_ray_caster
+from .factory import (
+    create_backend,
+    create_batch_renderer,
+    create_ray_caster,
+    create_tactile_sensor,
+)
 from .manifest import (
     ADAPTER_SPECS,
     PERCEPTION_CONTRACT_VERSION,
@@ -110,6 +115,11 @@ from .perception import (
     RenderSceneDescription,
     RenderTensorResult,
     SiteFrameDescription,
+    TactileContactBatch,
+    TactileFieldSpec,
+    TactileSceneDescription,
+    TactileSensor,
+    TactileSensorCapabilities,
     batch_renderer_spec,
     geom_type,
     ray_caster_spec,
@@ -231,6 +241,7 @@ __all__ = [
     "create_backend",
     "create_batch_renderer",
     "create_ray_caster",
+    "create_tactile_sensor",
     "describe_plugin",
     "validate_debug_overlays",
     "validate_torch_device",
@@ -256,6 +267,11 @@ __all__ = [
     "ray_caster_spec",
     "require_ray_trace_outputs",
     "require_ray_trace_query",
+    "TactileFieldSpec",
+    "TactileContactBatch",
+    "TactileSceneDescription",
+    "TactileSensor",
+    "TactileSensorCapabilities",
 ]
 
 

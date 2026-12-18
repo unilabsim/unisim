@@ -106,10 +106,10 @@ def _independent_forward(
         normal = np.asarray(contact.frame[:3])
         half_depth = 0.5 * float(contact.dist) * normal
         if geom1 == ball_geom:
-            force_sum += world_force
+            force_sum -= world_force
             points.append(np.asarray(contact.pos) - half_depth)
         else:
-            force_sum -= world_force
+            force_sum += world_force
             points.append(np.asarray(contact.pos) + half_depth)
         count += 1
     aggregate = {

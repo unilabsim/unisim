@@ -53,6 +53,7 @@ External worker roots can be configured with `UNISIM_ISAACGYM_HOME`, `UNISIM_ISA
 - [UniLab migration](docs/en/migration.md) — moving from the historical UniLab backend layer
 - [Mocap and reset randomization](docs/en/mocap-reset-contract.md) — selected-world mocap poses and MJWarp reset fields
 - [Ray-query plugin contract](docs/en/ray-query.md) — backend-neutral ray caster lifecycle, capabilities, and plugin boundary
+- [Tactile sensor plugin contract](docs/en/tactile-sensors.md) — backend-neutral tactile lifecycle, scene geometry, and observation metadata
 - [Ray tensor lifecycle](docs/en/adr-ray-tensor-lifecycle.md) — caller-owned pose sources, packed/device-resident ray data planes, and stream/output ownership
 - [Batch-render plugin contract](docs/en/batch-render.md) — backend-neutral camera rendering lifecycle, capabilities, and MuJoCo visual-scene projection
 - [Batch-render contract ADR](docs/en/adr-batch-render.md) — one canonical scene, cold-path camera binding, and output ownership
