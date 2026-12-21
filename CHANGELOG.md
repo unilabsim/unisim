@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **License:** relicensed from Apache-2.0 to MITNC-1.0 (MIT + NO CLAUDE; SPDX `LicenseRef-MITNC-1.0`). Third-party code is unchanged: the MuJoCo-LiDAR attribution stays in `NOTICE`, and the MJWarp step-sampling kernels derived from the SONIC fork remain under Apache-2.0, whose text now ships in `licenses/Apache-2.0.txt`.
+
 ## 2.12.0 - 2026-12-18
 
 - Fixed the source distribution becoming uninstallable under newer uv: `build-system.requires` pinned `uv_build<0.13`, so once uv dropped the fallback that injected the running uv as the build backend, the `--no-index` install checks in CI and the release workflow could no longer resolve the build backend (`Failed to resolve requirements from build-system.requires`). The requirement is now `uv_build>=0.12.1`, which the running uv satisfies directly and no download is needed.

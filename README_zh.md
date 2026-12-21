@@ -181,4 +181,4 @@ make package    # 构建用于检查的本地发行包
 
 ## 许可证
 
-Apache-2.0；见 [LICENSE](LICENSE)。
+MITNC-1.0（MIT + NO CLAUDE）；见 [LICENSE](LICENSE)。第三方组件保留各自的许可证与声明；见 [NOTICE](NOTICE) 与 [`licenses/`](licenses/)。

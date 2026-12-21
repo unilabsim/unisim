@@ -3,3 +3,11 @@ MuJoCo-LiDAR (https://github.com/discoverse-dev/MuJoCo-LiDAR), Copyright (c)
 2025 Yufei Jia, MIT License. The adapted code is in
 ``src/unisim/backend/ray_scene.py`` and materializes MuJoCo's hfield top
 surface, skirt walls, and base box as the closed ray-collision solid.
+
+
+The MJWarp physics-step sampling kernels in
+``src/unisim/backend/mjwarp/physics_step_tensor_data.py`` derive from UniSim
+commit 545c4a1ef614f0cff5088733dd93ada5966fef62, ported from the SONIC fork
+(commits 4f0a058f1e47 and 10fb1b3a68b8), and remain under the Apache License,
+Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0). A copy of that
+license is kept in ``licenses/Apache-2.0.txt``.
