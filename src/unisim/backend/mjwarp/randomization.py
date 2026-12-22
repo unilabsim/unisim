@@ -93,6 +93,7 @@ class PrimitiveGeomBounds:
         self.unsupported_ids = np.flatnonzero(~supported)
         self.capsule_ids = np.flatnonzero(geom_types == int(geom_enum.mjGEOM_CAPSULE))
         self.ellipsoid_ids = np.flatnonzero(geom_types == int(geom_enum.mjGEOM_ELLIPSOID))
+        self._torch_metadata_cache: dict[str, tuple[Any, ...]] = {}
 
     def compute(
         self,
@@ -128,6 +129,68 @@ class PrimitiveGeomBounds:
         aabb[:, self.supported_ids, 0] = 0
         aabb[:, self.supported_ids, 1] = halves[:, self.supported_ids]
         return rbound, aabb
+
+    def compute_torch(
+        self,
+        sizes: Any,
+        previous_sizes: Any,
+        previous_rbound: Any,
+        previous_aabb: Any,
+    ) -> tuple[Any, Any, Any, Any, Any]:
+        """Validate and derive per-world geometry bounds without leaving the device."""
+        import torch
+
+        device = sizes.device
+        key = str(device)
+        metadata = self._torch_metadata_cache.get(key)
+        if metadata is None:
+            geom_ids = np.arange(self.halfsize_map.shape[0])
+            metadata = (
+                torch.as_tensor(self.halfsize_map, dtype=torch.float32, device=device),
+                torch.as_tensor(self.radius_axes, dtype=torch.float32, device=device),
+                torch.as_tensor(self.required_positive, dtype=torch.bool, device=device),
+                torch.as_tensor(np.isin(geom_ids, self.supported_ids), dtype=torch.bool, device=device),
+                torch.as_tensor(np.isin(geom_ids, self.unsupported_ids), dtype=torch.bool, device=device),
+                torch.as_tensor(np.isin(geom_ids, self.capsule_ids), dtype=torch.bool, device=device),
+                torch.as_tensor(np.isin(geom_ids, self.ellipsoid_ids), dtype=torch.bool, device=device),
+            )
+            self._torch_metadata_cache[key] = metadata
+        halfsize_map, radius_axes, required_positive, supported, unsupported, capsules, ellipsoids = metadata
+
+        unsupported_unchanged = torch.where(
+            unsupported.reshape(1, -1, 1),
+            sizes == previous_sizes,
+            torch.ones_like(sizes, dtype=torch.bool),
+        ).all()
+        dimensions_valid = (
+            torch.isfinite(sizes).all()
+            & (sizes >= 0).all()
+            & torch.where(required_positive.unsqueeze(0), sizes > 0, True).all()
+        )
+
+        radius_vector = sizes * radius_axes.unsqueeze(0)
+        radii = torch.sqrt(torch.sum(radius_vector * radius_vector, dim=-1))
+        radii = torch.where(capsules.unsqueeze(0), radius_vector.sum(dim=-1), radii)
+        radii = torch.where(ellipsoids.unsqueeze(0), sizes.max(dim=-1).values, radii)
+        halves = torch.einsum("gij,rgj->rgi", halfsize_map, sizes)
+        rbound = torch.where(supported.unsqueeze(0), radii, previous_rbound)
+        aabb = torch.stack(
+            (
+                torch.where(
+                    supported.reshape(1, -1, 1),
+                    torch.zeros_like(previous_aabb[..., 0, :]),
+                    previous_aabb[..., 0, :],
+                ),
+                torch.where(
+                    supported.reshape(1, -1, 1),
+                    halves,
+                    previous_aabb[..., 1, :],
+                ),
+            ),
+            dim=-2,
+        )
+        bounds_finite = torch.isfinite(radii).all() & torch.isfinite(halves).all()
+        return rbound, aabb, unsupported_unchanged, dimensions_valid, bounds_finite
 
 
 def expand_model_fields(warp: Any, model: Any, nworld: int) -> tuple[str, ...]:

@@ -2446,6 +2446,17 @@ class MjwarpBackend(RenderProjection, SimBackend):
             return f"mjwarp tensor {name} requires unit wxyz quaternions"
         if rule == "actuator_targets":
             return f"mjwarp tensor {name} explicitly selects an incompatible actuator"
+        if rule == "geom_unsupported":
+            return (
+                "mjwarp geom_size supports resizing sphere, capsule, ellipsoid, cylinder and "
+                "box primitives only; a non-primitive geometry was changed"
+            )
+        if rule == "geom_dimensions":
+            return "geom_size primitive dimensions must be non-negative with positive radii/extents"
+        if rule == "geom_bounds":
+            return "geom_size derived bounds must be finite float32 values"
+        if rule == "geom_render_pinned":
+            return "geom_size reset may not resize a geom pinned by the render projection"
         raise ValueError(f"unknown mjwarp tensor value rule {rule!r}")
 
     def _validate_torch_fused(self, entries: list[tuple[str, str, Any, Any]]) -> None:
@@ -4291,19 +4302,24 @@ class MjwarpBackend(RenderProjection, SimBackend):
             raise TypeError("MJWarp tensor mocap rows and poses must be torch.Tensor values")
         rows = env_indices.detach().to(dtype=torch.int64)
         mocap_id = self._mocap_id_of(body_name)
-        mocap_pos = self._torch_view(self._device_data.mocap_pos)
-        mocap_quat = self._torch_view(self._device_data.mocap_quat)
+        mocap_pos = self._stable_tensor_field_view("mocap_pos")
+        mocap_quat = self._stable_tensor_field_view("mocap_quat")
         mocap_pos[rows, mocap_id] = poses[:, :3]
         mocap_quat[rows, mocap_id] = poses[:, 3:]
         self._mocap_tensor_pending = True
         self._host_cache_stale = True
 
     def flush_mocap_tensor_scatter(self) -> None:
-        """Publish all staged tensor mocap writes with one forward replay."""
+        """Publish staged tensor mocap writes with one forward replay."""
         if not getattr(self, "_mocap_tensor_pending", False):
             return
         self._execute_device_forward()
-        self._refresh_mocap_mirrors()
+        if self._external_capture is None:
+            self._refresh_mocap_mirrors()
+        else:
+            # Captured writes already updated live device state; defer the host
+            # mirror copy to the next host read boundary.
+            self._host_cache_stale = True
         self._mocap_tensor_pending = False
         self._tracked_body_state_dirty = False
         self._authored_sensor_state_dirty = False
@@ -5361,10 +5377,6 @@ class MjwarpBackend(RenderProjection, SimBackend):
                         env_indices.detach().cpu().numpy(), randomization
                     )
                     self._apply_model_updates(updates)
-                elif randomization.geom_size is not None:
-                    self._apply_device_reset_host_fallback(
-                        env_indices.detach().cpu().numpy(), randomization
-                    )
                 else:
                     device_randomization = randomization
         if self._xfrc_pending or self._device_xfrc_pending:
@@ -5567,21 +5579,12 @@ class MjwarpBackend(RenderProjection, SimBackend):
         with self._torch_execution_context(mask_tensor.device):
             if randomization is not None:
                 t0 = time.perf_counter()
-                if randomization.geom_size is not None:
-                    if self._external_capture is not None:
-                        raise GraphCaptureError(
-                            "mjwarp geom_size mask reset randomization uses a host fallback "
-                            "and cannot be graph captured"
-                        )
-                    self._apply_masked_device_reset_host_fallback(mask_tensor, randomization)
-                    self._validate_torch_fused(validation)
-                else:
-                    self._apply_tensor_reset_randomization(
-                        None,
-                        randomization,
-                        validation,
-                        reset_mask=mask_tensor,
-                    )
+                self._apply_tensor_reset_randomization(
+                    None,
+                    randomization,
+                    validation,
+                    reset_mask=mask_tensor,
+                )
                 model_update_ms = (time.perf_counter() - t0) * 1000.0
             else:
                 self._validate_torch_fused(validation)
@@ -5867,6 +5870,29 @@ class MjwarpBackend(RenderProjection, SimBackend):
         position, velocity = cached
         return position | velocity, position, velocity
 
+    def _pinned_render_sizes_torch(self, device: Any) -> tuple[Any, Any] | None:
+        """Return cached device metadata for render geoms whose size is pinned."""
+        import torch
+
+        pinned = self._render_pinned_sizes
+        if not pinned:
+            return None
+        cache = getattr(self, "_render_pinned_sizes_torch_cache", None)
+        if cache is None:
+            cache = {}
+            self._render_pinned_sizes_torch_cache = cache
+        key = str(device)
+        values = cache.get(key)
+        if values is None:
+            ids = np.asarray([geom_id for _name, geom_id, _size in pinned], dtype=np.int64)
+            sizes = np.stack([size for _name, _geom_id, size in pinned]).astype(np.float32)
+            values = (
+                torch.as_tensor(ids, dtype=torch.int64, device=device),
+                torch.as_tensor(sizes, dtype=torch.float32, device=device),
+            )
+            cache[key] = values
+        return values
+
     def _model_torch_view(self, name: str) -> Any:
         """Return a cached live Torch view of one per-world DR Model field."""
         view = self._model_torch_views.get(name)
@@ -5923,24 +5949,11 @@ class MjwarpBackend(RenderProjection, SimBackend):
         validation: list[tuple[str, str, Any, Any]] | None = None,
         reset_mask: Any | None = None,
     ) -> None:
-        """Scatter device-resident final values into per-world Model rows.
+        """Scatter final reset values and geometry bounds into per-world model rows.
 
-        Values already live on the declared Torch device, so this path performs
-        no host round-trips; host ``_dr_*`` mirrors are marked stale and
-        refreshed lazily by the next host reader.  The device-scatterable set
-        is ``gravity``, ``body_mass``, ``body_ipos``, ``body_inertia``,
-        ``body_iquat``, ``geom_friction``, ``geom_solref``, ``geom_solimp``,
-        ``dof_armature``, ``dof_damping``, ``dof_frictionloss`` and the
-        actuator ``kp``/``kd`` gains, plus the delta terms
-        ``base_mass_delta``/``base_com_offset`` whose merge with the immutable
-        per-env default column runs in Torch here, with value rules ported
-        from the host ``_validate_extended_randomization`` /
-        ``_prepare_reset_randomization`` checks. Payloads containing
-        ``geom_size`` use the backend-private host fallback before reaching
-        this scatter path. Field validation shares one fused device-side reduction (one D2H
-        sync) with the reset entry operands passed in ``validation``; a failed
-        aggregate re-checks each operand on the cold path so the error still
-        names its field.
+        Device fields stay on the declared Torch device; host mirrors refresh
+        lazily. Geometry dimensions and derived bounds share the same validation
+        boundary as the other tensor reset fields.
         """
         import torch
 
@@ -5975,6 +5988,59 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 name, value, shape=(num_rows, *tail), check_finite=False
             )
             checks.append((name, rule, staged[name], self._torch_value_flag(rule, staged[name])))
+
+        geom_size = payload.geom_size
+        if geom_size is not None:
+            geom_size = self._validate_torch_operand(
+                "geom_size",
+                geom_size,
+                shape=(num_rows, ngeom, 3),
+                check_finite=False,
+            )
+            model_sizes = self._model_torch_view("geom_size")
+            model_rbound = self._model_torch_view("geom_rbound")
+            model_aabb = self._model_torch_view("geom_aabb")
+            if rows is None:
+                previous_sizes = model_sizes
+                previous_rbound = model_rbound
+                previous_aabb = model_aabb
+                if reset_mask is not None:
+                    geom_size = torch.where(
+                        reset_mask[:, None, None], geom_size, previous_sizes
+                    )
+            else:
+                previous_sizes = model_sizes.index_select(0, rows)
+                previous_rbound = model_rbound.index_select(0, rows)
+                previous_aabb = model_aabb.index_select(0, rows)
+            rbound, aabb, unsupported_unchanged, dimensions_valid, bounds_finite = (
+                self._geom_bounds.compute_torch(
+                    geom_size, previous_sizes, previous_rbound, previous_aabb
+                )
+            )
+            if reset_mask is not None:
+                rbound = torch.where(reset_mask[:, None], rbound, previous_rbound)
+                aabb = torch.where(_expand_reset_mask(reset_mask, aabb.ndim), aabb, previous_aabb)
+            checks.extend(
+                (
+                    ("geom_size", "geom_unsupported", geom_size, unsupported_unchanged),
+                    ("geom_size", "geom_dimensions", geom_size, dimensions_valid),
+                    ("geom_size", "geom_bounds", geom_size, bounds_finite),
+                )
+            )
+            pinned = self._pinned_render_sizes_torch(geom_size.device)
+            if pinned is not None:
+                pinned_ids, pinned_values = pinned
+                pinned_valid = torch.isclose(
+                    geom_size.index_select(1, pinned_ids),
+                    pinned_values.unsqueeze(0),
+                    rtol=1e-5,
+                    atol=1e-6,
+                ).all()
+                checks.append(("geom_size", "geom_render_pinned", geom_size, pinned_valid))
+            staged["geom_size"] = geom_size
+            staged["geom_rbound"] = rbound
+            staged["geom_aabb"] = aabb
+
         kp = (
             None
             if payload.kp is None
@@ -6166,45 +6232,6 @@ class MjwarpBackend(RenderProjection, SimBackend):
         # with dim=(d.nworld, ...), so full-model recompute is the narrowest
         # correct option upstream exposes.
         self._refresh_derived_constants(refresh, restore=False)
-
-    def _apply_device_reset_host_fallback(
-        self,
-        rows: np.ndarray,
-        randomization: TensorResetRandomizationPayload,
-    ) -> None:
-        """Apply one validated device payload through the private host model boundary."""
-        import torch
-
-        host_values = reset_payload_to_host_dict(randomization)
-        host_payload = TensorResetRandomizationPayload(
-            **{name: torch.as_tensor(values) for name, values in host_values.items()}
-        )
-        updates = self._prepare_reset_randomization(rows, host_payload)
-        self._apply_model_updates(updates)
-
-    def _apply_masked_device_reset_host_fallback(
-        self,
-        reset_mask: Any,
-        randomization: TensorResetRandomizationPayload,
-    ) -> None:
-        """Compact a full-width device payload before the geom-size host fallback."""
-        import torch
-
-        rows = np.flatnonzero(reset_mask.detach().cpu().numpy())
-        if rows.size == 0:
-            return
-        row_ids = torch.as_tensor(rows, dtype=torch.int64, device=reset_mask.device)
-        selected = TensorResetRandomizationPayload(
-            **{
-                name: (
-                    getattr(randomization, name)
-                    if name in ACTUATOR_GAIN_MASK_FIELDS
-                    else getattr(randomization, name).index_select(0, row_ids)
-                )
-                for name in randomization.requested_fields()
-            }
-        )
-        self._apply_device_reset_host_fallback(rows, selected)
 
     def _prepare_reset_randomization(
         self,
