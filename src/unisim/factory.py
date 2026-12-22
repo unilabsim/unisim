@@ -204,6 +204,19 @@ def _create_backend(
         mjwarp_skip_intermediate_sensors, bool
     ):
         raise TypeError("mjwarp_skip_intermediate_sensors must be bool or None")
+    mjwarp_expanded_model_fields = kwargs.pop("mjwarp_expanded_model_fields", None)
+    if mjwarp_expanded_model_fields is not None and (
+        isinstance(mjwarp_expanded_model_fields, (str, bytes))
+        or not isinstance(mjwarp_expanded_model_fields, Sequence)
+    ):
+        raise TypeError(
+            "mjwarp_expanded_model_fields must be a sequence of field names or None"
+        )
+    mjwarp_enable_internal_cuda_graphs = kwargs.pop("mjwarp_enable_internal_cuda_graphs", None)
+    if mjwarp_enable_internal_cuda_graphs is not None and not isinstance(
+        mjwarp_enable_internal_cuda_graphs, bool
+    ):
+        raise TypeError("mjwarp_enable_internal_cuda_graphs must be bool or None")
     newton_device = kwargs.pop("newton_device", None)
     newton_nconmax = kwargs.pop("newton_nconmax", None)
     newton_njmax = kwargs.pop("newton_njmax", None)
@@ -368,6 +381,10 @@ def _create_backend(
             kwargs["defer_tensor_validation"] = mjwarp_defer_tensor_validation
         if mjwarp_skip_intermediate_sensors is not None:
             kwargs["skip_intermediate_sensors"] = mjwarp_skip_intermediate_sensors
+        if mjwarp_expanded_model_fields is not None:
+            kwargs["expanded_model_fields"] = mjwarp_expanded_model_fields
+        if mjwarp_enable_internal_cuda_graphs is not None:
+            kwargs["enable_internal_cuda_graphs"] = mjwarp_enable_internal_cuda_graphs
         return MjwarpBackend(cast(SceneCfg, scene), num_envs, sim_dt, **kwargs)
     if backend_type == "newton":
         from .backend.newton.backend import NewtonBackend
