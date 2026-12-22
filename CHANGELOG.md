@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Extended `RayCaster.update_geometry_tensor()` with a default-true `refit` keyword. Callers may defer acceleration-structure refit until the next pose update to combine geometry and pose changes into one refit.
+
 ## 2.12.0 - 2026-12-18
 
 - Fixed the source distribution becoming uninstallable under newer uv: `build-system.requires` pinned `uv_build<0.13`, so once uv dropped the fallback that injected the running uv as the build backend, the `--no-index` install checks in CI and the release workflow could no longer resolve the build backend (`Failed to resolve requirements from build-system.requires`). The requirement is now `uv_build>=0.12.1`, which the running uv satisfies directly and no download is needed.
