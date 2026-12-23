@@ -1,7 +1,8 @@
 """MJWarp-owned tensor samples at native physics substep boundaries.
 
 The sampling kernels derive from UniSim commit
-545c4a1ef614f0cff5088733dd93ada5966fef62, under Apache-2.0 (see LICENSE).
+545c4a1ef614f0cff5088733dd93ada5966fef62, under Apache-2.0
+(see ``licenses/Apache-2.0.txt``).
 This adapter replaces that implementation's host snapshots with Torch aliases.
 Ported from the SONIC fork commits 4f0a058f1e47 and 10fb1b3a68b8 to
 UniSim 2.1.1, with backend-stream ordering and full-width mask reset support.

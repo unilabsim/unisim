@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Extended `RayCaster.update_geometry_tensor()` with a default-true `refit` keyword. Callers may defer acceleration-structure refit until the next pose update to combine geometry and pose changes into one refit.
+- **License:** relicensed from Apache-2.0 to MITNC-1.0 (MIT + NO CLAUDE; SPDX `LicenseRef-MITNC-1.0`). Third-party code is unchanged: the MuJoCo-LiDAR attribution stays in `NOTICE`, and the MJWarp step-sampling kernels derived from the SONIC fork remain under Apache-2.0, whose text now ships in `licenses/Apache-2.0.txt`.
 
 ## 2.12.0 - 2026-12-18
 
