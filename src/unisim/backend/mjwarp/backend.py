@@ -146,7 +146,11 @@ from ..reset_impact import bind_reset_impacts
 from .dependencies import load_mjwarp_dependencies
 from .materialization import materialize_scene
 from .playback import run_mjwarp_playback, validate_mjwarp_visual_model
-from .randomization import PrimitiveGeomBounds, expand_model_fields
+from .randomization import (
+    PrimitiveGeomBounds,
+    expand_model_fields,
+    validate_expanded_model_fields,
+)
 from .state_commit import ModelUpdates, StateCommitPlan, float_values
 from .variants import FixedVariantRealization, install_fixed_variant_fields, prepare_fixed_variants
 
@@ -374,6 +378,15 @@ class _CapturedStepCompletionToken(CompletionToken):
         )
 
 
+@dataclass(frozen=True)
+class MjwarpNativeHandles:
+    """Read-only references to the underlying MuJoCo and MJWarp model/data handles."""
+
+    cpu_model: Any
+    device_model: Any
+    device_data: Any
+
+
 class MjwarpBackend(RenderProjection, SimBackend):
     """Independent CUDA backend exposed through the host NumPy profile.
 
@@ -420,6 +433,8 @@ class MjwarpBackend(RenderProjection, SimBackend):
     _tracked_field_dims: dict[str, int]
     # The eager default also covers constructor-free instances (see above), so
     # their final-state, derived-constant, and contact refreshes never look for a graph.
+    _enable_internal_cuda_graphs: bool = True
+    _expanded_model_fields: tuple[str, ...] | None = None
     _cuda_graph_enabled: bool = False
     _skip_intermediate_sensors: bool = False
     _step_graph: Any | None
@@ -471,6 +486,8 @@ class MjwarpBackend(RenderProjection, SimBackend):
         defer_tensor_validation: bool = False,
         overflow_check_interval: int = 0,
         skip_intermediate_sensors: bool = True,
+        expanded_model_fields: Sequence[str] | None = None,
+        enable_internal_cuda_graphs: bool = True,
         **unexpected_kwargs: Any,
     ) -> None:
         self._composed_scene = None
@@ -508,6 +525,8 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 defer_tensor_validation=defer_tensor_validation,
                 overflow_check_interval=overflow_check_interval,
                 skip_intermediate_sensors=skip_intermediate_sensors,
+                expanded_model_fields=expanded_model_fields,
+                enable_internal_cuda_graphs=enable_internal_cuda_graphs,
                 **unexpected_kwargs,
             )
             if self._composed_scene is not None:
@@ -534,6 +553,8 @@ class MjwarpBackend(RenderProjection, SimBackend):
         defer_tensor_validation: bool = False,
         overflow_check_interval: int = 0,
         skip_intermediate_sensors: bool = True,
+        expanded_model_fields: Sequence[str] | None = None,
+        enable_internal_cuda_graphs: bool = True,
         **unexpected_kwargs: Any,
     ) -> None:
         self._floating_root_servos: dict[str, MjwarpFloatingRootServo] = {}
@@ -556,6 +577,12 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 "MjwarpBackend skip_intermediate_sensors must be bool, got "
                 f"{type(skip_intermediate_sensors).__name__}"
             )
+        if not isinstance(enable_internal_cuda_graphs, bool):
+            raise TypeError(
+                "MjwarpBackend enable_internal_cuda_graphs must be bool, got "
+                f"{type(enable_internal_cuda_graphs).__name__}"
+            )
+        expanded_selection = validate_expanded_model_fields(expanded_model_fields)
         if isinstance(num_envs, bool) or int(num_envs) <= 0:
             raise ValueError(f"num_envs must be a positive integer, got {num_envs!r}")
         if float(sim_dt) <= 0.0:
@@ -648,6 +675,8 @@ class MjwarpBackend(RenderProjection, SimBackend):
         # verdicts into fixed-address device flags instead of reading them on
         # the host; ``flush_tensor_validation`` publishes them with one read.
         self._defer_tensor_validation = defer_tensor_validation
+        self._expanded_model_fields = expanded_selection
+        self._enable_internal_cuda_graphs = enable_internal_cuda_graphs
         self._tensor_verdicts = DeviceVerdicts()
         self._external_capture: ExternalGraphCapture | None = None
         self._tracked_body_names = scene_context.tracked_body_names
@@ -809,7 +838,12 @@ class MjwarpBackend(RenderProjection, SimBackend):
         # (captured pointers would otherwise keep reading the shared arrays).
         # Later DR writes are in-place ``assign`` uploads into the expanded
         # arrays and therefore stay graph-safe.
-        expand_model_fields(self._warp, self._device_model, self._num_envs)
+        expand_model_fields(
+            self._warp,
+            self._device_model,
+            self._num_envs,
+            fields=self._expanded_model_fields,
+        )
         if self._fixed_variant_realization is not None:
             assert self._fixed_variant_plan is not None
             install_fixed_variant_fields(
@@ -2624,6 +2658,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
         # Graphs recorded against replaced model or data arrays must never be
         # replayed, so release them before any early return below.
         self._release_cuda_graphs()
+        if not self._enable_internal_cuda_graphs:
+            self._cuda_graph_disable_reason = "internal CUDA graphs disabled by configuration"
+            return
         self._cuda_graph_disable_reason = "CUDA graph capture has not been initialized"
         eligible, reason = _cuda_graph_eligibility(self._warp, device)
         if not eligible:
@@ -2980,10 +3017,16 @@ class MjwarpBackend(RenderProjection, SimBackend):
         data = self._reset_scratch_data
         qpos_staging = self._reset_scratch_qpos_staging
         qvel_staging = self._reset_scratch_qvel_staging
-        assert data is not None
-        assert qpos_staging is not None and qvel_staging is not None
-        assert self._reset_scratch_reset_graph is not None
-        assert self._reset_scratch_forward_graph is not None
+        if (
+            data is None
+            or qpos_staging is None
+            or qvel_staging is None
+            or self._reset_scratch_reset_graph is None
+            or self._reset_scratch_forward_graph is None
+        ):
+            raise RuntimeError(
+                "mjwarp reset scratch forward requires initialized internal CUDA graphs"
+            )
 
         num_rows = len(qpos)
         np.copyto(qpos_staging[:num_rows], qpos)
@@ -3237,6 +3280,15 @@ class MjwarpBackend(RenderProjection, SimBackend):
             finally:
                 self._external_capture = None
 
+    def mjwarp_native_handles(self) -> MjwarpNativeHandles:
+        """Return read-only references to the underlying MuJoCo/MJWarp model and data."""
+        self._require_entity_healthy()
+        return MjwarpNativeHandles(
+            cpu_model=self._cpu_model,
+            device_model=self._device_model,
+            device_data=self._device_data,
+        )
+
     def tensor_validation_verdicts(self) -> DeviceVerdicts | None:
         if not self._defer_tensor_validation and not len(self._tensor_verdicts):
             return None
@@ -3367,7 +3419,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         """Expose whether fixed-address MJWarp graph replay is active."""
         return {
             "cuda_graph": TensorRuntimeDiagnostic(
-                requested=True,
+                requested=bool(self._enable_internal_cuda_graphs),
                 enabled=bool(self._cuda_graph_enabled),
                 disable_reason=self._cuda_graph_disable_reason,
             ),

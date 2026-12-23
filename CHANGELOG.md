@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added `MjwarpNativeHandles` and `MjwarpBackend.mjwarp_native_handles()`, plus opt-in `expanded_model_fields` (`mjwarp_expanded_model_fields`) and `enable_internal_cuda_graphs` (`mjwarp_enable_internal_cuda_graphs`) options (#641). `mjwarp_native_handles()` returns a frozen dataclass of read-only `(cpu_model, device_model, device_data)` references after the existing health check. `expanded_model_fields=None` retains the full default `EXPANDED_MODEL_FIELDS` and `OPTION_VEC_FIELDS` expansion, while an explicit sequence validates and expands only the requested `Model` or `opt.<field>` entries (including `()` to expand none). `enable_internal_cuda_graphs=False` skips internal CUDA graph capture and scratch allocation without warning, reports `requested=False` in `get_tensor_runtime_diagnostics()["cuda_graph"]`, keeps eager fallback active, and raises a clear `RuntimeError` if `_execute_reset_scratch_forward` is invoked directly without initialized graphs.
 - **License:** relicensed from Apache-2.0 to MITNC-1.0 (MIT + NO CLAUDE; SPDX `LicenseRef-MITNC-1.0`). Third-party code is unchanged: the MuJoCo-LiDAR attribution stays in `NOTICE`, and the MJWarp step-sampling kernels derived from the SONIC fork remain under Apache-2.0, whose text now ships in `licenses/Apache-2.0.txt`.
 
 ## 2.12.0 - 2026-12-18
