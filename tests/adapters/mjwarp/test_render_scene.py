@@ -231,6 +231,7 @@ def _resize_geoms(backend: MjwarpBackend, sizes: np.ndarray) -> None:
         torch.zeros_like(views["qvel"]),
         payload,
     )
+    backend.get_ray_geometry_state()
 
 
 def test_mjwarp_projection_pins_the_sizes_of_rendered_simulated_geoms(tmp_path: Path) -> None:

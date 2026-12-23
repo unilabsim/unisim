@@ -130,6 +130,93 @@ def test_extended_model_rows_bounds_and_contact_effect(backend) -> None:
     assert np.isfinite(backend._host_read_sensor("ball_force")).all()
 
 
+
+def test_device_geom_size_bounds_match_all_supported_primitives(tmp_path: Path) -> None:
+    warp.init()
+    if not warp.get_device().is_cuda:
+        pytest.skip("device geom-size bounds test requires CUDA")
+    path = tmp_path / "primitive-geom-sizes.xml"
+    path.write_text(
+        """<mujoco><worldbody>
+          <geom name='plane' type='plane' size='1 1 0.1'/>
+          <body name='root'><freejoint/>
+            <geom name='sphere' type='sphere' size='0.05'/>
+            <geom name='capsule' type='capsule' size='0.02 0.1' pos='1 0 0'/>
+            <geom name='ellipsoid' type='ellipsoid' size='0.02 0.03 0.04' pos='2 0 0'/>
+            <geom name='cylinder' type='cylinder' size='0.05 0.1' pos='3 0 0'/>
+            <geom name='box' type='box' size='0.05 0.06 0.07' pos='4 0 0'/>
+          </body>
+        </worldbody></mujoco>"""
+    )
+    backend = MjwarpBackend(SceneCfg(model_file=str(path)), 2, 0.005)
+    try:
+        row = torch.tensor([1], dtype=torch.int64, device="cuda")
+        views = backend.get_state_views(("qpos", "qvel"))
+        qpos = views["qpos"].index_select(0, row).clone()
+        qvel = views["qvel"].index_select(0, row).clone()
+        sizes = backend.get_default_geom_sizes()[None].copy()
+        values = {
+            "sphere": [0.12, 0.0, 0.0],
+            "capsule": [0.03, 0.08, 0.0],
+            "ellipsoid": [0.02, 0.03, 0.04],
+            "cylinder": [0.05, 0.07, 0.0],
+            "box": [0.06, 0.07, 0.08],
+        }
+        for name, value in values.items():
+            sizes[0, backend.get_geom_id(name)] = value
+        before_size = backend._device_model.geom_size.numpy().copy()
+        before_rbound = backend._device_model.geom_rbound.numpy().copy()
+        before_aabb = backend._device_model.geom_aabb.numpy().copy()
+
+        bad_size = sizes.copy()
+        plane = backend.get_geom_id("plane")
+        bad_size[0, plane, 0] += 0.1
+        with pytest.raises(NotImplementedError, match="non-primitive geometry was changed"):
+            backend.set_state_tensor(
+                row,
+                qpos,
+                qvel,
+                TensorResetRandomizationPayload(
+                    geom_size=torch.as_tensor(bad_size, dtype=torch.float32, device="cuda")
+                ),
+            )
+        np.testing.assert_array_equal(backend._device_model.geom_size.numpy(), before_size)
+
+        bad_size = sizes.copy()
+        bad_size[0, backend.get_geom_id("box"), 0] = -0.01
+        with pytest.raises(ValueError, match="non-negative primitive dimensions"):
+            backend.set_state_tensor(
+                row,
+                qpos,
+                qvel,
+                TensorResetRandomizationPayload(
+                    geom_size=torch.as_tensor(bad_size, dtype=torch.float32, device="cuda")
+                ),
+            )
+        np.testing.assert_array_equal(backend._device_model.geom_size.numpy(), before_size)
+
+        backend.set_state_tensor(
+            row,
+            qpos,
+            qvel,
+            TensorResetRandomizationPayload(
+                geom_size=torch.as_tensor(sizes, dtype=torch.float64, device="cuda")
+            ),
+        )
+        rbound, aabb = backend._geom_bounds.compute(
+            sizes,
+            before_size[[1]],
+            before_rbound[[1]],
+            before_aabb[[1]],
+        )
+        np.testing.assert_array_equal(backend._device_model.geom_size.numpy()[0], before_size[0])
+        np.testing.assert_allclose(backend._device_model.geom_size.numpy()[1], sizes[0])
+        np.testing.assert_allclose(backend._device_model.geom_rbound.numpy()[1], rbound[0], atol=1e-7)
+        np.testing.assert_allclose(backend._device_model.geom_aabb.numpy()[1], aabb[0], atol=1e-7)
+    finally:
+        backend.close()
+
+
 def test_device_geom_size_changes_selected_world_contact_effect(tmp_path: Path) -> None:
     warp.init()
     if not warp.get_device().is_cuda:
