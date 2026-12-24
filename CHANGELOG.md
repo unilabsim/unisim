@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.13.0 - 2026-12-24
 
 - Removed `torch.jit.script` wrapping from `unisim.utils.math` Torch rotation primitives so downstream callers can trace them directly with `torch.compile(fullgraph=True)` / TorchDynamo without graph breaks while keeping lazy Torch imports and identical NumPy/Torch semantics.
 - Extended the public `SimBackend` tensor-view and cold-path sensor contracts: added `TensorLifecycleCapabilities.direct_kinematics_views` and `explicit_view_publication`, `SimBackend.publish_tensor_views()`, `SimBackend.get_body_root_ids()`, optional `"xpos"`, `"xquat"`, `"cvel"`, `"subtree_com"`, `"lin_vel_w"`, `"ang_vel_w"`, and `"time"` fields in `state_fields` / `get_state_views()`, optional `"lin_vel_w"` / `"ang_vel_w"` in `TensorIOSpec.body_fields` and `HostBodyPoseViews`, and cold-path `active_sensor_names` XML sensor pruning (`MjSpec.delete`) on MuJoCo and MJWarp (failing closed when combined with `fixed_variant_plan`).
