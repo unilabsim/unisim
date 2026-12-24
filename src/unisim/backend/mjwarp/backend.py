@@ -64,6 +64,7 @@ from unisim.backend.graph_capture import (
     capture_scope_active,
     closing_capture,
     release_parked,
+    warp_stream_from_torch,
 )
 from unisim.backend.model_index import CompiledModelIndex
 from unisim.capabilities.inspection import (
@@ -3278,7 +3279,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         stream = torch.cuda.current_stream(device) if torch_stream is None else torch_stream
         if not isinstance(stream, torch.cuda.Stream) or stream.device != device:
             raise ValueError(f"mjwarp capture stream must be a torch.cuda.Stream on {device}")
-        warp_stream = self._warp.stream_from_torch(stream)
+        warp_stream = warp_stream_from_torch(self._warp, stream)
         if not warp_stream.is_capturing:
             raise GraphCaptureError(
                 "mjwarp torch_graph_capture_scope must run inside an active Torch CUDA graph "

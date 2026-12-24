@@ -70,6 +70,7 @@ from ..graph_capture import (
     capture_scope_active,
     closing_capture,
     release_parked,
+    warp_stream_from_torch,
 )
 from ..motrix.playback import run_motrix_playback
 from .dependencies import load_motrix_gpu_dependencies
@@ -2445,7 +2446,7 @@ class MotrixGpuBackend(SimBackend):
         stream = torch.cuda.current_stream(device) if torch_stream is None else torch_stream
         if not isinstance(stream, torch.cuda.Stream) or stream.device != device:
             raise ValueError(f"motrix_gpu capture stream must be a torch.cuda.Stream on {device}")
-        warp_stream = wp.stream_from_torch(stream)
+        warp_stream = warp_stream_from_torch(wp, stream)
         if not warp_stream.is_capturing:
             raise GraphCaptureError(
                 "motrix_gpu torch_graph_capture_scope must run inside an active "

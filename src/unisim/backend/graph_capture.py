@@ -26,6 +26,8 @@ the resources a backend owns.
 
 from __future__ import annotations
 
+import threading
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -250,6 +252,40 @@ def release_parked() -> None:
         _parked_releases.clear()
 
 
+_warp_stream_lock = threading.Lock()
+_warp_stream_cache: weakref.WeakValueDictionary[tuple[int, int], Any] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def warp_stream_from_torch(wp_module: Any, torch_stream: Any) -> Any:
+    """Return the canonical Warp Stream wrapper for ``torch_stream``.
+
+    Warp's ``Stream(cuda_stream=...)`` registers the raw ``cudaStream_t`` in a
+    non-refcounted table and unregisters it in ``__del__``. Re-wrapping a
+    pooled Torch capture stream while an earlier ``ExternalGraphCapture`` still
+    holds the same ``cudaStream_t`` would unregister the live stream as soon as
+    the earlier wrapper is garbage-collected or reassigned. Deduplicating via a
+    weak-value cache ensures a single live ``wp.Stream`` per ``(device, handle)``.
+    """
+    raw_handle = getattr(torch_stream, "cuda_stream", None)
+    dev = getattr(torch_stream, "device", None)
+    dev_index = getattr(dev, "index", None)
+    if raw_handle is None or dev_index is None:
+        return wp_module.stream_from_torch(torch_stream)
+    key = (int(dev_index), int(raw_handle))
+    with _warp_stream_lock:
+        ws = _warp_stream_cache.get(key)
+        if ws is not None:
+            return ws
+        ws = wp_module.stream_from_torch(torch_stream)
+        try:
+            _warp_stream_cache[key] = ws
+        except TypeError:
+            pass
+        return ws
+
+
 __all__ = [
     "CaptureSafeRelease",
     "DeviceVerdicts",
@@ -258,4 +294,5 @@ __all__ = [
     "capture_scope_active",
     "closing_capture",
     "release_parked",
+    "warp_stream_from_torch",
 ]

@@ -199,6 +199,7 @@ def test_mjwarp_active_sensor_pruning_eliminates_contact_sensors_and_sensor_pass
         tracked_body_names=("pelvis", "left_foot"),
         active_sensor_names=(),
     )
+    assert isinstance(pruned, MjwarpBackend)
     try:
         assert int(pruned._cpu_model.nsensor) == 0
         assert int(pruned._device_model.sensor_contact_acc_adr.size) == 0
@@ -407,6 +408,202 @@ def test_mjwarp_masked_set_const_and_capture_if_match_full_set_const_in_cuda_gra
     finally:
         fast.close()
         ref.close()
+
+
+def _build_mixed_block_layout_xml() -> str:
+    """Build a multi-tree model exercising compact, scalar, small-tiled, dense-tiled, and sparse."""
+    # 1. Compact 6-DoF floating box (freejoint -> diagonal mass block, Q_LD_BLOCK_COMPACT = -2).
+    # 2. Scalar 2-DoF serial pendulum (size=2, triangular -> scalar dense Cholesky).
+    # 3. Branched 3-DoF tree (size=3, non-compact & non-triangular -> small gather tile).
+    # 4. Dense 12-DoF branched tree (size=12 -> shared-memory tiled Cholesky).
+    # 5. Oversized 72-DoF branched tree (size=72 > 64 -> sparse L^T D L, Q_LD_BLOCK_SPARSE = -1).
+    #    1 root freejoint (6 DoF) + 11 branches of 6 hinges each (66 DoF) -> well-conditioned.
+    dense_branches = []
+    for b in range(2):
+        sign = 1 if b == 0 else -1
+        dense_branches.append(
+            f"""
+        <body name='dt_b{b}_0' pos='{0.15 * sign} 0 -0.1'>
+          <joint name='dt_j{b}_0' type='hinge' axis='0 1 0' damping='0.1' armature='0.02'/>
+          <geom type='capsule' fromto='0 0 0 0 0 -0.15' size='0.02' mass='0.5'/>
+          <body name='dt_b{b}_1' pos='0 0 -0.15'>
+            <joint name='dt_j{b}_1' type='hinge' axis='1 0 0' damping='0.1' armature='0.02'/>
+            <geom type='capsule' fromto='0 0 0 0 0 -0.15' size='0.02' mass='0.4'/>
+            <body name='dt_b{b}_2' pos='0 0 -0.15'>
+              <joint name='dt_j{b}_2' type='hinge' axis='0 1 0' damping='0.1' armature='0.02'/>
+              <geom type='box' size='0.03 0.03 0.02' mass='0.3'/>
+            </body>
+          </body>
+        </body>"""
+        )
+
+    sparse_branches = []
+    for b in range(11):
+        ang = 2.0 * np.pi * b / 11.0
+        bx, by = 0.25 * np.cos(ang), 0.25 * np.sin(ang)
+        inner = ""
+        for k in reversed(range(6)):
+            axis = "0 1 0" if k % 2 == 0 else "1 0 0"
+            pos = f"{bx:.3f} {by:.3f} -0.05" if k == 0 else "0 0 -0.12"
+            inner = f"""
+          <body name='sp_b{b}_{k}' pos='{pos}'>
+            <joint name='sp_j{b}_{k}' type='hinge' axis='{axis}' damping='0.1' armature='0.05'/>
+            <geom type='capsule' fromto='0 0 0 0 0 -0.12' size='0.015' mass='0.35'/>
+            {inner}
+          </body>"""
+        sparse_branches.append(inner)
+
+    return f"""<mujoco model='mixed-minv-layouts'>
+  <option timestep='0.005' gravity='0 0 -9.81'/>
+  <worldbody>
+    <body name='compact_box' pos='-2 0 1.0'>
+      <freejoint name='compact_free'/>
+      <geom type='box' size='0.1 0.1 0.1' mass='2.0'/>
+    </body>
+    <body name='scalar_root' pos='-1 0 1.0'>
+      <joint name='sc_j0' type='hinge' axis='0 1 0' armature='0.02'/>
+      <geom type='capsule' fromto='0 0 0 0 0 -0.2' size='0.02' mass='1.0'/>
+      <body name='scalar_child' pos='0 0 -0.2'>
+        <joint name='sc_j1' type='hinge' axis='0 1 0' armature='0.02'/>
+        <geom type='capsule' fromto='0 0 0 0 0 -0.2' size='0.02' mass='0.8'/>
+      </body>
+    </body>
+    <body name='small_tile_root' pos='0 0 1.0'>
+      <joint name='st_j0' type='hinge' axis='0 1 0' armature='0.02'/>
+      <geom type='box' size='0.05 0.05 0.05' mass='1.0'/>
+      <body name='small_tile_a' pos='0.1 0 0'>
+        <joint name='st_ja' type='hinge' axis='1 0 0' armature='0.02'/>
+        <geom type='box' size='0.03 0.03 0.03' mass='0.4'/>
+      </body>
+      <body name='small_tile_b' pos='-0.1 0 0'>
+        <joint name='st_jb' type='hinge' axis='1 0 0' armature='0.02'/>
+        <geom type='box' size='0.03 0.03 0.03' mass='0.4'/>
+      </body>
+    </body>
+    <body name='dense_tile_base' pos='1 0 1.0'>
+      <freejoint name='dt_free'/>
+      <geom type='box' size='0.12 0.08 0.06' mass='3.5'/>
+      {"".join(dense_branches)}
+    </body>
+    <body name='sparse_base' pos='3 0 1.5'>
+      <freejoint name='sp_free'/>
+      <geom type='sphere' size='0.15' mass='6.0'/>
+      {"".join(sparse_branches)}
+    </body>
+  </worldbody>
+  <actuator>
+    <motor name='act_sc' joint='sc_j0' gear='10'/>
+    <motor name='act_st' joint='st_ja' gear='10'/>
+    <motor name='act_dt' joint='dt_j0_0' gear='10'/>
+    <motor name='act_sp' joint='sp_j0_0' gear='10'/>
+  </actuator>
+</mujoco>"""
+
+
+def test_mjwarp_fused_minv_all_four_block_layouts_in_cuda_graph(tmp_path: Path) -> None:
+    """Verify fused tiled + compact + scalar + sparse M^{-1} parity inside torch.cuda.graph."""
+    _, torch = _require_mjwarp_cuda()
+    from mujoco_warp._src import types as mjw_types
+
+    n_envs = 8
+    model_path = tmp_path / "mixed_minv.xml"
+    model_path.write_text(_build_mixed_block_layout_xml(), encoding="utf-8")
+
+    # Test randomizing base_com / base_mass on BOTH the dense-tiled tree and the sparse tree.
+    for base_name in ("dense_tile_base", "sparse_base"):
+        fast = MjwarpBackend(
+            SceneCfg(model_file=str(model_path)),
+            num_envs=n_envs,
+            sim_dt=0.005,
+            base_name=base_name,
+            active_sensor_names=(),
+            defer_tensor_validation=True,
+        )
+        ref = MjwarpBackend(
+            SceneCfg(model_file=str(model_path)),
+            num_envs=n_envs,
+            sim_dt=0.005,
+            base_name=base_name,
+            active_sensor_names=(),
+            defer_tensor_validation=True,
+        )
+        try:
+            # Confirm all 4 block layouts are genuinely active in this model.
+            qld_adr = fast._device_model.qLD_block_adr.numpy()
+            assert int(mjw_types.Q_LD_BLOCK_COMPACT) in qld_adr
+            assert int(mjw_types.Q_LD_BLOCK_SPARSE) in qld_adr
+            assert np.any(qld_adr >= 0)
+            runner = fast._masked_set_const
+            assert runner is not None
+            tiled_sizes = {spec[0] for spec in runner._tiled_minv_specs}
+            assert {3, 12}.issubset(tiled_sizes)
+            assert runner._has_nontiled_blocks is True
+
+            ref._masked_set_const = None
+            ref._cuda_graph_enabled = False
+
+            mask = torch.zeros((n_envs,), dtype=torch.bool, device="cuda")
+            qpos_buf = fast.get_state_views("qpos")["qpos"].clone()
+            qvel_buf = fast.get_state_views("qvel")["qvel"].clone()
+            com_delta = torch.zeros((n_envs, 3), dtype=torch.float32, device="cuda")
+            mass_delta = torch.zeros((n_envs,), dtype=torch.float32, device="cuda")
+            payload = TensorResetRandomizationPayload(
+                base_com_offset=com_delta, base_mass_delta=mass_delta
+            )
+
+            # Warmup once eagerly before graph capture.
+            mask[0] = True
+            com_delta[0] = torch.tensor([0.02, -0.015, 0.01], device="cuda")
+            mass_delta[0] = 0.6
+            for b in (fast, ref):
+                b.set_state_tensor_mask(mask, qpos_buf, qvel_buf, payload)
+                b.publish_tensor_views()
+            torch.cuda.synchronize()
+
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g), fast.torch_graph_capture_scope() as capture:
+                fast.set_state_tensor_mask(mask, qpos_buf, qvel_buf, payload)
+                fast.publish_tensor_views()
+            torch.cuda.synchronize()
+
+            for k_done in (0, 1, 3, n_envs):
+                mask.zero_()
+                if k_done > 0:
+                    mask[:k_done] = True
+                com_delta.copy_(
+                    torch.linspace(
+                        -0.025, 0.025, n_envs * 3, dtype=torch.float32, device="cuda"
+                    ).reshape(n_envs, 3)
+                )
+                mass_delta.copy_(
+                    torch.linspace(-0.2, 0.9, n_envs, dtype=torch.float32, device="cuda")
+                )
+                g.replay()
+                capture.replay_host_transitions()
+                fast.flush_tensor_validation()
+
+                ref.set_state_tensor_mask(mask, qpos_buf, qvel_buf, payload)
+                ref.publish_tensor_views()
+                ref.flush_tensor_validation()
+                torch.cuda.synchronize()
+
+                for field in (
+                    "body_mass",
+                    "body_ipos",
+                    "body_subtreemass",
+                    "dof_invweight0",
+                    "body_invweight0",
+                    "actuator_acc0",
+                ):
+                    np.testing.assert_allclose(
+                        getattr(fast._device_model, field).numpy(),
+                        getattr(ref._device_model, field).numpy(),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+        finally:
+            fast.close()
+            ref.close()
 
 
 def test_mjwarp_publish_tensor_views_keeps_static_pointers_fresh_and_clean_reads_skip_refresh(

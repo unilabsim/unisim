@@ -12,12 +12,18 @@ all-False reset masks via ``wp.capture_if``.
 from __future__ import annotations
 
 import dataclasses
+import functools
 from typing import Any
 
+import numpy as np
 import warp as wp
 from mujoco_warp._src import set_const as mjw_set_const
 from mujoco_warp._src import smooth as mjw_smooth
 from mujoco_warp._src import types as mjw_types
+
+# Upper bound for shared-memory tiled M^{-1} inversion (2 * 64^2 * 4B = 32 KB smem).
+_TILED_MINV_MAX_SIZE = min(int(mjw_types.M_BLOCK_DENSE_MAX), 64)
+_TILED_MINV_BLOCK_DIM = 32
 
 
 @wp.kernel(enable_backward=False)
@@ -312,29 +318,168 @@ def _restore_mocap_masked(
     mocap_quat_out[worldid, mocapid] = mocap_quat_saved_in[worldid, mocapid]
 
 
+@functools.lru_cache(maxsize=None)
+def _make_invert_tile_cholesky_masked(block_size: int) -> Any:
+    """Build a cached shared-memory tiled masked ``M^{-1}`` kernel for ``block_size``."""
+    block_area = block_size * block_size
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _invert_tile_cholesky_masked(
+        mask: wp.array[bool],
+        qld_block_adr: wp.array[int],
+        minv_block_adr: wp.array[int],
+        block_dof: wp.array[int],
+        eye_in: wp.array2d[float],
+        qld_in: wp.array2d[float],
+        minv_out: wp.array2d[float],
+    ):
+        worldid, blk = wp.tid()
+        if not mask[worldid]:
+            return
+        start = block_dof[blk]
+        chol = wp.tile_reshape(
+            wp.tile_load(
+                qld_in[worldid],
+                shape=(block_area,),
+                offset=(qld_block_adr[start],),
+                storage="shared",
+            ),
+            (block_size, block_size),
+        )
+        rhs = wp.tile_load(
+            eye_in,
+            shape=(block_size, block_size),
+            offset=(0, 0),
+            storage="shared",
+        )
+        wp.tile_cholesky_solve_inplace(chol, rhs, fill_mode="upper")
+        wp.tile_store(
+            minv_out[worldid],
+            wp.tile_reshape(rhs, (block_area,)),
+            offset=(minv_block_adr[start],),
+        )
+
+    return _invert_tile_cholesky_masked
+
+
 @wp.kernel(enable_backward=False)
-def _store_inv_m_column_masked(
+def _invert_m_all_masked(
     mask: wp.array[bool],
+    skip_dof: wp.array[bool],
+    qld_width: int,
+    qld_block_total: int,
+    qld_block_compact: int,
+    qld_block_sparse: int,
     dof_treeid: wp.array[int],
     tree_dofadr: wp.array[int],
     tree_dofnum: wp.array[int],
     minv_block_adr: wp.array[int],
-    colid: int,
-    col_in: wp.array2d[float],
+    qld_block_adr: wp.array[int],
+    m_rowadr: wp.array[int],
+    m_rownnz: wp.array[int],
+    dof_parentid: wp.array[int],
+    qld_in: wp.array2d[float],
+    qldiaginv_in: wp.array2d[float],
     minv_out: wp.array2d[float],
-    unit_out: wp.array2d[float],
 ):
-    worldid, dofid = wp.tid()
-    if not mask[worldid]:
+    """Fused 1-launch masked ``M^{-1}`` inversion for non-tiled Cholesky/LDL layouts.
+
+    One thread per ``(worldid, col_dof)`` computes column ``col = col_dof - start``
+    of the kinematic tree's inverse mass matrix directly in place in ``minv_out``.
+    Handles:
+    - pure diagonal / compact diagonal blocks (``qld_width == 0`` or ``Q_LD_BLOCK_COMPACT``),
+    - small scalar or non-tiled dense upper-triangular Cholesky blocks (``factor_adr >= 0``), and
+    - sparse ``L^T D L`` oversized trees (``Q_LD_BLOCK_SPARSE``).
+
+    DOFs already inverted by ``_invert_tile_cholesky_masked`` exit immediately via
+    ``skip_dof[col_dof]``, and non-reset worlds early-return on instruction 1.
+    """
+    worldid, col_dof = wp.tid()
+    if not mask[worldid] or skip_dof[col_dof]:
         return
-    treeid = dof_treeid[dofid]
+    treeid = dof_treeid[col_dof]
     start = tree_dofadr[treeid]
     size = tree_dofnum[treeid]
-    if (colid >= 0) and (colid < size):
-        minv_out[worldid, minv_block_adr[dofid] + (dofid - start) * size + colid] = col_in[
-            worldid, dofid
-        ]
-    unit_out[worldid, dofid] = wp.where((dofid - start) == (colid + 1), 1.0, 0.0)
+    col = col_dof - start
+    minv_adr = minv_block_adr[col_dof]
+    factor_adr = qld_block_adr[col_dof]
+
+    # Case 1: diagonal / compact block (M is diagonal, reciprocal stored in qLDiagInv).
+    if qld_width == 0 or factor_adr == qld_block_compact:
+        for i in range(size):
+            minv_out[worldid, minv_adr + i * size + col] = wp.where(
+                i == col, qldiaginv_in[worldid, col_dof], 0.0
+            )
+        return
+
+    # Case 2: dense scalar or tiled Cholesky block (upper-triangular U, M = U^T U).
+    if factor_adr >= 0:
+        # Forward substitution: U^T y = e_col. Entries 0..col-1 are identically 0.
+        for i in range(col, size):
+            if i == col:
+                val = float(1.0)
+            else:
+                val = float(0.0)
+                for k in range(col, i):
+                    val -= (
+                        qld_in[worldid, factor_adr + k * size + i]
+                        * minv_out[worldid, minv_adr + k * size + col]
+                    )
+            minv_out[worldid, minv_adr + i * size + col] = (
+                val / qld_in[worldid, factor_adr + i * size + i]
+            )
+
+        # Backward substitution: U x = y, overwriting column col of minv_out in place.
+        for rev in range(size):
+            i = size - 1 - rev
+            val = minv_out[worldid, minv_adr + i * size + col] if i >= col else float(0.0)
+            for k in range(i + 1, size):
+                val -= (
+                    qld_in[worldid, factor_adr + i * size + k]
+                    * minv_out[worldid, minv_adr + k * size + col]
+                )
+            minv_out[worldid, minv_adr + i * size + col] = (
+                val / qld_in[worldid, factor_adr + i * size + i]
+            )
+        return
+
+    # Case 3: sparse L^T D L block (oversized tree with size > M_BLOCK_DENSE_MAX).
+    if factor_adr == qld_block_sparse:
+        for i in range(size):
+            minv_out[worldid, minv_adr + i * size + col] = wp.where(i == col, 1.0, 0.0)
+
+        # Upward pass (leaves -> root): only k <= col_dof can be non-zero.
+        for rev in range(col + 1):
+            k = col_dof - rev
+            xk = minv_out[worldid, minv_adr + (k - start) * size + col]
+            if xk != 0.0:
+                madr = m_rowadr[k] + m_rownnz[k] - 2
+                parent = dof_parentid[k]
+                while parent >= 0:
+                    minv_out[worldid, minv_adr + (parent - start) * size + col] -= (
+                        qld_in[worldid, qld_block_total + madr] * xk
+                    )
+                    parent = dof_parentid[parent]
+                    madr -= 1
+
+        # Diagonal scaling: entries i > col are still 0.
+        for i in range(col + 1):
+            minv_out[worldid, minv_adr + i * size + col] *= qldiaginv_in[worldid, start + i]
+
+        # Downward pass (root -> leaves): parent < k is already finalized.
+        for i in range(size):
+            k = start + i
+            val = minv_out[worldid, minv_adr + i * size + col]
+            madr = m_rowadr[k] + m_rownnz[k] - 2
+            parent = dof_parentid[k]
+            while parent >= 0:
+                val -= (
+                    qld_in[worldid, qld_block_total + madr]
+                    * minv_out[worldid, minv_adr + (parent - start) * size + col]
+                )
+                parent = dof_parentid[parent]
+                madr -= 1
+            minv_out[worldid, minv_adr + i * size + col] = val
 
 
 @wp.kernel(enable_backward=False)
@@ -685,12 +830,41 @@ class MaskedSetConstRunner:
         minv_total = int(device_model.Minv_block_total)
         if self._nv > 0 and minv_total > 0:
             self._minv = wp.empty((self._nworld, minv_total), dtype=float, device=self._device)
-            self._unit = wp.empty((self._nworld, self._nv), dtype=float, device=self._device)
-            self._col = wp.empty((self._nworld, self._nv), dtype=float, device=self._device)
         else:
             self._minv = None
-            self._unit = None
-            self._col = None
+
+        # Pre-plan shared-memory tiled dense Cholesky inversion per unique tile size,
+        # leaving compact / small-scalar / oversized-sparse trees to _invert_m_all_masked.
+        tiled_specs: list[tuple[int, wp.array, wp.array, Any]] = []
+        skip_dof_np = np.zeros((self._nv,), dtype=bool)
+        if self._nv > 0 and self._minv is not None and int(device_data.qLD.shape[1]) > 0:
+            for tile in getattr(device_model, "M_tiles", ()):
+                tile_size = int(tile.size)
+                if (
+                    int(tile.elemid.size) > 0
+                    and 2 <= tile_size <= _TILED_MINV_MAX_SIZE
+                    and int(tile.adr.size) > 0
+                ):
+                    eye_wp = wp.array(
+                        np.eye(tile_size, dtype=np.float32), dtype=float, device=self._device
+                    )
+                    tiled_specs.append(
+                        (
+                            tile_size,
+                            tile.adr,
+                            eye_wp,
+                            _make_invert_tile_cholesky_masked(tile_size),
+                        )
+                    )
+                    for start in tile.adr.numpy().tolist():
+                        skip_dof_np[int(start) : int(start) + tile_size] = True
+        self._tiled_minv_specs: tuple[tuple[int, wp.array, wp.array, Any], ...] = tuple(tiled_specs)
+        self._has_nontiled_blocks = bool(self._nv > 0 and not np.all(skip_dof_np))
+        self._nontiled_skip_dof = (
+            wp.array(skip_dof_np, dtype=bool, device=self._device)
+            if self._has_nontiled_blocks
+            else None
+        )
 
     @property
     def sleep_model(self) -> Any:
@@ -828,24 +1002,47 @@ class MaskedSetConstRunner:
                 device=dev,
             )
 
-        # Masked inv_m using preallocated scratch buffers (zero allocations).
-        assert self._unit is not None and self._col is not None
-        for colid in range(-1, self._minv_dofmax):
-            if colid >= 0:
-                mjw_smooth.solve_m(ms, d, self._col, self._unit)
+        # Fused masked M^{-1} inversion: shared-memory tile solve for dense tiled blocks
+        # plus 1-launch fallback for compact / small-scalar / oversized-sparse trees.
+        for _tile_size, block_dof, eye_wp, tile_kernel in self._tiled_minv_specs:
+            wp.launch_tiled(
+                tile_kernel,
+                dim=(self._nworld, int(block_dof.size)),
+                inputs=[
+                    mask,
+                    m.qLD_block_adr,
+                    m.Minv_block_adr,
+                    block_dof,
+                    eye_wp,
+                    d.qLD,
+                ],
+                outputs=[self._minv],
+                block_dim=_TILED_MINV_BLOCK_DIM,
+                device=dev,
+            )
+        if self._has_nontiled_blocks and self._nontiled_skip_dof is not None:
             wp.launch(
-                _store_inv_m_column_masked,
+                _invert_m_all_masked,
                 dim=(self._nworld, self._nv),
                 inputs=[
                     mask,
+                    self._nontiled_skip_dof,
+                    int(d.qLD.shape[1]),
+                    int(m.qLD_block_total),
+                    int(mjw_types.Q_LD_BLOCK_COMPACT),
+                    int(mjw_types.Q_LD_BLOCK_SPARSE),
                     m.dof_treeid,
                     m.tree_dofadr,
                     m.tree_dofnum,
                     m.Minv_block_adr,
-                    colid,
-                    self._col,
+                    m.qLD_block_adr,
+                    m.M_rowadr,
+                    m.M_rownnz,
+                    m.dof_parentid,
+                    d.qLD,
+                    d.qLDiagInv,
                 ],
-                outputs=[self._minv, self._unit],
+                outputs=[self._minv],
                 device=dev,
             )
 
