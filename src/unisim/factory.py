@@ -217,6 +217,20 @@ def _create_backend(
         mjwarp_enable_internal_cuda_graphs, bool
     ):
         raise TypeError("mjwarp_enable_internal_cuda_graphs must be bool or None")
+    active_sensor_names = kwargs.pop("active_sensor_names", None)
+    if active_sensor_names is not None:
+        if isinstance(active_sensor_names, (str, bytes)) or not isinstance(
+            active_sensor_names, Sequence
+        ):
+            raise TypeError("active_sensor_names must be a sequence of sensor names or None")
+        if any(not isinstance(name, str) or not name for name in active_sensor_names):
+            raise ValueError("active_sensor_names must contain non-empty sensor names")
+        if len(set(active_sensor_names)) != len(active_sensor_names):
+            raise ValueError(f"active_sensor_names must be unique: {tuple(active_sensor_names)}")
+        if backend_type not in {"mujoco", "mjwarp"}:
+            raise TypeError(
+                "active_sensor_names is only supported by the mujoco and mjwarp backends"
+            )
     newton_device = kwargs.pop("newton_device", None)
     newton_nconmax = kwargs.pop("newton_nconmax", None)
     newton_njmax = kwargs.pop("newton_njmax", None)
@@ -269,6 +283,8 @@ def _create_backend(
             kwargs["add_body_sensors"] = True
             if tracked_body_names is not None:
                 kwargs["tracked_body_names"] = tracked_body_names
+        if active_sensor_names is not None:
+            kwargs["active_sensor_names"] = tuple(active_sensor_names)
         kwargs["refresh_pre_step_body_state"] = refresh_pre_step_body_state
         if position_actuator_gains is not None:
             kwargs["position_actuator_gains"] = position_actuator_gains
@@ -385,6 +401,8 @@ def _create_backend(
             kwargs["expanded_model_fields"] = mjwarp_expanded_model_fields
         if mjwarp_enable_internal_cuda_graphs is not None:
             kwargs["enable_internal_cuda_graphs"] = mjwarp_enable_internal_cuda_graphs
+        if active_sensor_names is not None:
+            kwargs["active_sensor_names"] = tuple(active_sensor_names)
         return MjwarpBackend(cast(SceneCfg, scene), num_envs, sim_dt, **kwargs)
     if backend_type == "newton":
         from .backend.newton.backend import NewtonBackend

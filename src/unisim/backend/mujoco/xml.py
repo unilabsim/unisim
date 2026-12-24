@@ -509,6 +509,42 @@ def materialize_hfield_attached_scene(
     return model, generated.terrain_origins
 
 
+def prune_unused_sensors(
+    model_file: str,
+    active_sensor_names: Sequence[str],
+) -> str:
+    """Materialize a temporary model XML keeping only ``active_sensor_names``.
+
+    Uses ``mujoco.MjSpec.from_file`` so sensors declared across ``<include>``
+    files are pruned cleanly before compilation. Unknown names in
+    ``active_sensor_names`` fail closed with ``ValueError``.
+    """
+    if isinstance(active_sensor_names, (str, bytes)) or not isinstance(
+        active_sensor_names, Sequence
+    ):
+        raise TypeError("active_sensor_names must be a sequence of sensor names")
+    requested = tuple(active_sensor_names)
+    if any(not isinstance(name, str) or not name for name in requested):
+        raise ValueError("active_sensor_names must contain non-empty sensor names")
+    if len(set(requested)) != len(requested):
+        raise ValueError(f"active_sensor_names must be unique: {requested}")
+
+    mujoco = _mujoco_module()
+    spec = mujoco.MjSpec.from_file(model_file)
+    available = {sensor.name for sensor in spec.sensors if sensor.name}
+    missing = [name for name in requested if name not in available]
+    if missing:
+        raise ValueError(
+            f"active_sensor_names reference sensors missing from the model: {missing}; "
+            f"available={sorted(available)}"
+        )
+    keep = set(requested)
+    for sensor in list(spec.sensors):
+        if sensor.name not in keep:
+            spec.delete(sensor)
+    return _materialize_spec_xml(spec, model_file)
+
+
 def bind_tracking_sensors(
     model_file: str,
     baselink_name: str | None = None,
