@@ -129,12 +129,28 @@ def _record_routes(backend: MjwarpBackend, monkeypatch: pytest.MonkeyPatch) -> d
             capture_launch(graph, *args, **kwargs),
         )[1],
     )
+    if backend._masked_set_const is not None:
+        orig_run = backend._masked_set_const.run_masked
+        monkeypatch.setattr(
+            backend._masked_set_const,
+            "run_masked",
+            lambda mask, *, level, restore_qpos=True: (
+                recorded["kernel"].append(
+                    ("masked_set_const", {"level": level, "restore_qpos": restore_qpos})
+                ),
+                orig_run(mask, level=level, restore_qpos=restore_qpos),
+            )[1],
+        )
     return recorded
 
 
-def _launched_variants(backend: MjwarpBackend, graph_launches: list) -> list[tuple[int, bool]]:
-    """Refresh variants whose backend-owned graph was handed to ``capture_launch``."""
-    return [key for key, graph in backend._set_const_graphs.items() if graph in graph_launches]
+def _launched_variants(backend: MjwarpBackend, graph_launches: list) -> list[int]:
+    """Masked set_const levels whose backend-owned graph was handed to ``capture_launch``."""
+    return [
+        level
+        for level, graph in backend._masked_set_const_graphs.items()
+        if graph in graph_launches
+    ]
 
 
 def _set_const_calls(recorded: dict[str, list]) -> list[dict]:
@@ -290,10 +306,12 @@ def test_backend_owns_one_graph_per_refresh_variant(tmp_path: Path) -> None:
     try:
         _require_graphs(backend)
         assert backend._refresh_graph is not None
-        assert set(backend._set_const_graphs) == set(_REFRESH_VARIANTS)
+        assert set(backend._masked_set_const_graphs) == {2, 1}
+        assert backend._masked_kinematics_refresh_graph is not None
         handles = [
             backend._refresh_graph,
-            *backend._set_const_graphs.values(),
+            *backend._masked_set_const_graphs.values(),
+            backend._masked_kinematics_refresh_graph,
             backend._step_graph,
             backend._forward_graph,
             backend._reset_graph,
@@ -410,30 +428,27 @@ def test_device_dr_reset_replays_the_matching_constant_graph(
 
         _dr_reset(backend, reset_kind, level, tensors)
 
-        groups = backend._mujoco_warp.SetConstGroup
-        assert _launched_variants(backend, recorded["launch"]) == [(level, False)]
+        assert _launched_variants(backend, recorded["launch"]) == [level]
         assert _set_const_calls(recorded) == []
-        # No consumer has read yet, so Data derived state still holds the
-        # qpos0-computed values the restore-less pass leaves behind.
         replayed = _constant_snapshot(backend)
         _assert_constants_match_cpu_set_const(backend, model_file, 3, level)
 
-        # The same model rows through the eager pass reproduce the graph bit for bit.
+        # The eager masked runner reproduces the graphed constants bit for bit on reset rows.
         backend._cuda_graph_enabled = False
-        backend._refresh_derived_constants(level, restore=False)
+        backend._refresh_derived_constants(
+            level, restore=False, reset_mask_device=backend._reset_mask_device
+        )
         eager = _constant_snapshot(backend)
         backend._cuda_graph_enabled = True
-        expected_groups = groups.ALL if level == 2 else groups.KIN0 | groups.INERT0
-        assert _set_const_calls(recorded) == [{"groups": expected_groups, "restore": False}]
-        for name in replayed:
+        assert ("masked_set_const", {"level": level, "restore_qpos": False}) in recorded["kernel"]
+        for name in _CONSTANT_FIELDS:
             np.testing.assert_array_equal(replayed[name], eager[name])
 
-        # The first tensor read republishes the live state, so no qpos0-computed
-        # value is observable through the public views.
+        # The first tensor read republishes the live state.
         ctrl = torch.zeros((NUM_ENVS, 1), device="cuda")
         backend.step_tensor(ctrl, nsteps=1)["completion"].wait_before_read()
         _assert_public_views_match_cpu_forward(backend, _read_public(backend))
-        assert _launched_variants(backend, recorded["launch"]) == [(level, False)]
+        assert _launched_variants(backend, recorded["launch"]) == [level]
     finally:
         backend.close()
 
@@ -480,13 +495,9 @@ def test_host_dr_reset_replays_the_restoring_constant_graph(
         )
 
         groups = backend._mujoco_warp.SetConstGroup
-        if graphs:
-            assert _launched_variants(backend, recorded["launch"]) == [(level, True)]
-            assert _set_const_calls(recorded) == []
-        else:
-            expected = groups.ALL if level == 2 else groups.KIN0 | groups.INERT0
-            assert _launched_variants(backend, recorded["launch"]) == []
-            assert _set_const_calls(recorded) == [{"groups": expected, "restore": True}]
+        expected = groups.ALL if level == 2 else groups.KIN0 | groups.INERT0
+        assert _launched_variants(backend, recorded["launch"]) == []
+        assert _set_const_calls(recorded) == [{"groups": expected, "restore": True}]
     finally:
         backend.close()
 
@@ -618,14 +629,15 @@ def test_external_capture_records_the_eager_refresh_kernels_without_a_nested_gra
             with backend.torch_graph_capture_scope() as capture:
                 _cycle(backend, inputs)
         assert recorded["launch"] == []
+        # Final-state refresh runs ONCE (clean get_state_views("sensordata") does
+        # not duplicate it) and DR runs masked_set_const inside capture_if.
         assert [name for name, _ in recorded["kernel"]] == [
             *_FINAL_STATE_KERNELS,
-            *_FINAL_STATE_KERNELS,
-            "set_const",
+            "masked_set_const",
         ]
         assert capture.host_transition_names == (
             "mjwarp.step_tensor",
-            "mjwarp.reset_randomization.model_rows",
+            "mjwarp.publish_tensor_views",
             "mjwarp.reset_randomization.mirrors",
             "mjwarp.set_state_tensor_mask",
         )
@@ -668,17 +680,18 @@ def test_reinitializing_cuda_graphs_retires_the_previous_refresh_graphs(
     try:
         _require_graphs(backend)
         previous_refresh = backend._refresh_graph
-        previous_constants = dict(backend._set_const_graphs)
+        previous_constants = dict(backend._masked_set_const_graphs)
+        previous_masked_kin = backend._masked_kinematics_refresh_graph
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             backend._initialize_cuda_graphs(backend._warp.get_device())
         assert backend._cuda_graph_enabled
         assert not [item for item in caught if "CUDA graphs disabled" in str(item.message)]
         assert backend._refresh_graph is not previous_refresh
-        assert set(backend._set_const_graphs) == set(_REFRESH_VARIANTS)
+        assert backend._masked_kinematics_refresh_graph is not previous_masked_kin
+        assert set(backend._masked_set_const_graphs) == {2, 1}
         assert all(
-            backend._set_const_graphs[key] is not previous_constants[key]
-            for key in _REFRESH_VARIANTS
+            backend._masked_set_const_graphs[key] is not previous_constants[key] for key in (2, 1)
         )
 
         recorded = _record_routes(backend, monkeypatch)
@@ -689,8 +702,9 @@ def test_reinitializing_cuda_graphs_retires_the_previous_refresh_graphs(
             _dr_reset(backend, "mask", level, _reset_tensors(backend))
         launches = recorded["launch"]
         assert launches.count(backend._refresh_graph) >= 1
-        assert _launched_variants(backend, launches) == [(2, False), (1, False)]
+        assert _launched_variants(backend, launches) == [2, 1]
         assert previous_refresh not in launches
+        assert previous_masked_kin not in launches
         assert all(graph not in launches for graph in previous_constants.values())
         assert _set_const_calls(recorded) == []
         # The recaptured graphs still publish correct values.
@@ -734,10 +748,9 @@ def test_reinitializing_without_graphs_keeps_every_refresh_eager(
         assert backend._step_graph is None
         assert backend._forward_graph is None
         assert backend._reset_graph is None
-        assert backend._reset_scratch_reset_graph is None
-        assert backend._reset_scratch_forward_graph is None
         assert backend._refresh_graph is None
-        assert backend._set_const_graphs == {}
+        assert backend._masked_set_const_graphs == {}
+        assert backend._masked_kinematics_refresh_graph is None
 
         recorded = _record_routes(backend, monkeypatch)
         ctrl = torch.full((NUM_ENVS, 1), 0.3, device="cuda")
@@ -745,9 +758,10 @@ def test_reinitializing_without_graphs_keeps_every_refresh_eager(
         backend.get_tracked_body_views()
         _dr_reset(backend, "mask", 2, _reset_tensors(backend))
         assert recorded["launch"] == []
-        assert [name for name, _ in recorded["kernel"]] == [*_FINAL_STATE_KERNELS, "set_const"]
-        groups = backend._mujoco_warp.SetConstGroup
-        assert _set_const_calls(recorded) == [{"groups": groups.ALL, "restore": False}]
+        assert [name for name, _ in recorded["kernel"]] == [
+            *_FINAL_STATE_KERNELS,
+            "masked_set_const",
+        ]
         ctrl = torch.zeros((NUM_ENVS, 1), device="cuda")
         backend.step_tensor(ctrl, nsteps=1)["completion"].wait_before_read()
         _assert_public_views_match_cpu_forward(backend, _read_public(backend))

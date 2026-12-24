@@ -268,13 +268,8 @@ def test_disable_internal_cuda_graphs_skips_capture_and_uses_eager_fallback() ->
     backend = MjwarpBackend.__new__(MjwarpBackend)
     backend._enable_internal_cuda_graphs = False
     backend._overflow_check_interval = 0
-    backend._reset_scratch_capacity = 8
-    backend._reset_scratch_data = None
-    backend._reset_scratch_qpos_staging = None
-    backend._reset_scratch_qvel_staging = None
-    backend._reset_scratch_reset_graph = None
-    backend._reset_scratch_forward_graph = None
     backend._device_model = object()
+    backend._device_model_nosens = None
     backend._device_data = object()
     backend._external_capture = None
     backend._floating_root_servos = {}
@@ -282,6 +277,7 @@ def test_disable_internal_cuda_graphs_skips_capture_and_uses_eager_fallback() ->
     backend._contact_wrench_views = None
     backend._contact_record_guard = None
     backend._contact_record_frozen = False
+    backend._skip_intermediate_sensors = False
 
     recorded_steps: list[str] = []
 
@@ -310,8 +306,8 @@ def test_disable_internal_cuda_graphs_skips_capture_and_uses_eager_fallback() ->
     assert backend._step_graph is None
     assert backend._forward_graph is None
     assert backend._reset_graph is None
-    assert backend._set_const_graphs == {}
-    assert backend._can_use_reset_scratch(1) is False
+    assert backend._masked_set_const_graphs == {}
+    assert backend._masked_kinematics_refresh_graph is None
 
     diag = backend.get_tensor_runtime_diagnostics()["cuda_graph"]
     assert diag.requested is False
@@ -322,10 +318,3 @@ def test_disable_internal_cuda_graphs_skips_capture_and_uses_eager_fallback() ->
     backend._execute_device_steps(2)
     backend._execute_device_reset()
     assert recorded_steps == ["step", "step", "reset_data"]
-
-    # Calling the graph-only scratch helper directly raises a clear RuntimeError.
-    with pytest.raises(RuntimeError, match="requires initialized internal CUDA graphs"):
-        backend._execute_reset_scratch_forward(
-            np.zeros((1, 2), dtype=np.float32),
-            np.zeros((1, 2), dtype=np.float32),
-        )

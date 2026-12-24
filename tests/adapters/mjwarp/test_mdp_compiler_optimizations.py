@@ -1,0 +1,669 @@
+"""Comprehensive tests for Wave 1 MDP-compiler optimizations across UniSim backends.
+
+Covers:
+- MJWarp ``DisableBit.SENSOR`` intermediate-substep skip parity (eager, graph, external capture).
+- MJWarp direct native ``xpos``/``xquat``/``cvel``/``subtree_com`` views + ``get_body_root_ids()``
+  bit-exactness against ``mjSENS_FRAME*`` without injecting XML tracking sensors.
+- Cold-path ``active_sensor_names`` XML sensor pruning (eliminating unused ``<contact>`` sensors).
+- ``MaskedSetConstRunner`` + ``wp.capture_if`` numerical parity vs full ``mujoco_warp.set_const``
+  across ``k_done = 0, 1, partial, all`` both eagerly and inside ``torch.cuda.graph``.
+- ``publish_tensor_views()`` static pointer freshness and zero-replay clean reads.
+- MotrixGpu persistent views, FrameQuat publication, vectorized friction, and device velocity kicks.
+- MuJoCo ``HOST_BRIDGE`` persistent views, ``ctrl``/``time`` fields, body velocity packing,
+  ``active_sensor_names`` pruning, ``get_body_root_ids()``, and mask-reset plan publication.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from unisim import MjwarpBackend, MuJoCoBackend, create_backend
+from unisim.backend.base import TensorIOSpec
+from unisim.dr.interval import IntervalTermOp
+from unisim.dr.types import (
+    INTERVAL_TERM_BODY_ANGULAR_VELOCITY_DELTA,
+    INTERVAL_TERM_BODY_LINEAR_VELOCITY_DELTA,
+    TensorResetRandomizationPayload,
+)
+from unisim.scene import SceneCfg
+
+MULTI_BODY_WITH_CONTACTS_AND_FRAME_SENSORS = """<mujoco model='mdp-compiler-test'>
+  <option timestep='0.005' gravity='0 0 -9.81'/>
+  <worldbody>
+    <geom name='floor' type='plane' size='5 5 0.1'/>
+    <body name='pelvis' pos='0 0 0.6'>
+      <freejoint name='root'/>
+      <geom name='pelvis_geom' type='box' size='0.1 0.08 0.06' mass='4.0'/>
+      <site name='imu' pos='0 0 0.02'/>
+      <body name='left_thigh' pos='0 0.1 -0.1'>
+        <joint name='left_hip' type='hinge' axis='0 1 0' damping='0.2' armature='0.01'/>
+        <geom name='left_thigh_geom' type='capsule' fromto='0 0 0 0 0 -0.25'
+              size='0.04' mass='1.5'/>
+        <body name='left_foot' pos='0 0 -0.25'>
+          <joint name='left_knee' type='hinge' axis='0 1 0' damping='0.1' armature='0.01'/>
+          <geom name='left_foot_geom' type='box' size='0.08 0.04 0.02' mass='0.6'/>
+        </body>
+      </body>
+      <body name='right_thigh' pos='0 -0.1 -0.1'>
+        <joint name='right_hip' type='hinge' axis='0 1 0' damping='0.2' armature='0.01'/>
+        <geom name='right_thigh_geom' type='capsule' fromto='0 0 0 0 0 -0.25'
+              size='0.04' mass='1.5'/>
+        <body name='right_foot' pos='0 0 -0.25'>
+          <joint name='right_knee' type='hinge' axis='0 1 0' damping='0.1' armature='0.01'/>
+          <geom name='right_foot_geom' type='box' size='0.08 0.04 0.02' mass='0.6'/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name='left_hip_act' joint='left_hip' kp='40' kv='2' ctrlrange='-1 1'/>
+    <position name='left_knee_act' joint='left_knee' kp='30' kv='1.5' ctrlrange='-1 1'/>
+    <position name='right_hip_act' joint='right_hip' kp='40' kv='2' ctrlrange='-1 1'/>
+    <position name='right_knee_act' joint='right_knee' kp='30' kv='1.5' ctrlrange='-1 1'/>
+  </actuator>
+  <sensor>
+    <gyro name='imu_gyro' site='imu'/>
+    <framepos name='ref_pos_pelvis' objtype='body' objname='pelvis'/>
+    <framequat name='ref_quat_pelvis' objtype='body' objname='pelvis'/>
+    <framelinvel name='ref_linvel_pelvis' objtype='body' objname='pelvis'/>
+    <frameangvel name='ref_angvel_pelvis' objtype='body' objname='pelvis'/>
+    <framepos name='ref_pos_left_foot' objtype='body' objname='left_foot'/>
+    <framequat name='ref_quat_left_foot' objtype='body' objname='left_foot'/>
+    <framelinvel name='ref_linvel_left_foot' objtype='body' objname='left_foot'/>
+    <frameangvel name='ref_angvel_left_foot' objtype='body' objname='left_foot'/>
+    <contact name='left_foot_contact' geom1='left_foot_geom' geom2='floor'
+             data='found force pos' num='1'/>
+    <contact name='right_foot_contact' geom1='right_foot_geom' geom2='floor'
+             data='found force pos' num='1'/>
+  </sensor>
+</mujoco>"""
+
+
+def _write_model(tmp_path: Path, name: str = "model.xml") -> Path:
+    path = tmp_path / name
+    path.write_text(MULTI_BODY_WITH_CONTACTS_AND_FRAME_SENSORS, encoding="utf-8")
+    return path
+
+
+def _require_mjwarp_cuda():
+    pytest.importorskip("mujoco_warp")
+    warp = pytest.importorskip("warp")
+    torch = pytest.importorskip("torch")
+    warp.init()
+    if not bool(warp.get_device().is_cuda) or not torch.cuda.is_available():
+        pytest.skip("requires CUDA Warp + Torch")
+    return warp, torch
+
+
+# --------------------------------------------------------------------------- #
+# W1-B: MJWarp optimizations                                                   #
+# --------------------------------------------------------------------------- #
+
+
+def test_mjwarp_direct_kinematics_match_mj_frame_sensors_and_inject_zero_xml_sensors(
+    tmp_path: Path,
+) -> None:
+    _, torch = _require_mjwarp_cuda()
+    model_path = _write_model(tmp_path, "kin_exact.xml")
+    tracked = ("pelvis", "left_thigh", "left_foot", "right_thigh", "right_foot")
+    backend = MjwarpBackend(
+        SceneCfg(model_file=str(model_path)),
+        num_envs=8,
+        sim_dt=0.005,
+        base_name="pelvis",
+        add_body_sensors=True,
+        tracked_body_names=tracked,
+    )
+    try:
+        # No track_*_w_* XML sensors were injected into the compiled MjModel.
+        assert int(backend._cpu_model.nsensor) == 11
+        assert "track_pos_w_pelvis" not in backend._sensor_slots
+        assert "track_pos_w_pelvis" in backend.get_sensor_names()
+
+        ctrl = torch.linspace(-0.5, 0.5, 8 * 4, dtype=torch.float32, device="cuda").reshape(8, 4)
+        for _ in range(5):
+            backend.step_tensor(ctrl, nsteps=3)["completion"].wait_before_read()
+
+        backend.publish_tensor_views()
+        views = backend.get_tracked_body_views(tracked)
+        state = backend.get_state_views(("xpos", "xquat", "cvel", "subtree_com", "time"))
+        root_ids = backend.get_body_root_ids()
+        body_ids = backend.get_body_ids(tracked)
+
+        # Native state views have expected shapes and live on CUDA.
+        nbody = int(backend._cpu_model.nbody)
+        assert state["xpos"].shape == (8, nbody, 3)
+        assert state["xquat"].shape == (8, nbody, 4)
+        assert state["cvel"].shape == (8, nbody, 6)
+        assert state["subtree_com"].shape == (8, nbody, 3)
+        assert state["time"].shape == (8,)
+        assert root_ids.dtype == np.int32 and root_ids.shape == (nbody,)
+
+        # Bit-exact / near-zero match between direct tracked views and MuJoCo mjSENS_FRAME*.
+        for slot, name in ((0, "pelvis"), (2, "left_foot")):
+            torch.testing.assert_close(
+                views.pos_w[:, slot], backend.get_sensor_view(f"ref_pos_{name}"), rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                views.quat_w[:, slot], backend.get_sensor_view(f"ref_quat_{name}"), rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                views.ang_vel_w[:, slot],
+                backend.get_sensor_view(f"ref_angvel_{name}"),
+                rtol=0,
+                atol=0,
+            )
+            torch.testing.assert_close(
+                views.lin_vel_w[:, slot],
+                backend.get_sensor_view(f"ref_linvel_{name}"),
+                rtol=1e-6,
+                atol=1e-6,
+            )
+            # Virtual track_*_w_* sensor aliases the exact same persistent tracked buffer.
+            assert (
+                backend.get_sensor_view(f"track_pos_w_{name}").data_ptr()
+                == views.pos_w[:, slot].data_ptr()
+            )
+
+        # Verify pure-Torch link-origin velocity recovery from raw state views + root IDs.
+        ids_t = torch.as_tensor(body_ids, dtype=torch.int64, device="cuda")
+        roots_t = torch.as_tensor(root_ids[body_ids], dtype=torch.int64, device="cuda")
+        pos = state["xpos"][:, ids_t]
+        ang = state["cvel"][:, ids_t, :3]
+        lin_com = state["cvel"][:, ids_t, 3:6]
+        offset = pos - state["subtree_com"][:, roots_t]
+        lin_origin = lin_com - torch.linalg.cross(offset, ang, dim=-1)
+        torch.testing.assert_close(lin_origin, views.lin_vel_w, rtol=1e-6, atol=1e-6)
+    finally:
+        backend.close()
+
+
+def test_mjwarp_active_sensor_pruning_eliminates_contact_sensors_and_sensor_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, torch = _require_mjwarp_cuda()
+    model_path = _write_model(tmp_path, "prune.xml")
+
+    # Prune ALL authored sensors (including both <contact> sensors).
+    pruned = create_backend(
+        "mjwarp",
+        scene=SceneCfg(model_file=str(model_path)),
+        num_envs=4,
+        sim_dt=0.005,
+        base_name="pelvis",
+        body_state_required=True,
+        tracked_body_names=("pelvis", "left_foot"),
+        active_sensor_names=(),
+    )
+    try:
+        assert int(pruned._cpu_model.nsensor) == 0
+        assert int(pruned._device_model.sensor_contact_acc_adr.size) == 0
+        assert int(pruned._device_model.sensor_contact_pos_adr.size) == 0
+        assert pruned._kinematic_sensor_names == set()
+        assert pruned._contact_record_guard is None
+        # Virtual tracked sensors remain available with zero XML sensors.
+        assert "track_pos_w_pelvis" in pruned.get_sensor_names()
+
+        # Verify _launch_final_state_refresh never calls sensor_pos or sensor_vel.
+        pruned._cuda_graph_enabled = False
+        called: list[str] = []
+        orig_sensor_pos = pruned._mujoco_warp.sensor_pos
+        orig_sensor_vel = pruned._mujoco_warp.sensor_vel
+        monkeypatch.setattr(
+            pruned._mujoco_warp,
+            "sensor_pos",
+            lambda *a, **k: (called.append("sensor_pos"), orig_sensor_pos(*a, **k))[1],
+        )
+        monkeypatch.setattr(
+            pruned._mujoco_warp,
+            "sensor_vel",
+            lambda *a, **k: (called.append("sensor_vel"), orig_sensor_vel(*a, **k))[1],
+        )
+        ctrl = torch.zeros((4, 4), dtype=torch.float32, device="cuda")
+        pruned.step_tensor(ctrl, nsteps=3)["completion"].wait_before_read()
+        pruned.publish_tensor_views()
+        assert called == []
+    finally:
+        pruned.close()
+
+    # Keep only imu_gyro (pruning both <contact> and all ref_frame* sensors).
+    gyro_only = MjwarpBackend(
+        SceneCfg(model_file=str(model_path)),
+        num_envs=4,
+        sim_dt=0.005,
+        base_name="pelvis",
+        active_sensor_names=("imu_gyro",),
+    )
+    try:
+        assert int(gyro_only._cpu_model.nsensor) == 1
+        assert gyro_only.get_sensor_names() == ("imu_gyro",)
+        assert int(gyro_only._device_model.sensor_contact_acc_adr.size) == 0
+        assert int(gyro_only._device_model.sensor_contact_pos_adr.size) == 0
+    finally:
+        gyro_only.close()
+
+
+def test_mjwarp_disable_bit_sensor_substep_skip_matches_full_step_inside_cuda_graph(
+    tmp_path: Path,
+) -> None:
+    _, torch = _require_mjwarp_cuda()
+    model_path = _write_model(tmp_path, "nosens_parity.xml")
+    fast = MjwarpBackend(
+        SceneCfg(model_file=str(model_path)),
+        num_envs=8,
+        sim_dt=0.005,
+        base_name="pelvis",
+        skip_intermediate_sensors=True,
+    )
+    ref = MjwarpBackend(
+        SceneCfg(model_file=str(model_path)),
+        num_envs=8,
+        sim_dt=0.005,
+        base_name="pelvis",
+        skip_intermediate_sensors=False,
+    )
+    try:
+        assert fast._skip_intermediate_sensors is True
+        assert fast._device_model_nosens is not None
+        ctrl = torch.linspace(-0.4, 0.4, 8 * 4, dtype=torch.float32, device="cuda").reshape(8, 4)
+        # Warmup eager once before capturing.
+        fast.step_tensor(ctrl, nsteps=4)["completion"].wait_before_read()
+        ref.step_tensor(ctrl, nsteps=4)["completion"].wait_before_read()
+        torch.cuda.synchronize()
+
+        g_fast = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_fast), fast.torch_graph_capture_scope() as cap_fast:
+            fast.step_tensor(ctrl, nsteps=4)
+        for step in range(4):
+            ctrl.fill_(0.15 * (step - 1.5))
+            g_fast.replay()
+            cap_fast.replay_host_transitions()
+            ref.step_tensor(ctrl, nsteps=4)["completion"].wait_before_read()
+        torch.cuda.synchronize()
+
+        for field in ("qpos", "qvel", "sensordata"):
+            np.testing.assert_array_equal(
+                getattr(fast._device_data, field).numpy(),
+                getattr(ref._device_data, field).numpy(),
+            )
+    finally:
+        fast.close()
+        ref.close()
+
+
+@pytest.mark.parametrize("k_done", [0, 1, 4, 16], ids=["k0", "k1", "k4", "kall"])
+def test_mjwarp_masked_set_const_and_capture_if_match_full_set_const_in_cuda_graph(
+    tmp_path: Path, k_done: int
+) -> None:
+    _, torch = _require_mjwarp_cuda()
+    n_envs = 16
+    model_path = _write_model(tmp_path, f"masked_sc_{k_done}.xml")
+    fast = MjwarpBackend(
+        SceneCfg(model_file=str(model_path)),
+        num_envs=n_envs,
+        sim_dt=0.005,
+        base_name="pelvis",
+        add_body_sensors=True,
+        tracked_body_names=("pelvis", "left_foot"),
+        active_sensor_names=(),
+        defer_tensor_validation=True,
+    )
+    ref = MjwarpBackend(
+        SceneCfg(model_file=str(model_path)),
+        num_envs=n_envs,
+        sim_dt=0.005,
+        base_name="pelvis",
+        add_body_sensors=True,
+        tracked_body_names=("pelvis", "left_foot"),
+        active_sensor_names=(),
+        defer_tensor_validation=True,
+    )
+    try:
+        # Force ref to run full unmasked mujoco_warp.set_const.
+        ref._masked_set_const = None
+        ref._cuda_graph_enabled = False
+
+        ctrl = torch.linspace(-0.3, 0.3, n_envs * 4, dtype=torch.float32, device="cuda").reshape(
+            n_envs, 4
+        )
+        mask = torch.zeros((n_envs,), dtype=torch.bool, device="cuda")
+        qpos_buf = fast.get_state_views("qpos")["qpos"].clone()
+        qvel_buf = fast.get_state_views("qvel")["qvel"].clone()
+        com_delta = torch.zeros((n_envs, 3), dtype=torch.float32, device="cuda")
+        mass_delta = torch.zeros((n_envs,), dtype=torch.float32, device="cuda")
+        payload = TensorResetRandomizationPayload(
+            base_com_offset=com_delta, base_mass_delta=mass_delta
+        )
+
+        # Warmup eager once (with 1 row reset so all kernels/views are initialized).
+        mask[0] = True
+        com_delta[0] = torch.tensor([0.02, -0.01, 0.015], device="cuda")
+        mass_delta[0] = 0.5
+        for b in (fast, ref):
+            b.step_tensor(ctrl, nsteps=2)["completion"].wait_before_read()
+            b.publish_tensor_views()
+            b.set_state_tensor_mask(mask, qpos_buf, qvel_buf, payload)
+            b.publish_tensor_views()
+        torch.cuda.synchronize()
+
+        # Capture full step -> publish -> masked reset -> publish in torch.cuda.graph.
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g), fast.torch_graph_capture_scope() as capture:
+            fast.step_tensor(ctrl, nsteps=2)
+            fast.publish_tensor_views()
+            fast.set_state_tensor_mask(mask, qpos_buf, qvel_buf, payload)
+            fast.publish_tensor_views()
+        torch.cuda.synchronize()
+
+        # Replay with the parameterized k_done count (0, 1, 4, or all 16 worlds).
+        mask.zero_()
+        if k_done > 0:
+            mask[:k_done] = True
+        com_delta.copy_(
+            torch.linspace(-0.03, 0.03, n_envs * 3, dtype=torch.float32, device="cuda").reshape(
+                n_envs, 3
+            )
+        )
+        mass_delta.copy_(torch.linspace(-0.2, 0.8, n_envs, dtype=torch.float32, device="cuda"))
+        qpos_buf[:, 2] = 0.65
+        qvel_buf.zero_()
+
+        g.replay()
+        capture.replay_host_transitions()
+        fast.flush_tensor_validation()
+
+        ref.step_tensor(ctrl, nsteps=2)["completion"].wait_before_read()
+        ref.publish_tensor_views()
+        ref.set_state_tensor_mask(mask, qpos_buf, qvel_buf, payload)
+        ref.publish_tensor_views()
+        ref.flush_tensor_validation()
+        torch.cuda.synchronize()
+
+        for field in (
+            "body_mass",
+            "body_ipos",
+            "body_subtreemass",
+            "dof_invweight0",
+            "body_invweight0",
+            "actuator_acc0",
+        ):
+            np.testing.assert_allclose(
+                getattr(fast._device_model, field).numpy(),
+                getattr(ref._device_model, field).numpy(),
+                rtol=1e-5,
+                atol=1e-5,
+            )
+        for field in ("qpos", "qvel", "xpos", "xquat"):
+            np.testing.assert_allclose(
+                getattr(fast._device_data, field).numpy(),
+                getattr(ref._device_data, field).numpy(),
+                rtol=1e-5,
+                atol=1e-5,
+            )
+    finally:
+        fast.close()
+        ref.close()
+
+
+def test_mjwarp_publish_tensor_views_keeps_static_pointers_fresh_and_clean_reads_skip_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, torch = _require_mjwarp_cuda()
+    model_path = _write_model(tmp_path, "static_ptrs.xml")
+    backend = MjwarpBackend(
+        SceneCfg(model_file=str(model_path)),
+        num_envs=4,
+        sim_dt=0.005,
+        base_name="pelvis",
+        add_body_sensors=True,
+        tracked_body_names=("pelvis", "left_foot", "right_foot"),
+        active_sensor_names=(),
+    )
+    try:
+        # Cold-bind all views once.
+        state = backend.get_state_views(("qpos", "qvel", "xpos", "xquat", "cvel", "subtree_com"))
+        tracked_all = backend.get_tracked_body_views()
+        tracked_sub = backend.get_tracked_body_views(("right_foot", "pelvis"))
+        ptrs = (
+            state["xpos"].data_ptr(),
+            tracked_all.pos_w.data_ptr(),
+            tracked_sub.pos_w.data_ptr(),
+        )
+        initial_pos = tracked_sub.pos_w.clone()
+
+        launches: list[Any] = []
+        orig_launch = backend._warp.capture_launch
+        monkeypatch.setattr(
+            backend._warp,
+            "capture_launch",
+            lambda g, *a, **k: (launches.append(g), orig_launch(g, *a, **k))[1],
+        )
+
+        # Clean reads / publish must perform ZERO _refresh_graph launches!
+        backend.publish_tensor_views()
+        backend.get_tracked_body_views()
+        backend.get_tracked_body_views(("right_foot", "pelvis"))
+        assert backend._refresh_graph not in launches
+
+        # Step -> publish updates the exact same static pointers in place.
+        ctrl = torch.full((4, 4), 0.3, dtype=torch.float32, device="cuda")
+        backend.step_tensor(ctrl, nsteps=3)["completion"].wait_before_read()
+        backend.publish_tensor_views()
+        assert launches.count(backend._refresh_graph) == 1
+        assert not torch.allclose(tracked_sub.pos_w, initial_pos)
+        assert (
+            backend.get_state_views("xpos")["xpos"].data_ptr(),
+            backend.get_tracked_body_views().pos_w.data_ptr(),
+            backend.get_tracked_body_views(("right_foot", "pelvis")).pos_w.data_ptr(),
+        ) == ptrs
+
+        # Subsequent clean reads still replay ZERO _refresh_graph!
+        launches.clear()
+        backend.publish_tensor_views()
+        backend.get_tracked_body_views()
+        assert backend._refresh_graph not in launches
+    finally:
+        backend.close()
+
+
+# --------------------------------------------------------------------------- #
+# W1-C: MotrixGpu constructor-free CUDA unit tests                             #
+# --------------------------------------------------------------------------- #
+
+
+def test_motrix_gpu_persistent_views_framequat_publish_friction_and_velocity_delta() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from unisim.backend.graph_capture import DeviceVerdicts
+    from unisim.backend.motrix_gpu.backend import MotrixGpuBackend
+
+    device = torch.device("cuda:0")
+    backend = MotrixGpuBackend.__new__(MotrixGpuBackend)
+    backend._closed = False
+    backend._num_envs = 4
+    backend._num_links = 3
+    backend._num_geoms = 2
+    backend._device = device
+    backend._external_capture = None
+    backend._reset_verdicts = DeviceVerdicts()
+    backend._time = torch.zeros(4, dtype=torch.float32, device=device)
+    backend._state_torch_views = {
+        "qpos": torch.tensor(
+            [[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]] * 4, dtype=torch.float32, device=device
+        ),
+        "qvel": torch.zeros((4, 6), dtype=torch.float32, device=device),
+        "ctrl": torch.zeros((4, 1), dtype=torch.float32, device=device),
+    }
+    backend._qpos_public = torch.empty_like(backend._state_torch_views["qpos"])
+    backend._quat_columns = (3, 4, 5, 6)
+    backend._quat_public_sources = (6, 3, 4, 5)
+    backend._quat_engine_sources = (4, 5, 6, 3)
+    backend._public_column_index = None
+    backend._public_source_index = None
+    backend._engine_source_index = None
+    backend._tracked_body_names = ("pelvis", "left_foot", "right_foot")
+    backend._tracked_body_slots = {"pelvis": 0, "left_foot": 1, "right_foot": 2}
+    backend._tracked_buffers = {
+        "pos_w": torch.arange(4 * 3 * 3, dtype=torch.float32, device=device).reshape(4, 3, 3),
+        "quat_w": torch.zeros((4, 3, 4), dtype=torch.float32, device=device),
+        "lin_vel_w": torch.zeros((4, 3, 3), dtype=torch.float32, device=device),
+        "ang_vel_w": torch.zeros((4, 3, 3), dtype=torch.float32, device=device),
+    }
+    backend._tracked_buffers["quat_w"][..., 0] = 1.0
+    backend._tracked_subset_buffers = {}
+    backend._tracked_body_column_cache = {}
+    backend._frame_quat_sensor_names = frozenset({"foot_quat"})
+    backend._frame_quat_raw_views = {}
+    backend._frame_quat_public_views = {}
+    backend._frame_quat_permutations = {}
+    backend._geom_collider_indices = ((0, 2), (1,))
+    backend._geom_friction_indices = None
+    backend._override_views = {
+        "collider_friction": torch.ones((4, 3, 3), dtype=torch.float32, device=device)
+    }
+    backend._root_body_id = 0
+    backend._root_qpos_start = 0
+    backend._root_qvel_start = 0
+    backend._refresh_high_level = lambda: None
+    backend._refresh_tracked_sensors = backend._refresh_tracked_subset_buffers
+
+    # 1. Persistent tracked-body views: identity is zero-copy, subset keeps fixed address.
+    full = backend.get_tracked_body_views()
+    assert full.pos_w.data_ptr() == backend._tracked_buffers["pos_w"].data_ptr()
+    sub = backend.get_tracked_body_views(("right_foot", "pelvis"))
+    sub_ptr = sub.pos_w.data_ptr()
+    backend._tracked_buffers["pos_w"][:, 2, :] = 99.0
+    backend.publish_tensor_views()
+    assert backend.get_tracked_body_views(("right_foot", "pelvis")).pos_w.data_ptr() == sub_ptr
+    torch.testing.assert_close(sub.pos_w[:, 0], torch.full((4, 3), 99.0, device=device))
+
+    # 2. Direct state_fields ("time", "xpos", "xquat", "lin_vel_w", "ang_vel_w") + root_ids.
+    views = backend.get_state_views(("time", "xpos", "xquat", "lin_vel_w", "ang_vel_w"))
+    assert views["time"].data_ptr() == backend._time.data_ptr()
+    assert views["xpos"].data_ptr() == backend._tracked_buffers["pos_w"].data_ptr()
+    np.testing.assert_array_equal(backend.get_body_root_ids(), np.zeros(3, dtype=np.int32))
+
+    # 3. FrameQuat public view updates via publish_tensor_views() without re-binding.
+    raw_fq = torch.tensor([[0.1, 0.2, 0.3, 0.9]] * 4, dtype=torch.float32, device=device)
+    pub_fq = backend._public_native_sensor_view("foot_quat", raw_fq)
+    torch.testing.assert_close(pub_fq[0], torch.tensor([0.9, 0.1, 0.2, 0.3], device=device))
+    raw_fq.copy_(torch.tensor([[0.4, 0.5, 0.6, 0.7]] * 4, dtype=torch.float32, device=device))
+    backend.publish_tensor_views()
+    torch.testing.assert_close(pub_fq[0], torch.tensor([0.7, 0.4, 0.5, 0.6], device=device))
+
+    # 4. Vectorized bool-mask friction override (3-D and 2-D).
+    mask = torch.tensor([True, False, True, False], dtype=torch.bool, device=device)
+    fric = torch.full((4, 2, 3), 0.42, dtype=torch.float32, device=device)
+    fric[:, 1, :] = 0.75
+    backend._apply_geom_friction_override(mask, fric, torch)
+    cf = backend._override_views["collider_friction"]
+    torch.testing.assert_close(cf[0, 0], torch.full((3,), 0.42, device=device))
+    torch.testing.assert_close(cf[0, 2], torch.full((3,), 0.42, device=device))
+    torch.testing.assert_close(cf[0, 1], torch.full((3,), 0.75, device=device))
+    torch.testing.assert_close(cf[1], torch.ones((3, 3), device=device))
+
+    # 5. Device-resident interval linear & angular velocity kicks (zero host sync).
+    lin_op = IntervalTermOp(
+        term=INTERVAL_TERM_BODY_LINEAR_VELOCITY_DELTA,
+        payload=torch.full((4, 1, 3), 1.5, dtype=torch.float32, device=device),
+        body_ids=torch.tensor([0], dtype=torch.int64, device=device),
+    )
+    ang_op = IntervalTermOp(
+        term=INTERVAL_TERM_BODY_ANGULAR_VELOCITY_DELTA,
+        payload=torch.tensor([[[0.2, -0.3, 0.4]]] * 4, dtype=torch.float32, device=device),
+        body_ids=torch.tensor([0], dtype=torch.int64, device=device),
+    )
+    backend._apply_root_linear_velocity_delta(lin_op)
+    backend._apply_root_angular_velocity_delta(ang_op)
+    torch.testing.assert_close(
+        backend._state_torch_views["qvel"][:, :3], torch.full((4, 3), 1.5, device=device)
+    )
+    torch.testing.assert_close(
+        backend._state_torch_views["qvel"][:, 3:6],
+        torch.tensor([[0.2, -0.3, 0.4]] * 4, device=device),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# W1-D: MuJoCo HOST_BRIDGE cleanups                                            #
+# --------------------------------------------------------------------------- #
+
+
+def test_mujoco_host_bridge_persistent_views_ctrl_time_body_vel_pruning_and_mask_reset(
+    tmp_path: Path,
+) -> None:
+    torch = pytest.importorskip("torch")
+    model_path = _write_model(tmp_path, "mj_bridge.xml")
+    backend = MuJoCoBackend(
+        SceneCfg(model_file=str(model_path)),
+        num_envs=4,
+        sim_dt=0.005,
+        base_name="pelvis",
+        add_body_sensors=True,
+        tracked_body_names=("pelvis", "left_foot"),
+        active_sensor_names=("imu_gyro",),
+    )
+    try:
+        backend.materialize()
+        # Authored unused sensors (including both <contact> sensors) were pruned.
+        assert "left_foot_contact" not in backend.get_sensor_names()
+        assert "imu_gyro" in backend.get_sensor_names()
+        root_ids = backend.get_body_root_ids()
+        assert root_ids.dtype == np.int32 and root_ids.shape == (int(backend._model.nbody),)
+
+        plan = backend.bind_host_bridge_io(
+            TensorIOSpec(
+                state_fields=("qpos", "qvel", "ctrl", "time"),
+                sensor_names=("imu_gyro",),
+                body_names=("pelvis", "left_foot"),
+                body_fields=("pos_w", "quat_w", "lin_vel_w", "ang_vel_w"),
+                device="cpu",
+            )
+        )
+        ctrl = torch.full((4, 4), 0.25, dtype=torch.float32)
+        plan.write_control(ctrl)
+        plan.step(nsteps=3)
+        views1 = plan.read_state_sensors()
+        body_views = plan.get_body_pose_views()
+        assert body_views.lin_vel_w is not None and body_views.ang_vel_w is not None
+        assert body_views.lin_vel_w.shape == (4, 2, 3)
+        assert body_views.ang_vel_w.shape == (4, 2, 3)
+        torch.testing.assert_close(views1["ctrl"], ctrl)
+        torch.testing.assert_close(views1["time"], torch.full((4, 1), 0.015, dtype=torch.float32))
+
+        # Persistent view tensor identity across steps.
+        plan.write_control(ctrl)
+        plan.step(nsteps=2)
+        views2 = plan.read_state_sensors()
+        for key in ("qpos", "qvel", "ctrl", "time", "imu_gyro"):
+            assert views2[key] is views1[key]
+            assert views2[key].data_ptr() == views1[key].data_ptr()
+
+        # Verify body velocities match direct host getters.
+        ids = backend.get_body_ids(("pelvis", "left_foot"))
+        expected_pos, expected_quat, expected_lin, expected_ang = backend._host_get_body_state_w(
+            ids
+        )
+        np.testing.assert_allclose(body_views.pos_w.numpy(), expected_pos, atol=1e-6)
+        np.testing.assert_allclose(body_views.quat_w.numpy(), expected_quat, atol=1e-6)
+        np.testing.assert_allclose(body_views.lin_vel_w.numpy(), expected_lin, atol=1e-6)
+        np.testing.assert_allclose(body_views.ang_vel_w.numpy(), expected_ang, atol=1e-6)
+
+        # set_state_tensor_mask publishes selected rows to bound plans.
+        mask = torch.tensor([False, True, False, True], dtype=torch.bool)
+        qpos_reset = views2["qpos"].clone()
+        qvel_reset = torch.zeros_like(views2["qvel"])
+        qpos_reset[mask, 2] = 0.72
+        backend.set_state_tensor_mask(mask, qpos_reset, qvel_reset)
+        views3 = plan.read_selected_state_sensors()
+        assert views3["qpos"] is views1["qpos"]
+        torch.testing.assert_close(views3["qpos"][mask, 2], torch.full((2,), 0.72))
+        torch.testing.assert_close(views3["time"][mask, 0], torch.zeros(2))
+        plan.close()
+    finally:
+        backend.close()
