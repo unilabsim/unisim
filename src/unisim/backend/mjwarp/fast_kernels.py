@@ -34,6 +34,333 @@ def _any_true_mask(mask: wp.array[bool], out_flag: wp.array[int]):
 
 
 @wp.kernel(enable_backward=False)
+def _copy_mask_and_any_true(
+    src_mask: wp.array[bool],
+    dst_mask: wp.array[bool],
+    out_flag: wp.array[int],
+):
+    worldid = wp.tid()
+    val = src_mask[worldid]
+    dst_mask[worldid] = val
+    if val:
+        out_flag[0] = 1
+
+
+# --------------------------------------------------------------------------- #
+# Zero-allocation Warp validation kernels                                      #
+# --------------------------------------------------------------------------- #
+
+
+@wp.kernel(enable_backward=False)
+def _validate_flat_f32_into_flag(
+    arr: wp.array[float],
+    require_nonneg: int,
+    out_flag: wp.array[bool],
+):
+    idx = wp.tid()
+    v = arr[idx]
+    if not wp.isfinite(v) or (require_nonneg != 0 and v < 0.0):
+        out_flag[0] = False
+
+
+@wp.kernel(enable_backward=False)
+def _validate_qpos_qvel_into_flags(
+    qpos_flat: wp.array[float],
+    qvel_flat: wp.array[float],
+    n_qpos: int,
+    n_qvel: int,
+    qpos_flag: wp.array[bool],
+    qvel_flag: wp.array[bool],
+):
+    idx = wp.tid()
+    if idx < n_qpos and not wp.isfinite(qpos_flat[idx]):
+        qpos_flag[0] = False
+    if idx < n_qvel and not wp.isfinite(qvel_flat[idx]):
+        qvel_flag[0] = False
+
+
+@wp.kernel(enable_backward=False)
+def _validate_base_delta_into_flags(
+    mask: wp.array[bool],
+    baseline_flat: wp.array[float],
+    delta_flat: wp.array[float],
+    row_width: int,
+    require_nonneg: int,
+    delta_flag: wp.array[bool],
+    merged_flag: wp.array[bool],
+):
+    idx = wp.tid()
+    d = delta_flat[idx]
+    if not wp.isfinite(d):
+        delta_flag[0] = False
+        return
+    if mask[idx // row_width]:
+        merged = baseline_flat[idx] + d
+        if not wp.isfinite(merged):
+            delta_flag[0] = False
+        elif require_nonneg != 0 and merged < 0.0:
+            merged_flag[0] = False
+
+
+@wp.kernel(enable_backward=False)
+def _validate_solref_into_flag(arr: wp.array2d[float], out_flag: wp.array[bool]):
+    i = wp.tid()
+    a = arr[i, 0]
+    b = arr[i, 1]
+    if not (wp.isfinite(a) and wp.isfinite(b)):
+        out_flag[0] = False
+        return
+    if not ((a > 0.0 and b > 0.0) or (a <= 0.0 and b <= 0.0)):
+        out_flag[0] = False
+
+
+@wp.kernel(enable_backward=False)
+def _validate_solimp_into_flag(arr: wp.array2d[float], out_flag: wp.array[bool]):
+    i = wp.tid()
+    d0 = arr[i, 0]
+    d1 = arr[i, 1]
+    w = arr[i, 2]
+    m = arr[i, 3]
+    p = arr[i, 4]
+    if not (
+        wp.isfinite(d0) and wp.isfinite(d1) and wp.isfinite(w) and wp.isfinite(m) and wp.isfinite(p)
+    ):
+        out_flag[0] = False
+        return
+    if not (
+        d0 >= 0.0
+        and d0 <= 1.0
+        and d1 >= 0.0
+        and d1 <= 1.0
+        and w > 0.0
+        and m > 0.0
+        and m < 1.0
+        and p >= 1.0
+    ):
+        out_flag[0] = False
+
+
+@wp.kernel(enable_backward=False)
+def _validate_unit_quat_into_flag(arr: wp.array2d[float], out_flag: wp.array[bool]):
+    i = wp.tid()
+    w = arr[i, 0]
+    x = arr[i, 1]
+    y = arr[i, 2]
+    z = arr[i, 3]
+    if not (wp.isfinite(w) and wp.isfinite(x) and wp.isfinite(y) and wp.isfinite(z)):
+        out_flag[0] = False
+        return
+    n = wp.sqrt(w * w + x * x + y * y + z * z)
+    if not wp.isfinite(n) or wp.abs(n - 1.0) > 1.0e-5:
+        out_flag[0] = False
+
+
+@wp.kernel(enable_backward=False)
+def _validate_actuator_mask_into_flag(
+    selection: wp.array[bool],
+    allowed: wp.array[bool],
+    out_flag: wp.array[bool],
+):
+    i = wp.tid()
+    if selection[i] and not allowed[i]:
+        out_flag[0] = False
+
+
+# --------------------------------------------------------------------------- #
+# Pure zero-allocation masked DR commit & reset-row clearing kernels           #
+# --------------------------------------------------------------------------- #
+
+
+@wp.kernel(enable_backward=False)
+def _copy_masked_rows_2d(
+    mask: wp.array[bool],
+    src: wp.array2d[float],
+    dst: wp.array2d[float],
+):
+    worldid, col = wp.tid()
+    if mask[worldid]:
+        dst[worldid, col] = src[worldid, col]
+
+
+@wp.kernel(enable_backward=False)
+def _zero_masked_rows_2d(
+    mask: wp.array[bool],
+    arr: wp.array2d[float],
+):
+    worldid, col = wp.tid()
+    if mask[worldid]:
+        arr[worldid, col] = 0.0
+
+
+@wp.kernel(enable_backward=False)
+def _commit_masked_base_delta_1d(
+    mask: wp.array[bool],
+    base_id: int,
+    baseline: wp.array[float],
+    delta: wp.array[float],
+    dst: wp.array2d[float],
+):
+    worldid = wp.tid()
+    if mask[worldid]:
+        dst[worldid, base_id] = baseline[worldid] + delta[worldid]
+
+
+@wp.kernel(enable_backward=False)
+def _commit_masked_base_delta_vec3(
+    mask: wp.array[bool],
+    base_id: int,
+    baseline: wp.array2d[float],
+    delta: wp.array2d[float],
+    dst: wp.array3d[float],
+):
+    worldid, axis = wp.tid()
+    if mask[worldid]:
+        dst[worldid, base_id, axis] = baseline[worldid, axis] + delta[worldid, axis]
+
+
+@wp.kernel(enable_backward=False)
+def _commit_masked_kp_kd(
+    mask: wp.array[bool],
+    has_kp: int,
+    has_kd: int,
+    kp_targets: wp.array[bool],
+    kd_targets: wp.array[bool],
+    kd_vel_targets: wp.array[bool],
+    kp: wp.array2d[float],
+    kd: wp.array2d[float],
+    gainprm: wp.array3d[float],
+    biasprm: wp.array3d[float],
+):
+    worldid, act = wp.tid()
+    if not mask[worldid]:
+        return
+    if has_kp != 0 and kp_targets[act]:
+        v_kp = kp[worldid, act]
+        gainprm[worldid, act, 0] = v_kp
+        biasprm[worldid, act, 1] = -v_kp
+    if has_kd != 0:
+        v_kd = kd[worldid, act]
+        if kd_vel_targets[act]:
+            gainprm[worldid, act, 0] = v_kd
+        if kd_targets[act]:
+            biasprm[worldid, act, 2] = -v_kd
+
+
+@wp.kernel(enable_backward=False)
+def _clear_bool_where_mask(mask: wp.array[bool], target: wp.array[bool]):
+    worldid = wp.tid()
+    if mask[worldid]:
+        target[worldid] = False
+
+
+@wp.kernel(enable_backward=False)
+def _clear_dynamic_sensors_masked(
+    mask: wp.array[bool],
+    col_mask: wp.array[bool],
+    sensordata: wp.array2d[float],
+):
+    worldid, col = wp.tid()
+    if mask[worldid] and col_mask[col]:
+        sensordata[worldid, col] = 0.0
+
+
+@wp.kernel(enable_backward=False)
+def _clear_contact_wrench_masked(
+    mask: wp.array[bool],
+    wrench: wp.array3d[float],
+    count: wp.array2d[int],
+    pos: wp.array3d[float],
+):
+    worldid, slot = wp.tid()
+    if not mask[worldid]:
+        return
+    count[worldid, slot] = 0
+    for k in range(6):
+        wrench[worldid, slot, k] = 0.0
+    for k in range(3):
+        pos[worldid, slot, k] = 0.0
+
+
+@wp.kernel(enable_backward=False)
+def _clear_body_pair_contact_view_masked(
+    mask: wp.array[bool],
+    active: wp.array[bool],
+    count: wp.array[int],
+    pos: wp.array2d[float],
+    force: wp.array2d[float],
+):
+    worldid = wp.tid()
+    if not mask[worldid]:
+        return
+    active[worldid] = False
+    count[worldid] = 0
+    for k in range(3):
+        pos[worldid, k] = 0.0
+        force[worldid, k] = 0.0
+
+
+@wp.kernel(enable_backward=False)
+def _clear_body_pair_contact_batch_masked(
+    mask: wp.array[bool],
+    active: wp.array2d[bool],
+    count: wp.array2d[int],
+    pos: wp.array3d[float],
+    force: wp.array3d[float],
+):
+    worldid, slot = wp.tid()
+    if not mask[worldid]:
+        return
+    active[worldid, slot] = False
+    count[worldid, slot] = 0
+    for k in range(3):
+        pos[worldid, slot, k] = 0.0
+        force[worldid, slot, k] = 0.0
+
+
+@wp.kernel(enable_backward=False)
+def _gather_tracked_subset_all(
+    col_ids: wp.array[int],
+    src_pos: wp.array2d[wp.vec3],
+    src_quat: wp.array2d[wp.quat],
+    src_lin: wp.array2d[wp.vec3],
+    src_ang: wp.array2d[wp.vec3],
+    dst_pos: wp.array2d[wp.vec3],
+    dst_quat: wp.array2d[wp.quat],
+    dst_lin: wp.array2d[wp.vec3],
+    dst_ang: wp.array2d[wp.vec3],
+):
+    worldid, out_slot = wp.tid()
+    col = col_ids[out_slot]
+    dst_pos[worldid, out_slot] = src_pos[worldid, col]
+    dst_quat[worldid, out_slot] = src_quat[worldid, col]
+    dst_lin[worldid, out_slot] = src_lin[worldid, col]
+    dst_ang[worldid, out_slot] = src_ang[worldid, col]
+
+
+@wp.kernel(enable_backward=False)
+def _gather_tracked_subset_masked(
+    mask: wp.array[bool],
+    col_ids: wp.array[int],
+    src_pos: wp.array2d[wp.vec3],
+    src_quat: wp.array2d[wp.quat],
+    src_lin: wp.array2d[wp.vec3],
+    src_ang: wp.array2d[wp.vec3],
+    dst_pos: wp.array2d[wp.vec3],
+    dst_quat: wp.array2d[wp.quat],
+    dst_lin: wp.array2d[wp.vec3],
+    dst_ang: wp.array2d[wp.vec3],
+):
+    worldid, out_slot = wp.tid()
+    if not mask[worldid]:
+        return
+    col = col_ids[out_slot]
+    dst_pos[worldid, out_slot] = src_pos[worldid, col]
+    dst_quat[worldid, out_slot] = src_quat[worldid, col]
+    dst_lin[worldid, out_slot] = src_lin[worldid, col]
+    dst_ang[worldid, out_slot] = src_ang[worldid, col]
+
+
+@wp.kernel(enable_backward=False)
 def _set_tree_awake_from_mask(
     mask: wp.array[bool],
     ntree: int,
@@ -687,6 +1014,425 @@ def reduce_any_mask(mask: wp.array, out_flag: wp.array, *, device: Any) -> None:
     wp.launch(_any_true_mask, dim=mask.shape[0], inputs=[mask], outputs=[out_flag], device=device)
 
 
+def copy_mask_and_any_true(
+    src_mask: wp.array,
+    dst_mask: wp.array,
+    out_flag: wp.array | None,
+    *,
+    device: Any,
+) -> None:
+    """Copy ``src_mask`` into ``dst_mask`` and write ``1`` to ``out_flag[0]`` iff any True."""
+    if out_flag is None:
+        wp.copy(dst_mask, src_mask)
+        return
+    out_flag.zero_()
+    wp.launch(
+        _copy_mask_and_any_true,
+        dim=src_mask.shape[0],
+        inputs=[src_mask],
+        outputs=[dst_mask, out_flag],
+        device=device,
+    )
+
+
+def launch_validate_qpos_qvel(
+    qpos_flat: wp.array,
+    qvel_flat: wp.array,
+    qpos_flag: wp.array,
+    qvel_flag: wp.array,
+    *,
+    device: Any,
+) -> None:
+    """Check finiteness of ``qpos`` and ``qvel`` in a single zero-alloc Warp launch."""
+    n_qpos = int(qpos_flat.size)
+    n_qvel = int(qvel_flat.size)
+    dim = max(n_qpos, n_qvel)
+    if dim == 0:
+        return
+    if n_qpos == 0:
+        wp.launch(
+            _validate_flat_f32_into_flag,
+            dim=n_qvel,
+            inputs=[qvel_flat, 0],
+            outputs=[qvel_flag],
+            device=device,
+        )
+        return
+    if n_qvel == 0:
+        wp.launch(
+            _validate_flat_f32_into_flag,
+            dim=n_qpos,
+            inputs=[qpos_flat, 0],
+            outputs=[qpos_flag],
+            device=device,
+        )
+        return
+    wp.launch(
+        _validate_qpos_qvel_into_flags,
+        dim=dim,
+        inputs=[qpos_flat, qvel_flat, n_qpos, n_qvel],
+        outputs=[qpos_flag, qvel_flag],
+        device=device,
+    )
+
+
+def launch_validate_rule(
+    rule: str,
+    tensor: Any,
+    out_flag: wp.array,
+    *,
+    device: Any,
+) -> None:
+    """Validate one contiguous float32 CUDA tensor directly into a persistent bool flag."""
+    numel = int(tensor.numel())
+    if numel == 0:
+        return
+    if rule in ("finite", "non_negative"):
+        wp.launch(
+            _validate_flat_f32_into_flag,
+            dim=numel,
+            inputs=[wp.from_torch(tensor.reshape(-1)), 1 if rule == "non_negative" else 0],
+            outputs=[out_flag],
+            device=device,
+        )
+        return
+    if rule == "solref":
+        view = tensor.reshape(-1, 2)
+        wp.launch(
+            _validate_solref_into_flag,
+            dim=int(view.shape[0]),
+            inputs=[wp.from_torch(view)],
+            outputs=[out_flag],
+            device=device,
+        )
+        return
+    if rule == "solimp":
+        view = tensor.reshape(-1, 5)
+        wp.launch(
+            _validate_solimp_into_flag,
+            dim=int(view.shape[0]),
+            inputs=[wp.from_torch(view)],
+            outputs=[out_flag],
+            device=device,
+        )
+        return
+    if rule == "unit_quat":
+        view = tensor.reshape(-1, 4)
+        wp.launch(
+            _validate_unit_quat_into_flag,
+            dim=int(view.shape[0]),
+            inputs=[wp.from_torch(view)],
+            outputs=[out_flag],
+            device=device,
+        )
+        return
+    raise ValueError(f"unsupported Warp validation rule {rule!r}")
+
+
+def launch_validate_base_delta(
+    mask: wp.array,
+    baseline: Any,
+    delta: Any,
+    *,
+    require_nonneg: bool,
+    delta_flag: wp.array,
+    merged_flag: wp.array,
+    device: Any,
+) -> None:
+    """Validate base delta and masked ``baseline + delta`` without allocating a merged tensor."""
+    numel = int(delta.numel())
+    if numel == 0:
+        return
+    row_width = 1 if delta.ndim == 1 else int(delta.shape[1])
+    wp.launch(
+        _validate_base_delta_into_flags,
+        dim=numel,
+        inputs=[
+            mask,
+            wp.from_torch(baseline.reshape(-1)),
+            wp.from_torch(delta.reshape(-1)),
+            row_width,
+            1 if require_nonneg else 0,
+        ],
+        outputs=[delta_flag, merged_flag],
+        device=device,
+    )
+
+
+def launch_validate_actuator_mask(
+    selection: wp.array,
+    allowed: wp.array,
+    out_flag: wp.array,
+    *,
+    device: Any,
+) -> None:
+    """Validate an actuator selection mask against allowed actuator targets in 1 launch."""
+    dim = int(selection.size)
+    if dim == 0:
+        return
+    wp.launch(
+        _validate_actuator_mask_into_flag,
+        dim=dim,
+        inputs=[selection, allowed],
+        outputs=[out_flag],
+        device=device,
+    )
+
+
+def launch_copy_masked_rows_2d(
+    mask: wp.array,
+    src_2d: wp.array,
+    dst_2d: wp.array,
+    *,
+    device: Any,
+) -> None:
+    """Copy contiguous ``(nworld, row_elems)`` rows where ``mask`` is True."""
+    nworld, cols = int(src_2d.shape[0]), int(src_2d.shape[1])
+    if nworld == 0 or cols == 0:
+        return
+    wp.launch(
+        _copy_masked_rows_2d,
+        dim=(nworld, cols),
+        inputs=[mask, src_2d],
+        outputs=[dst_2d],
+        device=device,
+    )
+
+
+def launch_zero_masked_rows_2d(
+    mask: wp.array,
+    arr_2d: wp.array,
+    *,
+    device: Any,
+) -> None:
+    """Zero contiguous ``(nworld, row_elems)`` rows where ``mask`` is True."""
+    nworld, cols = int(arr_2d.shape[0]), int(arr_2d.shape[1])
+    if nworld == 0 or cols == 0:
+        return
+    wp.launch(
+        _zero_masked_rows_2d,
+        dim=(nworld, cols),
+        inputs=[mask],
+        outputs=[arr_2d],
+        device=device,
+    )
+
+
+def launch_commit_masked_base_delta(
+    mask: wp.array,
+    base_id: int,
+    baseline: Any,
+    delta: Any,
+    target_view: Any,
+    *,
+    device: Any,
+) -> None:
+    """Write ``baseline + delta`` into ``target_view[:, base_id]`` on masked worlds."""
+    nworld = int(mask.shape[0])
+    if nworld == 0:
+        return
+    if delta.ndim == 1:
+        wp.launch(
+            _commit_masked_base_delta_1d,
+            dim=nworld,
+            inputs=[mask, base_id, wp.from_torch(baseline), wp.from_torch(delta)],
+            outputs=[wp.from_torch(target_view)],
+            device=device,
+        )
+    else:
+        wp.launch(
+            _commit_masked_base_delta_vec3,
+            dim=(nworld, int(delta.shape[1])),
+            inputs=[mask, base_id, wp.from_torch(baseline), wp.from_torch(delta)],
+            outputs=[wp.from_torch(target_view)],
+            device=device,
+        )
+
+
+def launch_commit_masked_kp_kd(
+    mask: wp.array,
+    *,
+    kp: Any | None,
+    kd: Any | None,
+    kp_targets: Any | None,
+    kd_targets: Any | None,
+    kd_velocity_targets: Any | None,
+    gainprm: Any,
+    biasprm: Any,
+    device: Any,
+) -> None:
+    """Commit masked ``kp``/``kd`` writes into ``gainprm``/``biasprm`` with zero allocations."""
+    nworld = int(mask.shape[0])
+    nu = int(gainprm.shape[1])
+    if nworld == 0 or nu == 0 or (kp is None and kd is None):
+        return
+    kp_src = kp if kp is not None else kd
+    kd_src = kd if kd is not None else kp
+    kp_t = kp_targets if kp_targets is not None else kd_targets
+    kd_t = kd_targets if kd_targets is not None else kp_targets
+    kd_v = kd_velocity_targets if kd_velocity_targets is not None else kd_t
+    assert kp_src is not None and kd_src is not None
+    assert kp_t is not None and kd_t is not None and kd_v is not None
+    wp.launch(
+        _commit_masked_kp_kd,
+        dim=(nworld, nu),
+        inputs=[
+            mask,
+            1 if kp is not None else 0,
+            1 if kd is not None else 0,
+            wp.from_torch(kp_t),
+            wp.from_torch(kd_t),
+            wp.from_torch(kd_v),
+            wp.from_torch(kp_src),
+            wp.from_torch(kd_src),
+        ],
+        outputs=[wp.from_torch(gainprm), wp.from_torch(biasprm)],
+        device=device,
+    )
+
+
+def launch_clear_bool_where_mask(
+    mask: wp.array,
+    target: wp.array,
+    *,
+    device: Any,
+) -> None:
+    """Set ``target[w] = False`` where ``mask[w]`` is True."""
+    wp.launch(
+        _clear_bool_where_mask,
+        dim=int(mask.shape[0]),
+        inputs=[mask],
+        outputs=[target],
+        device=device,
+    )
+
+
+def launch_clear_dynamic_sensors_masked(
+    mask: wp.array,
+    col_mask: wp.array,
+    sensordata: wp.array,
+    *,
+    device: Any,
+) -> None:
+    """Zero acceleration/dynamic sensor columns on masked reset worlds."""
+    nworld, ncols = int(sensordata.shape[0]), int(sensordata.shape[1])
+    if nworld == 0 or ncols == 0:
+        return
+    wp.launch(
+        _clear_dynamic_sensors_masked,
+        dim=(nworld, ncols),
+        inputs=[mask, col_mask],
+        outputs=[sensordata],
+        device=device,
+    )
+
+
+def launch_clear_contact_wrench_masked(
+    mask: wp.array,
+    wrench: wp.array,
+    count: wp.array,
+    pos: wp.array,
+    *,
+    device: Any,
+) -> None:
+    """Clear masked worlds in contact-wrench views in one Warp launch."""
+    nworld, nbody = int(count.shape[0]), int(count.shape[1])
+    if nworld == 0 or nbody == 0:
+        return
+    wp.launch(
+        _clear_contact_wrench_masked,
+        dim=(nworld, nbody),
+        inputs=[mask],
+        outputs=[wrench, count, pos],
+        device=device,
+    )
+
+
+def launch_clear_body_pair_contact_view_masked(
+    mask: wp.array,
+    view: Any,
+    *,
+    device: Any,
+) -> None:
+    """Clear masked rows of one contiguous standalone ``BodyPairContactData`` view."""
+    nworld = int(mask.shape[0])
+    if nworld == 0:
+        return
+    wp.launch(
+        _clear_body_pair_contact_view_masked,
+        dim=nworld,
+        inputs=[mask],
+        outputs=[
+            wp.from_torch(view.active),
+            wp.from_torch(view.count),
+            wp.from_torch(view.position_w),
+            wp.from_torch(view.force_w),
+        ],
+        device=device,
+    )
+
+
+def launch_clear_body_pair_contact_batch_masked(
+    mask: wp.array,
+    batch: Any,
+    *,
+    device: Any,
+) -> None:
+    """Clear masked rows of one contiguous ``BodyPairContactBatch``."""
+    nworld, nslots = int(batch.active.shape[0]), int(batch.active.shape[1])
+    if nworld == 0 or nslots == 0:
+        return
+    wp.launch(
+        _clear_body_pair_contact_batch_masked,
+        dim=(nworld, nslots),
+        inputs=[mask],
+        outputs=[
+            wp.from_torch(batch.active),
+            wp.from_torch(batch.count),
+            wp.from_torch(batch.position_w),
+            wp.from_torch(batch.force_w),
+        ],
+        device=device,
+    )
+
+
+def launch_gather_tracked_subset(
+    col_ids: wp.array,
+    *,
+    src_pos: wp.array,
+    src_quat: wp.array,
+    src_lin: wp.array,
+    src_ang: wp.array,
+    dst_pos: wp.array,
+    dst_quat: wp.array,
+    dst_lin: wp.array,
+    dst_ang: wp.array,
+    mask: wp.array | None = None,
+    device: Any,
+) -> None:
+    """Gather all 4 tracked-body subset buffers in 1 pure Warp kernel."""
+    nworld = int(src_pos.shape[0])
+    ncols = int(col_ids.size)
+    if nworld == 0 or ncols == 0:
+        return
+    if mask is None:
+        wp.launch(
+            _gather_tracked_subset_all,
+            dim=(nworld, ncols),
+            inputs=[col_ids, src_pos, src_quat, src_lin, src_ang],
+            outputs=[dst_pos, dst_quat, dst_lin, dst_ang],
+            device=device,
+        )
+    else:
+        wp.launch(
+            _gather_tracked_subset_masked,
+            dim=(nworld, ncols),
+            inputs=[mask, col_ids, src_pos, src_quat, src_lin, src_ang],
+            outputs=[dst_pos, dst_quat, dst_lin, dst_ang],
+            device=device,
+        )
+
+
 def launch_masked_reset(
     model: Any,
     data: Any,
@@ -769,25 +1515,29 @@ def launch_masked_kinematics_refresh(
     device: Any,
 ) -> None:
     """Recompute ``xpos``, ``xquat``, ``subtree_com``, and ``cvel`` only on masked worlds."""
-    if ntree > 0:
-        wp.launch(
-            _set_tree_awake_from_mask,
-            dim=(data.nworld, ntree),
-            inputs=[mask, ntree],
-            outputs=[data.tree_awake, data.ntree_awake],
-            device=device,
-        )
-    mjw_smooth.kinematics(sleep_model, data)
-    mjw_smooth.com_pos(sleep_model, data)
-    mjw_smooth.com_vel(sleep_model, data)
-    if ntree > 0:
-        wp.launch(
-            _set_all_trees_awake,
-            dim=(data.nworld, ntree),
-            inputs=[ntree],
-            outputs=[data.tree_awake, data.ntree_awake],
-            device=device,
-        )
+    trees_sleeping = False
+    try:
+        if ntree > 0:
+            wp.launch(
+                _set_tree_awake_from_mask,
+                dim=(data.nworld, ntree),
+                inputs=[mask, ntree],
+                outputs=[data.tree_awake, data.ntree_awake],
+                device=device,
+            )
+            trees_sleeping = True
+        mjw_smooth.kinematics(sleep_model, data)
+        mjw_smooth.com_pos(sleep_model, data)
+        mjw_smooth.com_vel(sleep_model, data)
+    finally:
+        if trees_sleeping:
+            wp.launch(
+                _set_all_trees_awake,
+                dim=(data.nworld, ntree),
+                inputs=[ntree],
+                outputs=[data.tree_awake, data.ntree_awake],
+                device=device,
+            )
 
 
 class MaskedSetConstRunner:
@@ -915,252 +1665,274 @@ class MaskedSetConstRunner:
         if self._nv == 0 or self._minv is None:
             return
 
-        if self._ntree > 0:
-            wp.launch(
-                _set_tree_awake_from_mask,
-                dim=(self._nworld, self._ntree),
-                inputs=[mask, self._ntree],
-                outputs=[d.tree_awake, d.ntree_awake],
-                device=dev,
-            )
+        succeeded = False
+        trees_sleeping = False
+        qpos_overwritten = False
+        mocap_overwritten = False
+        try:
+            if self._ntree > 0:
+                wp.launch(
+                    _set_tree_awake_from_mask,
+                    dim=(self._nworld, self._ntree),
+                    inputs=[mask, self._ntree],
+                    outputs=[d.tree_awake, d.ntree_awake],
+                    device=dev,
+                )
+                trees_sleeping = True
 
-        if self._nq > 0 and self._qpos_saved is not None:
-            wp.launch(
-                _save_and_set_qpos0_masked,
-                dim=(self._nworld, self._nq),
-                inputs=[mask, m.qpos0],
-                outputs=[d.qpos, self._qpos_saved],
-                device=dev,
-            )
-        if (
-            self._nmocap > 0
-            and self._mocap_pos_saved is not None
-            and self._mocap_quat_saved is not None
-        ):
-            wp.launch(
-                _save_and_set_mocap0_masked,
-                dim=(self._nworld, self._nbody),
-                inputs=[mask, m.body_mocapid, m.body_pos, m.body_quat],
-                outputs=[
-                    d.mocap_pos,
-                    d.mocap_quat,
-                    self._mocap_pos_saved,
-                    self._mocap_quat_saved,
-                ],
-                device=dev,
-            )
+            if self._nq > 0 and self._qpos_saved is not None:
+                wp.launch(
+                    _save_and_set_qpos0_masked,
+                    dim=(self._nworld, self._nq),
+                    inputs=[mask, m.qpos0],
+                    outputs=[d.qpos, self._qpos_saved],
+                    device=dev,
+                )
+                qpos_overwritten = True
+            if (
+                self._nmocap > 0
+                and self._mocap_pos_saved is not None
+                and self._mocap_quat_saved is not None
+            ):
+                wp.launch(
+                    _save_and_set_mocap0_masked,
+                    dim=(self._nworld, self._nbody),
+                    inputs=[mask, m.body_mocapid, m.body_pos, m.body_quat],
+                    outputs=[
+                        d.mocap_pos,
+                        d.mocap_quat,
+                        self._mocap_pos_saved,
+                        self._mocap_quat_saved,
+                    ],
+                    device=dev,
+                )
+                mocap_overwritten = True
 
-        # Masked qpos0 kinematics + composite rigid body inertia + M factorization.
-        mjw_smooth.kinematics(ms, d)
-        mjw_smooth.com_pos(ms, d)
-        mjw_smooth.crb(ms, d)
-        mjw_smooth.factor_m(ms, d)
-        if self._nactuator > 0 and self._moment_nnz is not None:
-            self._moment_nnz.zero_()
+            # Masked qpos0 kinematics + composite rigid body inertia + M factorization.
+            mjw_smooth.kinematics(ms, d)
+            mjw_smooth.com_pos(ms, d)
+            mjw_smooth.crb(ms, d)
+            mjw_smooth.factor_m(ms, d)
+            if self._nactuator > 0 and self._moment_nnz is not None:
+                self._moment_nnz.zero_()
+                wp.launch(
+                    mjw_smooth._transmission(
+                        bool(m.opt.deterministic & mjw_types.DeterminismType.ATOMICS)
+                    ),
+                    dim=(self._nworld, self._nactuator),
+                    inputs=[
+                        m.nv,
+                        m.body_parentid,
+                        m.body_rootid,
+                        m.body_weldid,
+                        m.body_dofnum,
+                        m.body_dofadr,
+                        m.jnt_type,
+                        m.jnt_qposadr,
+                        m.jnt_dofadr,
+                        m.dof_bodyid,
+                        m.dof_parentid,
+                        m.site_bodyid,
+                        m.ten_J_rownnz,
+                        m.ten_J_rowadr,
+                        m.ten_J_colind,
+                        m.actuator_trntype,
+                        m.actuator_trnid,
+                        m.actuator_cranklength,
+                        m.actuator_gear,
+                        m.body_isdofancestor,
+                        d.qpos,
+                        d.site_xpos,
+                        d.site_xquat,
+                        d.subtree_com,
+                        d.cdof,
+                        d.ten_J,
+                        d.ten_length,
+                        self._moment_nnz,
+                    ],
+                    outputs=[
+                        d.actuator_length,
+                        d.moment_rownnz,
+                        d.moment_rowadr,
+                        d.moment_colind,
+                        d.actuator_moment,
+                    ],
+                    device=dev,
+                )
+
+            # Fused masked M^{-1} inversion: shared-memory tile solve for dense tiled blocks
+            # plus 1-launch fallback for compact / small-scalar / oversized-sparse trees.
+            for _tile_size, block_dof, eye_wp, tile_kernel in self._tiled_minv_specs:
+                wp.launch_tiled(
+                    tile_kernel,
+                    dim=(self._nworld, int(block_dof.size)),
+                    inputs=[
+                        mask,
+                        m.qLD_block_adr,
+                        m.Minv_block_adr,
+                        block_dof,
+                        eye_wp,
+                        d.qLD,
+                    ],
+                    outputs=[self._minv],
+                    block_dim=_TILED_MINV_BLOCK_DIM,
+                    device=dev,
+                )
+            if self._has_nontiled_blocks and self._nontiled_skip_dof is not None:
+                wp.launch(
+                    _invert_m_all_masked,
+                    dim=(self._nworld, self._nv),
+                    inputs=[
+                        mask,
+                        self._nontiled_skip_dof,
+                        int(d.qLD.shape[1]),
+                        int(m.qLD_block_total),
+                        int(mjw_types.Q_LD_BLOCK_COMPACT),
+                        int(mjw_types.Q_LD_BLOCK_SPARSE),
+                        m.dof_treeid,
+                        m.tree_dofadr,
+                        m.tree_dofnum,
+                        m.Minv_block_adr,
+                        m.qLD_block_adr,
+                        m.M_rowadr,
+                        m.M_rownnz,
+                        m.dof_parentid,
+                        d.qLD,
+                        d.qLDiagInv,
+                    ],
+                    outputs=[self._minv],
+                    device=dev,
+                )
+
             wp.launch(
-                mjw_smooth._transmission(
-                    bool(m.opt.deterministic & mjw_types.DeterminismType.ATOMICS)
-                ),
-                dim=(self._nworld, self._nactuator),
+                _finalize_dof_invweight0_masked,
+                dim=(self._nworld, self._nv),
                 inputs=[
-                    m.nv,
-                    m.body_parentid,
+                    mask,
+                    m.dof_jntid,
+                    m.jnt_type,
+                    m.jnt_dofadr,
+                    m.dof_treeid,
+                    m.tree_dofadr,
+                    m.tree_dofnum,
+                    m.Minv_block_adr,
+                    self._minv,
+                ],
+                outputs=[m.dof_invweight0],
+                device=dev,
+            )
+            wp.launch(
+                _compute_body_invweight0_masked,
+                dim=(self._nworld, self._nbody),
+                inputs=[
+                    mask,
                     m.body_rootid,
                     m.body_weldid,
                     m.body_dofnum,
                     m.body_dofadr,
-                    m.jnt_type,
-                    m.jnt_qposadr,
-                    m.jnt_dofadr,
-                    m.dof_bodyid,
                     m.dof_parentid,
-                    m.site_bodyid,
-                    m.ten_J_rownnz,
-                    m.ten_J_rowadr,
-                    m.ten_J_colind,
-                    m.actuator_trntype,
-                    m.actuator_trnid,
-                    m.actuator_cranklength,
-                    m.actuator_gear,
-                    m.body_isdofancestor,
-                    d.qpos,
-                    d.site_xpos,
-                    d.site_xquat,
+                    m.dof_treeid,
+                    m.tree_dofadr,
+                    m.tree_dofnum,
+                    m.Minv_block_adr,
+                    d.xipos,
                     d.subtree_com,
                     d.cdof,
-                    d.ten_J,
-                    d.ten_length,
-                    self._moment_nnz,
-                ],
-                outputs=[
-                    d.actuator_length,
-                    d.moment_rownnz,
-                    d.moment_rowadr,
-                    d.moment_colind,
-                    d.actuator_moment,
-                ],
-                device=dev,
-            )
-
-        # Fused masked M^{-1} inversion: shared-memory tile solve for dense tiled blocks
-        # plus 1-launch fallback for compact / small-scalar / oversized-sparse trees.
-        for _tile_size, block_dof, eye_wp, tile_kernel in self._tiled_minv_specs:
-            wp.launch_tiled(
-                tile_kernel,
-                dim=(self._nworld, int(block_dof.size)),
-                inputs=[
-                    mask,
-                    m.qLD_block_adr,
-                    m.Minv_block_adr,
-                    block_dof,
-                    eye_wp,
-                    d.qLD,
-                ],
-                outputs=[self._minv],
-                block_dim=_TILED_MINV_BLOCK_DIM,
-                device=dev,
-            )
-        if self._has_nontiled_blocks and self._nontiled_skip_dof is not None:
-            wp.launch(
-                _invert_m_all_masked,
-                dim=(self._nworld, self._nv),
-                inputs=[
-                    mask,
-                    self._nontiled_skip_dof,
-                    int(d.qLD.shape[1]),
-                    int(m.qLD_block_total),
-                    int(mjw_types.Q_LD_BLOCK_COMPACT),
-                    int(mjw_types.Q_LD_BLOCK_SPARSE),
-                    m.dof_treeid,
-                    m.tree_dofadr,
-                    m.tree_dofnum,
-                    m.Minv_block_adr,
-                    m.qLD_block_adr,
-                    m.M_rowadr,
-                    m.M_rownnz,
-                    m.dof_parentid,
-                    d.qLD,
-                    d.qLDiagInv,
-                ],
-                outputs=[self._minv],
-                device=dev,
-            )
-
-        wp.launch(
-            _finalize_dof_invweight0_masked,
-            dim=(self._nworld, self._nv),
-            inputs=[
-                mask,
-                m.dof_jntid,
-                m.jnt_type,
-                m.jnt_dofadr,
-                m.dof_treeid,
-                m.tree_dofadr,
-                m.tree_dofnum,
-                m.Minv_block_adr,
-                self._minv,
-            ],
-            outputs=[m.dof_invweight0],
-            device=dev,
-        )
-        wp.launch(
-            _compute_body_invweight0_masked,
-            dim=(self._nworld, self._nbody),
-            inputs=[
-                mask,
-                m.body_rootid,
-                m.body_weldid,
-                m.body_dofnum,
-                m.body_dofadr,
-                m.dof_parentid,
-                m.dof_treeid,
-                m.tree_dofadr,
-                m.tree_dofnum,
-                m.Minv_block_adr,
-                d.xipos,
-                d.subtree_com,
-                d.cdof,
-                self._minv,
-            ],
-            outputs=[m.body_invweight0],
-            device=dev,
-        )
-        if self._ntendon > 0:
-            wp.launch(
-                _compute_tendon_invweight0_masked,
-                dim=(self._nworld, self._ntendon),
-                inputs=[
-                    mask,
-                    m.ten_J_rownnz,
-                    m.ten_J_rowadr,
-                    m.ten_J_colind,
-                    m.dof_treeid,
-                    m.tree_dofadr,
-                    m.tree_dofnum,
-                    m.Minv_block_adr,
-                    d.ten_J,
                     self._minv,
                 ],
-                outputs=[m.tendon_invweight0],
+                outputs=[m.body_invweight0],
                 device=dev,
             )
-        if self._nactuator > 0:
-            wp.launch(
-                _compute_actuator_acc0_masked,
-                dim=(self._nworld, self._nactuator),
-                inputs=[
-                    mask,
-                    self._nv,
-                    m.dof_treeid,
-                    m.tree_dofadr,
-                    m.tree_dofnum,
-                    m.Minv_block_adr,
-                    d.moment_rownnz,
-                    d.moment_rowadr,
-                    d.moment_colind,
-                    d.actuator_moment,
-                    self._minv,
-                ],
-                outputs=[m.actuator_acc0],
-                device=dev,
-            )
-
-        if restore_qpos and self._nq > 0 and self._qpos_saved is not None:
-            wp.launch(
-                _restore_qpos_masked,
-                dim=(self._nworld, self._nq),
-                inputs=[mask, self._qpos_saved],
-                outputs=[d.qpos],
-                device=dev,
-            )
-        if (
-            self._nmocap > 0
-            and self._mocap_pos_saved is not None
-            and self._mocap_quat_saved is not None
-        ):
-            wp.launch(
-                _restore_mocap_masked,
-                dim=(self._nworld, self._nmocap),
-                inputs=[mask, self._mocap_pos_saved, self._mocap_quat_saved],
-                outputs=[d.mocap_pos, d.mocap_quat],
-                device=dev,
-            )
-        if self._ntree > 0:
-            wp.launch(
-                _set_all_trees_awake,
-                dim=(self._nworld, self._ntree),
-                inputs=[self._ntree],
-                outputs=[d.tree_awake, d.ntree_awake],
-                device=dev,
-            )
+            if self._ntendon > 0:
+                wp.launch(
+                    _compute_tendon_invweight0_masked,
+                    dim=(self._nworld, self._ntendon),
+                    inputs=[
+                        mask,
+                        m.ten_J_rownnz,
+                        m.ten_J_rowadr,
+                        m.ten_J_colind,
+                        m.dof_treeid,
+                        m.tree_dofadr,
+                        m.tree_dofnum,
+                        m.Minv_block_adr,
+                        d.ten_J,
+                        self._minv,
+                    ],
+                    outputs=[m.tendon_invweight0],
+                    device=dev,
+                )
+            if self._nactuator > 0:
+                wp.launch(
+                    _compute_actuator_acc0_masked,
+                    dim=(self._nworld, self._nactuator),
+                    inputs=[
+                        mask,
+                        self._nv,
+                        m.dof_treeid,
+                        m.tree_dofadr,
+                        m.tree_dofnum,
+                        m.Minv_block_adr,
+                        d.moment_rownnz,
+                        d.moment_rowadr,
+                        d.moment_colind,
+                        d.actuator_moment,
+                        self._minv,
+                    ],
+                    outputs=[m.actuator_acc0],
+                    device=dev,
+                )
+            succeeded = True
+        finally:
+            if qpos_overwritten and (restore_qpos or not succeeded):
+                assert self._qpos_saved is not None
+                wp.launch(
+                    _restore_qpos_masked,
+                    dim=(self._nworld, self._nq),
+                    inputs=[mask, self._qpos_saved],
+                    outputs=[d.qpos],
+                    device=dev,
+                )
+            if mocap_overwritten:
+                assert self._mocap_pos_saved is not None and self._mocap_quat_saved is not None
+                wp.launch(
+                    _restore_mocap_masked,
+                    dim=(self._nworld, self._nmocap),
+                    inputs=[mask, self._mocap_pos_saved, self._mocap_quat_saved],
+                    outputs=[d.mocap_pos, d.mocap_quat],
+                    device=dev,
+                )
+            if trees_sleeping:
+                wp.launch(
+                    _set_all_trees_awake,
+                    dim=(self._nworld, self._ntree),
+                    inputs=[self._ntree],
+                    outputs=[d.tree_awake, d.ntree_awake],
+                    device=dev,
+                )
 
 
 __all__ = [
     "MaskedSetConstRunner",
     "_extract_tracked_body_views_all",
     "_extract_tracked_body_views_masked",
+    "copy_mask_and_any_true",
+    "launch_clear_body_pair_contact_batch_masked",
+    "launch_clear_body_pair_contact_view_masked",
+    "launch_clear_bool_where_mask",
+    "launch_clear_contact_wrench_masked",
+    "launch_clear_dynamic_sensors_masked",
+    "launch_commit_masked_base_delta",
+    "launch_commit_masked_kp_kd",
+    "launch_copy_masked_rows_2d",
+    "launch_gather_tracked_subset",
     "launch_masked_kinematics_refresh",
     "launch_masked_reset",
+    "launch_validate_actuator_mask",
+    "launch_validate_base_delta",
+    "launch_validate_qpos_qvel",
+    "launch_validate_rule",
+    "launch_zero_masked_rows_2d",
     "make_nosens_model",
     "make_sleep_model",
     "reduce_any_mask",

@@ -864,3 +864,294 @@ def test_mujoco_host_bridge_persistent_views_ctrl_time_body_vel_pruning_and_mask
         plan.close()
     finally:
         backend.close()
+
+
+# --------------------------------------------------------------------------- #
+# Wave 2: P0-8 + P1-6 regressions                                              #
+# --------------------------------------------------------------------------- #
+
+DYNAMIC_SENSORS_MODEL = """<mujoco model='dynamic-sensors-test'>
+  <option timestep='0.005' gravity='0 0 -9.81'/>
+  <worldbody>
+    <geom name='floor' type='plane' size='5 5 0.1'/>
+    <body name='pelvis' pos='0 0 0.12'>
+      <freejoint name='root'/>
+      <geom name='pelvis_geom' type='box' size='0.1 0.1 0.1' mass='4.0'/>
+      <site name='imu' pos='0 0 0.02'/>
+      <body name='arm' pos='0.12 0 0'>
+        <joint name='shoulder' type='hinge' axis='0 1 0' damping='0.2' armature='0.02'/>
+        <site name='ft_site' pos='0 0 0'/>
+        <geom name='arm_geom' type='box' size='0.04 0.04 0.04' mass='1.0'/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name='shoulder_act' joint='shoulder' kp='30' kv='1.5' ctrlrange='-1 1'/>
+  </actuator>
+  <sensor>
+    <gyro name='imu_gyro' site='imu'/>
+    <accelerometer name='imu_acc' site='imu'/>
+    <force name='arm_force' site='ft_site'/>
+    <torque name='arm_torque' site='ft_site'/>
+    <contact name='pelvis_contact_acc' geom1='pelvis_geom' geom2='floor'
+             data='found force pos' num='1'/>
+    <contact name='pelvis_contact_pos' geom1='pelvis_geom' geom2='floor'
+             data='found pos' num='1'/>
+  </sensor>
+</mujoco>"""
+
+
+def test_mjwarp_mask_reset_full_refresh_false_clears_dynamic_and_contact_sensors(
+    tmp_path: Path,
+) -> None:
+    """P0-8: Dynamic (acc/force/contact) sensors clear on reset rows when full_refresh=False."""
+    _, torch = _require_mjwarp_cuda()
+    model_path = tmp_path / "dyn_sensors.xml"
+    model_path.write_text(DYNAMIC_SENSORS_MODEL, encoding="utf-8")
+    backend = MjwarpBackend(
+        SceneCfg(model_file=str(model_path)),
+        num_envs=8,
+        sim_dt=0.005,
+        base_name="pelvis",
+        add_body_sensors=True,
+        tracked_body_names=("pelvis", "arm"),
+        defer_tensor_validation=True,
+    )
+    try:
+        ctrl = torch.full((8, 1), 0.4, dtype=torch.float32, device="cuda")
+        # Step enough substeps so pelvis lands on floor and generates non-zero acc/force/contact.
+        for _ in range(15):
+            backend.step_tensor(ctrl, nsteps=3)["completion"].wait_before_read()
+        backend.publish_tensor_views()
+        torch.cuda.synchronize()
+
+        acc_before = backend.get_sensor_view("imu_acc").clone()
+        force_before = backend.get_sensor_view("arm_force").clone()
+        contact_acc_before = backend.get_sensor_view("pelvis_contact_acc").clone()
+        contact_pos_before = backend.get_sensor_view("pelvis_contact_pos").clone()
+        assert torch.linalg.norm(acc_before, dim=-1).min().item() > 1.0
+        assert torch.linalg.norm(force_before, dim=-1).min().item() > 0.5
+        assert contact_acc_before[:, 0].min().item() > 0.0
+        assert contact_pos_before[:, 0].min().item() > 0.0
+
+        mask = torch.tensor(
+            [True, False, True, False, True, False, False, False],
+            dtype=torch.bool,
+            device="cuda",
+        )
+        qpos_reset = backend.get_state_views("qpos")["qpos"].clone()
+        qpos_reset[:, 2] = 0.5
+        qvel_reset = torch.zeros_like(backend.get_state_views("qvel")["qvel"])
+
+        # Eager full_refresh=False followed by publish_tensor_views().
+        backend.set_state_tensor_mask(mask, qpos_reset, qvel_reset, full_refresh=False)
+        backend.publish_tensor_views()
+        torch.cuda.synchronize()
+
+        for name, before in (
+            ("imu_acc", acc_before),
+            ("arm_force", force_before),
+            ("pelvis_contact_acc", contact_acc_before),
+            ("pelvis_contact_pos", contact_pos_before),
+        ):
+            after = backend.get_sensor_view(name)
+            torch.testing.assert_close(after[mask], torch.zeros_like(after[mask]), rtol=0, atol=0)
+            torch.testing.assert_close(after[~mask], before[~mask], rtol=0, atol=0)
+
+        # Also verify inside torch.cuda.graph + wp.capture_if with full_refresh=False.
+        for _ in range(15):
+            backend.step_tensor(ctrl, nsteps=3)["completion"].wait_before_read()
+        backend.publish_tensor_views()
+        torch.cuda.synchronize()
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g), backend.torch_graph_capture_scope() as capture:
+            backend.set_state_tensor_mask(mask, qpos_reset, qvel_reset, full_refresh=False)
+            backend.publish_tensor_views()
+        torch.cuda.synchronize()
+
+        for _ in range(15):
+            backend.step_tensor(ctrl, nsteps=3)["completion"].wait_before_read()
+        backend.publish_tensor_views()
+        torch.cuda.synchronize()
+        acc_pre = backend.get_sensor_view("imu_acc").clone()
+        contact_acc_pre = backend.get_sensor_view("pelvis_contact_acc").clone()
+        mask.copy_(
+            torch.tensor(
+                [False, True, False, True, False, False, True, False],
+                dtype=torch.bool,
+                device="cuda",
+            )
+        )
+        g.replay()
+        capture.replay_host_transitions()
+        backend.flush_tensor_validation()
+        torch.cuda.synchronize()
+
+        acc_post = backend.get_sensor_view("imu_acc")
+        contact_acc_post = backend.get_sensor_view("pelvis_contact_acc")
+        torch.testing.assert_close(acc_post[mask], torch.zeros_like(acc_post[mask]), rtol=0, atol=0)
+        torch.testing.assert_close(acc_post[~mask], acc_pre[~mask], rtol=0, atol=0)
+        torch.testing.assert_close(
+            contact_acc_post[mask], torch.zeros_like(contact_acc_post[mask]), rtol=0, atol=0
+        )
+        torch.testing.assert_close(contact_acc_post[~mask], contact_acc_pre[~mask], rtol=0, atol=0)
+    finally:
+        backend.close()
+
+
+def test_mjwarp_fast_kernels_try_finally_restores_tree_awake_and_qpos_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-8: Eager exceptions inside masked smooth passes still restore tree_awake and qpos."""
+    wp, torch = _require_mjwarp_cuda()
+    from mujoco_warp._src import smooth as mjw_smooth
+
+    from unisim.backend.mjwarp.fast_kernels import launch_masked_kinematics_refresh
+
+    model_path = _write_model(tmp_path, "try_finally.xml")
+    backend = MjwarpBackend(
+        SceneCfg(model_file=str(model_path)),
+        num_envs=4,
+        sim_dt=0.005,
+        base_name="pelvis",
+        active_sensor_names=(),
+    )
+    try:
+        runner = backend._masked_set_const
+        assert runner is not None
+        mask_wp = wp.array([True, False, False, False], dtype=bool, device="cuda")
+        qpos_orig = backend._device_data.qpos.numpy().copy()
+        qpos_orig[0, 2] = 1.234
+        backend._device_data.qpos.assign(qpos_orig)
+        torch.cuda.synchronize()
+
+        def _boom(*_args: Any, **_kwargs: Any) -> None:
+            raise RuntimeError("synthetic smooth failure")
+
+        # 1. MaskedSetConstRunner.run_masked restores qpos & tree_awake even if restore_qpos=False.
+        monkeypatch.setattr(mjw_smooth, "crb", _boom)
+        with pytest.raises(RuntimeError, match="synthetic smooth failure"):
+            runner.run_masked(mask_wp, level=2, restore_qpos=False)
+        torch.cuda.synchronize()
+        np.testing.assert_array_equal(backend._device_data.qpos.numpy(), qpos_orig)
+        assert np.all(backend._device_data.tree_awake.numpy() == 1)
+        assert np.all(backend._device_data.ntree_awake.numpy() == int(backend._device_model.ntree))
+
+        # 2. launch_masked_kinematics_refresh restores tree_awake on exception.
+        monkeypatch.setattr(mjw_smooth, "com_vel", _boom)
+        with pytest.raises(RuntimeError, match="synthetic smooth failure"):
+            launch_masked_kinematics_refresh(
+                runner.sleep_model,
+                backend._device_data,
+                mask_wp,
+                ntree=int(backend._device_model.ntree),
+                device=backend._device_data.qpos.device,
+            )
+        torch.cuda.synchronize()
+        assert np.all(backend._device_data.tree_awake.numpy() == 1)
+        assert np.all(backend._device_data.ntree_awake.numpy() == int(backend._device_model.ntree))
+    finally:
+        backend.close()
+
+
+def test_mjwarp_mask_reset_warp_validation_and_pure_warp_dr_commit_parity(
+    tmp_path: Path,
+) -> None:
+    """Verify zero-alloc Warp validation & pure-Warp DR commit (base_com/mass/friction/kp/kd)."""
+    _, torch = _require_mjwarp_cuda()
+    n_envs = 8
+    model_path = _write_model(tmp_path, "warp_dr_commit.xml")
+    fast = MjwarpBackend(
+        SceneCfg(model_file=str(model_path)),
+        num_envs=n_envs,
+        sim_dt=0.005,
+        base_name="pelvis",
+        add_body_sensors=True,
+        tracked_body_names=("pelvis", "left_foot", "right_foot"),
+        active_sensor_names=(),
+        defer_tensor_validation=True,
+    )
+    try:
+        sub_views = fast.get_tracked_body_views(("right_foot", "pelvis"))
+        sub_ptr = sub_views.pos_w.data_ptr()
+        ngeom = int(fast._cpu_model.ngeom)
+        mask = torch.zeros((n_envs,), dtype=torch.bool, device="cuda")
+        qpos_buf = fast.get_state_views("qpos")["qpos"].clone()
+        qvel_buf = torch.zeros_like(fast.get_state_views("qvel")["qvel"])
+        com_delta = torch.zeros((n_envs, 3), dtype=torch.float32, device="cuda")
+        mass_delta = torch.zeros((n_envs,), dtype=torch.float32, device="cuda")
+        fric = torch.full((n_envs, ngeom, 3), 0.75, dtype=torch.float32, device="cuda")
+        kp = torch.full((n_envs, 4), 55.0, dtype=torch.float32, device="cuda")
+        kd = torch.full((n_envs, 4), 3.0, dtype=torch.float32, device="cuda")
+        payload = TensorResetRandomizationPayload(
+            base_com_offset=com_delta,
+            base_mass_delta=mass_delta,
+            geom_friction=fric,
+            kp=kp,
+            kd=kd,
+        )
+
+        # Warmup eager + capture in torch.cuda.graph (pure Warp inside wp.capture_if).
+        mask[0] = True
+        com_delta[0] = torch.tensor([0.01, -0.02, 0.015], device="cuda")
+        mass_delta[0] = 0.5
+        fast.set_state_tensor_mask(mask, qpos_buf, qvel_buf, payload)
+        fast.publish_tensor_views()
+        fast.flush_tensor_validation()
+        torch.cuda.synchronize()
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g), fast.torch_graph_capture_scope() as capture:
+            fast.set_state_tensor_mask(mask, qpos_buf, qvel_buf, payload)
+            fast.publish_tensor_views()
+        torch.cuda.synchronize()
+
+        # Replay on rows [1, 3] and verify DR fields + subset view updated in place.
+        mask.zero_()
+        mask[[1, 3]] = True
+        qpos_buf[1, 2] = 0.88
+        qpos_buf[3, 2] = 0.99
+        fric[1, :, 0] = 0.42
+        kp[3, :] = 62.0
+        kd[3, :] = 4.5
+        g.replay()
+        capture.replay_host_transitions()
+        fast.flush_tensor_validation()
+        torch.cuda.synchronize()
+
+        assert fast.get_tracked_body_views(("right_foot", "pelvis")).pos_w.data_ptr() == sub_ptr
+        assert float(sub_views.pos_w[1, 1, 2].item()) == pytest.approx(0.88, abs=1e-5)
+        assert float(sub_views.pos_w[3, 1, 2].item()) == pytest.approx(0.99, abs=1e-5)
+        assert float(fast._device_model.geom_friction.numpy()[1, 0, 0]) == pytest.approx(0.42)
+        assert float(fast._device_model.actuator_gainprm.numpy()[3, 0, 0]) == pytest.approx(62.0)
+        assert float(fast._device_model.actuator_biasprm.numpy()[3, 0, 2]) == pytest.approx(-4.5)
+
+        # Verify deferred Warp validation catches negative base_mass_delta on reset rows.
+        mass_delta[1] = -999.0
+        g.replay()
+        capture.replay_host_transitions()
+        with pytest.raises(ValueError, match="base_mass_delta must be non-negative"):
+            fast.flush_tensor_validation()
+    finally:
+        fast.close()
+
+
+def test_mujoco_fixed_variant_plan_rejects_active_sensor_names(tmp_path: Path) -> None:
+    """P1-6: MuJoCoBackend fails closed when active_sensor_names is used with fixed variants."""
+    from unisim.dr.types import FixedVariantLayout, FixedVariantPlan, ModelSourceDescriptor
+
+    model_path = _write_model(tmp_path, "fv_sensor_prune.xml")
+    plan = FixedVariantPlan(
+        variants=(ModelSourceDescriptor(model_file=str(model_path)),),
+        assignment=(0, 0),
+        layout=FixedVariantLayout.SAME_LAYOUT,
+    )
+    with pytest.raises(NotImplementedError, match="active_sensor_names"):
+        MuJoCoBackend(
+            SceneCfg(model_file=str(model_path), fixed_variant_plan=plan),
+            num_envs=2,
+            sim_dt=0.005,
+            base_name="pelvis",
+            active_sensor_names=(),
+        )

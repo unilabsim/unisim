@@ -471,7 +471,13 @@ class MotrixGpuBackend(SimBackend):
         return np.asarray(ids, dtype=np.intp)
 
     def get_body_root_ids(self) -> np.ndarray:
-        """Return kinematic tree root link ID per link (single articulation root 0)."""
+        """Return kinematic tree root link ID per link (single articulation root 0).
+
+        Unlike MuJoCo/MJWarp, ``motrix_gpu`` exposes world-frame link-origin
+        velocities directly via ``get_state_views(("lin_vel_w", "ang_vel_w"))``
+        rather than COM-relative spatial ``cvel`` + ``subtree_com``, so callers
+        do not need a ``subtree_com[root_id]`` velocity shift.
+        """
         return np.zeros((self._num_links,), dtype=np.int32)
 
     def get_joint_range(self, *, names: Sequence[str] | None = None) -> np.ndarray | None:
@@ -1649,6 +1655,13 @@ class MotrixGpuBackend(SimBackend):
     def get_state_views(
         self, fields: tuple[str, ...] | str | None = None, device: Any | None = None
     ) -> Mapping[str, Any]:
+        """Return live device views for requested state and direct-kinematics fields.
+
+        ``motrix_gpu`` advertises ``direct_kinematics_views=True`` with native
+        world-frame link views ``xpos``, ``xquat``, ``lin_vel_w``, and
+        ``ang_vel_w`` (rather than MuJoCo's ``cvel`` + ``subtree_com`` pair),
+        plus ``qpos``, ``qvel``, ``ctrl``, and ``time``.
+        """
         import torch
 
         self._require_open()

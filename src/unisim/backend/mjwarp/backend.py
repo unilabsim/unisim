@@ -431,7 +431,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
     _tracked_linvel_torch: Any | None = None
     _tracked_angvel_torch: Any | None = None
     _tracked_sensor_virtual_slots: dict[str, tuple[str, int, int, str]]
-    _tracked_subset_buffers: dict[tuple[str, ...], tuple[Any, TrackedBodyStateViews]]
+    _tracked_subset_buffers: dict[
+        tuple[str, ...], tuple[Any, Any, Any, Any, Any, TrackedBodyStateViews]
+    ]
     _kinematic_sensor_names: set[str]
     _tracked_body_state_dirty: bool = False
     _authored_sensor_state_dirty: bool = False
@@ -690,11 +692,14 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._tracked_body_names = scene_context.tracked_body_names
         self._tracked_sensor_virtual_slots: dict[str, tuple[str, int, int, str]] = {}
         self._tracked_sensor_names: set[str] = set()
-        self._tracked_subset_buffers: dict[tuple[str, ...], tuple[Any, TrackedBodyStateViews]] = {}
+        self._tracked_subset_buffers: dict[
+            tuple[str, ...], tuple[Any, Any, Any, Any, Any, TrackedBodyStateViews]
+        ] = {}
         self._kinematics_state_dirty = False
         self._masked_set_const_graphs: dict[int, Any] = {}
         self._masked_kinematics_refresh_graph: Any = None
         self._state_torch_views: dict[str, Any] = {}
+        self._verdict_flag_wp_cache: dict[str, tuple[int, Any]] = {}
         self._sensor_torch_views: dict[str, Any] = {}
         self._body_pair_sensor_plans: dict[str, MjwarpBodyPairContactPlan] = {}
         self._mocap_pose_bindings: dict[str, MocapPoseBinding] = {}
@@ -706,6 +711,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._authored_sensor_state_dirty = False
         self._dynamic_sensor_rows = np.empty(0, dtype=np.intp)
         self._dynamic_sensor_column_mask: Any | None = None
+        self._dynamic_sensor_column_mask_wp: Any | None = None
         self._kinematic_sensor_names: set[str] = set()
         self._body_pair_contact_scratch_ids: Any | None = None
         self._body_pair_contact_scratch_force: Any | None = None
@@ -812,6 +818,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             )
             mask[columns] = True
             self._dynamic_sensor_column_mask = mask
+            self._dynamic_sensor_column_mask_wp = self._warp.from_torch(mask)
         self._kinematic_sensor_names = self._resolve_kinematic_sensor_names()
         self._bind_contact_record_sensors()
         self._keyframe_qpos = self._bind_keyframes()
@@ -2137,23 +2144,35 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 device=device,
             )
 
-    def _refresh_tracked_subset_buffers(self) -> None:
-        """Refresh any cached reordered/subset tracked-body views in place."""
+    def _refresh_tracked_subset_buffers(self, *, mask_device: Any | None = None) -> None:
+        """Refresh any cached reordered/subset tracked-body views in place via pure Warp."""
         if not self._tracked_subset_buffers:
             return
-        import torch
+        from .fast_kernels import launch_gather_tracked_subset
 
         assert (
-            self._tracked_pos_torch is not None
-            and self._tracked_quat_torch is not None
-            and self._tracked_linvel_torch is not None
-            and self._tracked_angvel_torch is not None
+            self._tracked_pos_device is not None
+            and self._tracked_quat_device is not None
+            and self._tracked_linvel_device is not None
+            and self._tracked_angvel_device is not None
         )
-        for columns, views in self._tracked_subset_buffers.values():
-            torch.index_select(self._tracked_pos_torch, 1, columns, out=views.pos_w)
-            torch.index_select(self._tracked_quat_torch, 1, columns, out=views.quat_w)
-            torch.index_select(self._tracked_linvel_torch, 1, columns, out=views.lin_vel_w)
-            torch.index_select(self._tracked_angvel_torch, 1, columns, out=views.ang_vel_w)
+        device = self._device_data.qpos.device
+        for col_ids_wp, dst_pos, dst_quat, dst_lin, dst_ang, _views in (
+            self._tracked_subset_buffers.values()
+        ):
+            launch_gather_tracked_subset(
+                col_ids_wp,
+                src_pos=self._tracked_pos_device,
+                src_quat=self._tracked_quat_device,
+                src_lin=self._tracked_linvel_device,
+                src_ang=self._tracked_angvel_device,
+                dst_pos=dst_pos,
+                dst_quat=dst_quat,
+                dst_lin=dst_lin,
+                dst_ang=dst_ang,
+                mask=mask_device,
+                device=device,
+            )
 
     def _download_tracked_body_host_cache(self) -> None:
         """Download the four tracked-body buffers into pinned host mirrors."""
@@ -2418,6 +2437,27 @@ class MjwarpBackend(RenderProjection, SimBackend):
         """Return the live Torch external-wrench field for device pushes."""
         return self._stable_tensor_field_view("xfrc_applied")
 
+    def _verdict_flag_wp(self, name: str, rule: str, device: Any) -> Any:
+        """Return a cached 1-element Warp view of one persistent ``DeviceVerdicts`` flag."""
+        key = f"{name}:{rule}"
+        message = (
+            self._torch_rule_error(name, rule)
+            if rule != "bool"
+            else f"mjwarp tensor {name} is invalid"
+        )
+        flag = self._tensor_verdicts.ensure(key, device=device, message=message)
+        ptr = int(flag.data_ptr())
+        cache = getattr(self, "_verdict_flag_wp_cache", None)
+        if cache is None:
+            cache = {}
+            self._verdict_flag_wp_cache = cache
+        cached = cache.get(key)
+        if cached is not None and cached[0] == ptr:
+            return cached[1]
+        wp_flag = self._warp.from_torch(flag.reshape(1))
+        cache[key] = (ptr, wp_flag)
+        return wp_flag
+
     def _validate_torch_operand(
         self,
         name: str,
@@ -2451,7 +2491,18 @@ class MjwarpBackend(RenderProjection, SimBackend):
             and self._tensor_validation_deferred
             and value.numel()
         ):
-            self._tensor_verdicts.record(f"{name}:finite", torch.isfinite(value).all(), message)
+            wp_dev = getattr(getattr(self._device_data, "qpos", None), "device", None)
+            if dtype_name == "torch.float32" and wp_dev is not None and bool(wp_dev.is_cuda):
+                from .fast_kernels import launch_validate_rule
+
+                launch_validate_rule(
+                    "finite",
+                    value,
+                    self._verdict_flag_wp(name, "finite", value.device),
+                    device=wp_dev,
+                )
+            else:
+                self._tensor_verdicts.record(f"{name}:finite", torch.isfinite(value).all(), message)
         if (
             check_finite
             and self._validate_tensor_finite
@@ -4249,34 +4300,56 @@ class MjwarpBackend(RenderProjection, SimBackend):
             )
         cached = self._tracked_subset_buffers.get(names)
         if cached is not None:
-            return cached[1]
+            return cached[5]
         positions = {name: index for index, name in enumerate(self._tracked_body_names)}
-        columns = torch.tensor(
-            [positions[name] for name in names],
-            dtype=torch.int64,
-            device=reference.device,
-        )
         count = len(names)
+        warp = self._warp
+        wp_dev = self._device_data.qpos.device
+        col_ids_wp = warp.array(
+            np.asarray([positions[name] for name in names], dtype=np.int32),
+            dtype=int,
+            device=wp_dev,
+        )
+        dst_pos = warp.zeros((self._num_envs, count), dtype=warp.vec3, device=wp_dev)
+        dst_quat = warp.zeros((self._num_envs, count), dtype=warp.quat, device=wp_dev)
+        dst_lin = warp.zeros((self._num_envs, count), dtype=warp.vec3, device=wp_dev)
+        dst_ang = warp.zeros((self._num_envs, count), dtype=warp.vec3, device=wp_dev)
         views = TrackedBodyStateViews(
             body_names=names,
-            pos_w=torch.empty(
-                (self._num_envs, count, 3), dtype=torch.float32, device=reference.device
-            ),
-            quat_w=torch.empty(
-                (self._num_envs, count, 4), dtype=torch.float32, device=reference.device
-            ),
-            lin_vel_w=torch.empty(
-                (self._num_envs, count, 3), dtype=torch.float32, device=reference.device
-            ),
-            ang_vel_w=torch.empty(
-                (self._num_envs, count, 3), dtype=torch.float32, device=reference.device
-            ),
+            pos_w=self._torch_view(dst_pos),
+            quat_w=self._torch_view(dst_quat),
+            lin_vel_w=self._torch_view(dst_lin),
+            ang_vel_w=self._torch_view(dst_ang),
         )
-        torch.index_select(self._tracked_pos_torch, 1, columns, out=views.pos_w)
-        torch.index_select(self._tracked_quat_torch, 1, columns, out=views.quat_w)
-        torch.index_select(self._tracked_linvel_torch, 1, columns, out=views.lin_vel_w)
-        torch.index_select(self._tracked_angvel_torch, 1, columns, out=views.ang_vel_w)
-        self._tracked_subset_buffers[names] = (columns, views)
+        from .fast_kernels import launch_gather_tracked_subset
+
+        assert (
+            self._tracked_pos_device is not None
+            and self._tracked_quat_device is not None
+            and self._tracked_linvel_device is not None
+            and self._tracked_angvel_device is not None
+        )
+        launch_gather_tracked_subset(
+            col_ids_wp,
+            src_pos=self._tracked_pos_device,
+            src_quat=self._tracked_quat_device,
+            src_lin=self._tracked_linvel_device,
+            src_ang=self._tracked_angvel_device,
+            dst_pos=dst_pos,
+            dst_quat=dst_quat,
+            dst_lin=dst_lin,
+            dst_ang=dst_ang,
+            mask=None,
+            device=wp_dev,
+        )
+        self._tracked_subset_buffers[names] = (
+            col_ids_wp,
+            dst_pos,
+            dst_quat,
+            dst_lin,
+            dst_ang,
+            views,
+        )
         return views
 
     def _validate_tracked_body_names(self, body_names: Sequence[str] | None) -> tuple[str, ...]:
@@ -5701,57 +5774,37 @@ class MjwarpBackend(RenderProjection, SimBackend):
         qvel_tensor = self._validate_torch_operand(
             "qvel", qvel, shape=(self._num_envs, self._nv), check_finite=False
         )
-        validation: list[tuple[str, str, Any, Any]] = [
-            (
-                "reset_mask",
-                "bool",
-                mask_tensor,
-                self._torch_true_flag_value(mask_tensor.device),
-            ),
-            ("qpos", "finite", qpos_tensor, self._torch_value_flag("finite", qpos_tensor)),
-            ("qvel", "finite", qvel_tensor, self._torch_value_flag("finite", qvel_tensor)),
-        ]
 
         model_update_ms = 0.0
         prepared_dr: dict[str, Any] | None = None
         with self._torch_execution_context(mask_tensor.device):
-            if randomization is not None:
-                t0 = time.perf_counter()
-                if randomization.geom_size is not None:
-                    if self._external_capture is not None:
-                        raise GraphCaptureError(
-                            "mjwarp geom_size mask reset randomization uses a host fallback "
-                            "and cannot be graph captured"
-                        )
-                    self._apply_masked_device_reset_host_fallback(mask_tensor, randomization)
-                    self._validate_torch_fused(validation)
-                else:
-                    prepared_dr = self._prepare_device_reset_randomization(
-                        None,
-                        randomization,
-                        validation,
-                        reset_mask=mask_tensor,
-                    )
-                model_update_ms = (time.perf_counter() - t0) * 1000.0
-            else:
-                self._validate_torch_fused(validation)
-
             mask_started = time.perf_counter()
-            graph_mask = self._state_torch_views.get("__reset_mask")
-            if graph_mask is None:
-                graph_mask = self._torch_view(self._reset_mask_device)
-                self._state_torch_views["__reset_mask"] = graph_mask
-            graph_mask.copy_(mask_tensor)
-            from .fast_kernels import reduce_any_mask
-
-            any_flag = getattr(self, "_any_reset_flag", None)
-            if any_flag is not None:
-                reduce_any_mask(
-                    self._reset_mask_device,
-                    any_flag,
-                    device=self._device_data.qpos.device,
-                )
+            self._stage_reset_mask_and_any_flag(mask_tensor)
             reset_ms = (time.perf_counter() - mask_started) * 1000.0
+
+            t0 = time.perf_counter()
+            if randomization is not None and randomization.geom_size is not None:
+                if self._external_capture is not None:
+                    raise GraphCaptureError(
+                        "mjwarp geom_size mask reset randomization uses a host fallback "
+                        "and cannot be graph captured"
+                    )
+                self._apply_masked_device_reset_host_fallback(mask_tensor, randomization)
+                self._validate_and_prepare_masked_reset(
+                    mask_tensor=mask_tensor,
+                    qpos_tensor=qpos_tensor,
+                    qvel_tensor=qvel_tensor,
+                    randomization=None,
+                )
+            else:
+                prepared_dr = self._validate_and_prepare_masked_reset(
+                    mask_tensor=mask_tensor,
+                    qpos_tensor=qpos_tensor,
+                    qvel_tensor=qvel_tensor,
+                    randomization=randomization,
+                )
+            if randomization is not None:
+                model_update_ms = (time.perf_counter() - t0) * 1000.0
 
             should_refresh_masked_kin = (
                 (not full_refresh)
@@ -5791,6 +5844,380 @@ class MjwarpBackend(RenderProjection, SimBackend):
             },
         }
 
+    def _stage_reset_mask_and_any_flag(self, mask_tensor: Any) -> None:
+        """Copy caller bool mask into ``_reset_mask_device`` and reduce ``any_reset``."""
+        wp_dev = getattr(getattr(self._device_data, "qpos", None), "device", None)
+        if wp_dev is not None and bool(wp_dev.is_cuda) and hasattr(self._warp, "from_torch"):
+            from .fast_kernels import copy_mask_and_any_true
+
+            copy_mask_and_any_true(
+                self._warp.from_torch(mask_tensor),
+                self._reset_mask_device,
+                getattr(self, "_any_reset_flag", None),
+                device=wp_dev,
+            )
+            return
+        graph_mask = self._state_torch_views.get("__reset_mask")
+        if graph_mask is None:
+            graph_mask = self._torch_view(self._reset_mask_device)
+            self._state_torch_views["__reset_mask"] = graph_mask
+        graph_mask.copy_(mask_tensor)
+        any_flag = getattr(self, "_any_reset_flag", None)
+        if any_flag is not None and wp_dev is not None:
+            from .fast_kernels import reduce_any_mask
+
+            reduce_any_mask(self._reset_mask_device, any_flag, device=wp_dev)
+
+    def _validate_and_prepare_masked_reset(
+        self,
+        *,
+        mask_tensor: Any,
+        qpos_tensor: Any,
+        qvel_tensor: Any,
+        randomization: TensorResetRandomizationPayload | None,
+    ) -> dict[str, Any] | None:
+        """Validate masked-reset operands via zero-alloc Warp kernels and stage DR refs."""
+        wp_dev = getattr(getattr(self._device_data, "qpos", None), "device", None)
+        use_warp_validation = (
+            wp_dev is not None and bool(wp_dev.is_cuda) and hasattr(self._warp, "from_torch")
+        )
+        if not use_warp_validation:
+            validation: list[tuple[str, str, Any, Any]] = [
+                (
+                    "reset_mask",
+                    "bool",
+                    mask_tensor,
+                    self._torch_true_flag_value(mask_tensor.device),
+                ),
+                ("qpos", "finite", qpos_tensor, self._torch_value_flag("finite", qpos_tensor)),
+                ("qvel", "finite", qvel_tensor, self._torch_value_flag("finite", qvel_tensor)),
+            ]
+            if randomization is None:
+                self._validate_torch_fused(validation)
+                return None
+            return self._prepare_device_reset_randomization(
+                None, randomization, validation, reset_mask=mask_tensor
+            )
+
+        from .fast_kernels import (
+            launch_validate_actuator_mask,
+            launch_validate_base_delta,
+            launch_validate_qpos_qvel,
+            launch_validate_rule,
+        )
+
+        # Structural validation + zero-alloc staging of DR operands (no temp tensors).
+        staged: dict[str, Any] = {}
+        staged_base_deltas: dict[str, tuple[int, Any, Any]] = {}
+        kp = None
+        kd = None
+        kp_targets = None
+        kd_targets = None
+        kd_velocity_targets = None
+        kp_mask_sel = None
+        kd_mask_sel = None
+        kp_allowed = None
+        kd_allowed = None
+        field_checks: list[tuple[str, str, Any]] = []
+        base_delta_checks: list[tuple[str, str, Any, Any]] = []
+        mask_checks: list[tuple[str, Any, Any]] = []
+
+        if randomization is not None:
+            unsupported = self.get_dr_capabilities().get_unsupported_reset_terms(
+                randomization.requested_terms()
+            )
+            if unsupported:
+                raise NotImplementedError(
+                    f"mjwarp does not support reset terms: {sorted(unsupported)}"
+                )
+            num_rows = self._num_envs
+            ngeom = int(self._cpu_model.ngeom)
+            for name, tail, rule in (
+                ("body_mass", (self._nbody,), "non_negative"),
+                ("body_ipos", (self._nbody, 3), "finite"),
+                ("body_inertia", (self._nbody, 3), "non_negative"),
+                ("body_iquat", (self._nbody, 4), "unit_quat"),
+                ("geom_friction", (ngeom, 3), "non_negative"),
+                ("geom_solref", (ngeom, 2), "solref"),
+                ("geom_solimp", (ngeom, 5), "solimp"),
+                ("dof_armature", (self._nv,), "non_negative"),
+                ("dof_damping", (self._nv,), "non_negative"),
+                ("dof_frictionloss", (self._nv,), "non_negative"),
+                ("gravity", (3,), "finite"),
+            ):
+                value = getattr(randomization, name)
+                if value is None:
+                    continue
+                tensor = self._validate_torch_operand(
+                    name, value, shape=(num_rows, *tail), check_finite=False
+                )
+                staged[name] = tensor
+                field_checks.append((name, rule, tensor))
+
+            if randomization.kp is not None:
+                kp = self._validate_torch_operand(
+                    "kp", randomization.kp, shape=(num_rows, self._nu), check_finite=False
+                )
+                field_checks.append(("kp", "finite", kp))
+            if randomization.kd is not None:
+                kd = self._validate_torch_operand(
+                    "kd", randomization.kd, shape=(num_rows, self._nu), check_finite=False
+                )
+                field_checks.append(("kd", "finite", kd))
+
+            if kp is not None or kd is not None:
+                if kp is not None:
+                    act_device = kp.device
+                else:
+                    assert kd is not None
+                    act_device = kd.device
+                damping, position, velocity = self._reset_servo_actuator_masks_torch(act_device)
+                if kp is not None:
+                    if randomization.kp_mask is None:
+                        kp_targets = position
+                    else:
+                        kp_mask_sel = self._validate_torch_operand(
+                            "kp_mask",
+                            randomization.kp_mask,
+                            shape=(self._nu,),
+                            dtype_name="torch.bool",
+                            check_finite=False,
+                        )
+                        kp_allowed = position
+                        mask_checks.append(("kp_mask", kp_mask_sel, kp_allowed))
+                        kp_targets = kp_mask_sel & position
+                if kd is not None:
+                    if randomization.kd_mask is None:
+                        kd_targets = damping
+                    else:
+                        kd_mask_sel = self._validate_torch_operand(
+                            "kd_mask",
+                            randomization.kd_mask,
+                            shape=(self._nu,),
+                            dtype_name="torch.bool",
+                            check_finite=False,
+                        )
+                        kd_allowed = damping
+                        mask_checks.append(("kd_mask", kd_mask_sel, kd_allowed))
+                        kd_targets = kd_mask_sel & damping
+                    kd_velocity_targets = kd_targets & velocity
+
+            for delta_term, target_name, delta_tail in (
+                (RESET_TERM_BASE_MASS, "body_mass", ()),
+                (RESET_TERM_BASE_COM, "body_ipos", (3,)),
+            ):
+                delta = getattr(randomization, delta_term)
+                if delta is None:
+                    continue
+                base_id = self._require_dr_base_body(delta_term)
+                delta_tensor = self._validate_torch_operand(
+                    delta_term, delta, shape=(num_rows, *delta_tail), check_finite=False
+                )
+                baseline = self._dr_base_default_column_torch(
+                    target_name, base_id, delta_tensor.device
+                )
+                merged_rule = "non_negative" if target_name == "body_mass" else "finite"
+                base_delta_checks.append((delta_term, merged_rule, baseline, delta_tensor))
+                staged_base_deltas[target_name] = (base_id, baseline, delta_tensor)
+
+        # Launch zero-alloc Warp validators directly into persistent verdict flags
+        # (deferred mode) or a single tiny bool array (eager fail-closed mode).
+        dev = mask_tensor.device
+        if self._tensor_validation_deferred:
+            if mask_tensor.numel():
+                self._tensor_verdicts.ensure(
+                    "reset_mask:bool",
+                    device=dev,
+                    message="mjwarp tensor reset_mask is invalid",
+                )
+            launch_validate_qpos_qvel(
+                self._warp.from_torch(qpos_tensor.reshape(-1)),
+                self._warp.from_torch(qvel_tensor.reshape(-1)),
+                self._verdict_flag_wp("qpos", "finite", dev),
+                self._verdict_flag_wp("qvel", "finite", dev),
+                device=wp_dev,
+            )
+            for name, rule, tensor in field_checks:
+                launch_validate_rule(
+                    rule, tensor, self._verdict_flag_wp(name, rule, dev), device=wp_dev
+                )
+            for name, sel, allowed in mask_checks:
+                launch_validate_actuator_mask(
+                    self._warp.from_torch(sel),
+                    self._warp.from_torch(allowed),
+                    self._verdict_flag_wp(name, "actuator_targets", dev),
+                    device=wp_dev,
+                )
+            for delta_term, merged_rule, baseline, delta_tensor in base_delta_checks:
+                delta_flag = self._verdict_flag_wp(delta_term, "finite", dev)
+                merged_flag = (
+                    delta_flag
+                    if merged_rule == "finite"
+                    else self._verdict_flag_wp(delta_term, merged_rule, dev)
+                )
+                launch_validate_base_delta(
+                    self._reset_mask_device,
+                    baseline,
+                    delta_tensor,
+                    require_nonneg=(merged_rule == "non_negative"),
+                    delta_flag=delta_flag,
+                    merged_flag=merged_flag,
+                    device=wp_dev,
+                )
+        else:
+            import torch
+
+            # Eager fail-closed mode: 1 tiny flag vector, 1 D2H sync on the happy path.
+            eager_meta: list[tuple[str, str, Any]] = [
+                ("qpos", "finite", qpos_tensor),
+                ("qvel", "finite", qvel_tensor),
+            ]
+            for name, rule, tensor in field_checks:
+                eager_meta.append((name, rule, tensor))
+            for name, sel, _allowed in mask_checks:
+                eager_meta.append((name, "actuator_targets", sel))
+            delta_flag_indices: list[tuple[int, int]] = []
+            for delta_term, merged_rule, _baseline, delta_tensor in base_delta_checks:
+                d_idx = len(eager_meta)
+                eager_meta.append((delta_term, "finite", delta_tensor))
+                if merged_rule == "non_negative":
+                    m_idx = len(eager_meta)
+                    eager_meta.append((delta_term, merged_rule, delta_tensor))
+                else:
+                    m_idx = d_idx
+                delta_flag_indices.append((d_idx, m_idx))
+
+            flags = torch.ones((len(eager_meta),), dtype=torch.bool, device=dev)
+            launch_validate_qpos_qvel(
+                self._warp.from_torch(qpos_tensor.reshape(-1)),
+                self._warp.from_torch(qvel_tensor.reshape(-1)),
+                self._warp.from_torch(flags[0:1]),
+                self._warp.from_torch(flags[1:2]),
+                device=wp_dev,
+            )
+            cursor = 2
+            for _name, rule, tensor in field_checks:
+                launch_validate_rule(
+                    rule, tensor, self._warp.from_torch(flags[cursor : cursor + 1]), device=wp_dev
+                )
+                cursor += 1
+            for _name, sel, allowed in mask_checks:
+                launch_validate_actuator_mask(
+                    self._warp.from_torch(sel),
+                    self._warp.from_torch(allowed),
+                    self._warp.from_torch(flags[cursor : cursor + 1]),
+                    device=wp_dev,
+                )
+                cursor += 1
+            for (delta_term, merged_rule, baseline, delta_tensor), (d_idx, m_idx) in zip(
+                base_delta_checks, delta_flag_indices, strict=True
+            ):
+                launch_validate_base_delta(
+                    self._reset_mask_device,
+                    baseline,
+                    delta_tensor,
+                    require_nonneg=(merged_rule == "non_negative"),
+                    delta_flag=self._warp.from_torch(flags[d_idx : d_idx + 1]),
+                    merged_flag=self._warp.from_torch(flags[m_idx : m_idx + 1]),
+                    device=wp_dev,
+                )
+
+            if not bool(flags.all()):
+                results = flags.cpu().tolist()
+                for ok, (name, rule, value) in zip(results, eager_meta, strict=True):
+                    if ok:
+                        continue
+                    if (
+                        rule not in ("finite", "rows", "actuator_targets")
+                        and not bool(torch.isfinite(value).all())
+                    ):
+                        raise ValueError(f"mjwarp tensor {name} must contain finite values")
+                    raise ValueError(self._torch_rule_error(name, rule))
+                raise ValueError("mjwarp tensor validation failed")
+
+        if randomization is None:
+            return None
+        touched_fields = set(staged) | set(staged_base_deltas)
+        stale_mirrors = set(touched_fields)
+        if kp is not None or kd is not None:
+            stale_mirrors.update(("actuator_gainprm", "actuator_biasprm"))
+        refresh = (
+            2
+            if {"body_mass", "body_ipos", "body_iquat"} & touched_fields
+            else (1 if {"body_inertia", "dof_armature"} & touched_fields else 0)
+        )
+        return {
+            "staged": staged,
+            "staged_base_columns": {},
+            "staged_base_deltas": staged_base_deltas,
+            "kp": kp,
+            "kd": kd,
+            "kp_targets": kp_targets,
+            "kd_targets": kd_targets,
+            "kd_velocity_targets": kd_velocity_targets,
+            "refresh": refresh,
+            "stale_mirrors": frozenset(stale_mirrors),
+        }
+
+    def _commit_masked_dr_warp(
+        self,
+        prepared: dict[str, Any],
+        reset_mask_device: Any,
+    ) -> None:
+        """Pure zero-alloc Warp commit of masked DR fields + derived constants."""
+        from .fast_kernels import (
+            launch_commit_masked_base_delta,
+            launch_commit_masked_kp_kd,
+            launch_copy_masked_rows_2d,
+        )
+
+        device = self._device_data.qpos.device
+        nworld = self._num_envs
+        staged: dict[str, Any] = prepared["staged"]
+        staged_base_deltas: dict[str, tuple[int, Any, Any]] = prepared.get(
+            "staged_base_deltas", {}
+        )
+        kp = prepared["kp"]
+        kd = prepared["kd"]
+
+        for name, values in staged.items():
+            target = self._model_torch_view(name)
+            launch_copy_masked_rows_2d(
+                reset_mask_device,
+                self._warp.from_torch(values.reshape(nworld, -1)),
+                self._warp.from_torch(target.reshape(nworld, -1)),
+                device=device,
+            )
+
+        for name, (base_id, baseline, delta_tensor) in staged_base_deltas.items():
+            launch_commit_masked_base_delta(
+                reset_mask_device,
+                base_id,
+                baseline,
+                delta_tensor,
+                self._model_torch_view(name),
+                device=device,
+            )
+
+        if kp is not None or kd is not None:
+            launch_commit_masked_kp_kd(
+                reset_mask_device,
+                kp=kp,
+                kd=kd,
+                kp_targets=prepared["kp_targets"],
+                kd_targets=prepared["kd_targets"],
+                kd_velocity_targets=prepared["kd_velocity_targets"],
+                gainprm=self._model_torch_view("actuator_gainprm"),
+                biasprm=self._model_torch_view("actuator_biasprm"),
+                device=device,
+            )
+
+        refresh: int = prepared["refresh"]
+        if refresh > 0:
+            self._refresh_derived_constants(
+                refresh, restore=False, reset_mask_device=reset_mask_device
+            )
+
     def _execute_masked_reset_ops(
         self,
         *,
@@ -5801,57 +6228,123 @@ class MjwarpBackend(RenderProjection, SimBackend):
         full_refresh: bool,
         refresh_masked_kin: bool,
     ) -> float:
-        """Run masked DR, world reset, and kinematics refresh (conditional in capture)."""
-        from .fast_kernels import launch_masked_kinematics_refresh, launch_masked_reset
+        """Run masked DR, world reset, and kinematics refresh (pure Warp under capture_if)."""
+        from .fast_kernels import (
+            launch_clear_body_pair_contact_batch_masked,
+            launch_clear_body_pair_contact_view_masked,
+            launch_clear_bool_where_mask,
+            launch_clear_contact_wrench_masked,
+            launch_clear_dynamic_sensors_masked,
+            launch_masked_kinematics_refresh,
+            launch_masked_reset,
+            launch_zero_masked_rows_2d,
+        )
 
         device = self._device_data.qpos.device
-        qpos_wp = self._warp.from_torch(qpos_tensor)
-        qvel_wp = self._warp.from_torch(qvel_tensor)
+        use_fast_warp = (
+            hasattr(self._device_model, "eq_active0")
+            and bool(device.is_cuda)
+            and hasattr(self._warp, "from_torch")
+        )
+        dr_refresh = 0 if prepared_dr is None else int(prepared_dr["refresh"])
+        runner = getattr(self, "_masked_set_const", None)
+        dr_masked_ok = (dr_refresh == 0) or (
+            runner is not None and runner.can_run_masked(dr_refresh)
+        )
+        can_capture_if = (
+            self._external_capture is not None
+            and not full_refresh
+            and use_fast_warp
+            and self._any_reset_flag is not None
+            and hasattr(self._warp, "capture_if")
+            and dr_masked_ok
+            and not self._floating_root_servos
+        )
+
+        qpos_wp = self._warp.from_torch(qpos_tensor) if use_fast_warp else None
+        qvel_wp = self._warp.from_torch(qvel_tensor) if use_fast_warp else None
         sensor_refresh_ms = 0.0
 
-        def _masked_body() -> None:
-            nonlocal sensor_refresh_ms
-            if prepared_dr is not None:
-                self._commit_device_reset_randomization(
-                    None,
-                    prepared_dr,
-                    reset_mask=mask_tensor,
-                    reset_mask_device=self._reset_mask_device,
+        if prepared_dr is not None:
+            stale_mirrors = prepared_dr.get("stale_mirrors")
+            if stale_mirrors:
+                self._host_transition(
+                    "reset_randomization.mirrors",
+                    partial(self._dr_mirror_stale.update, stale_mirrors),
                 )
-            self._randomize_floating_root_servos_device(reset_mask=mask_tensor)
-            if hasattr(self._device_model, "eq_active0"):
-                launch_masked_reset(
-                    self._device_model,
-                    self._device_data,
-                    self._reset_mask_device,
-                    qpos_wp,
-                    qvel_wp,
-                    default_mocap_pos=self._default_mocap_pos_device,
-                    default_mocap_quat=self._default_mocap_quat_device,
+
+        def _masked_body_pure_warp() -> None:
+            nonlocal sensor_refresh_ms
+            mask_wp = self._reset_mask_device
+            if prepared_dr is not None:
+                self._commit_masked_dr_warp(prepared_dr, mask_wp)
+            assert qpos_wp is not None and qvel_wp is not None
+            launch_masked_reset(
+                self._device_model,
+                self._device_data,
+                mask_wp,
+                qpos_wp,
+                qvel_wp,
+                default_mocap_pos=self._default_mocap_pos_device,
+                default_mocap_quat=self._default_mocap_quat_device,
+                device=device,
+            )
+            if not full_refresh:
+                if self._dynamic_sensor_column_mask_wp is not None:
+                    launch_clear_dynamic_sensors_masked(
+                        mask_wp,
+                        self._dynamic_sensor_column_mask_wp,
+                        self._device_data.sensordata,
+                        device=device,
+                    )
+                if self._contact_record_guard is not None:
+                    launch_clear_bool_where_mask(
+                        mask_wp,
+                        self._warp.from_torch(self._contact_record_guard.preserved),
+                        device=device,
+                    )
+            if self._body_pair_contact_views:
+                for view in self._body_pair_contact_views.values():
+                    if bool(view.active.is_contiguous()):
+                        launch_clear_body_pair_contact_view_masked(mask_wp, view, device=device)
+                for batch in self._body_pair_contact_batches.values():
+                    launch_clear_body_pair_contact_batch_masked(mask_wp, batch, device=device)
+            if self._contact_wrench_views is not None:
+                assert (
+                    self._contact_wrench_wrench is not None
+                    and self._contact_wrench_count is not None
+                    and self._contact_wrench_position is not None
+                )
+                launch_clear_contact_wrench_masked(
+                    mask_wp,
+                    self._contact_wrench_wrench,
+                    self._contact_wrench_count,
+                    self._contact_wrench_position,
                     device=device,
                 )
-            else:
-                import torch
-
-                self._save_persistent_joint_force()
-                self._execute_device_reset()
-                stable_qpos = self._stable_tensor_field_view("qpos")
-                stable_qvel = self._stable_tensor_field_view("qvel")
-                torch.where(mask_tensor[:, None], qpos_tensor, stable_qpos, out=stable_qpos)
-                torch.where(mask_tensor[:, None], qvel_tensor, stable_qvel, out=stable_qvel)
-                self._stable_tensor_field_view("time").masked_fill_(mask_tensor, 0.0)
-                self._restore_persistent_generalized_forces()
-            if not full_refresh:
-                self._mark_contact_record_rows_reset(mask_tensor)
-            if self._body_pair_contact_views:
-                self._clear_body_pair_contact_rows(mask_tensor, publish_host=False)
-            self._clear_contact_wrench_rows(mask_tensor)
-            for view in self._physics_step_tensor_views:
-                view._reset_mask(mask_tensor)
+            for step_view in self._physics_step_tensor_views:
+                n = self._num_envs
+                launch_zero_masked_rows_2d(
+                    mask_wp, self._warp.from_torch(step_view._acc_tensor), device=device
+                )
+                launch_zero_masked_rows_2d(
+                    mask_wp,
+                    self._warp.from_torch(step_view._history_tensor.reshape(n, -1)),
+                    device=device,
+                )
+                launch_zero_masked_rows_2d(
+                    mask_wp, self._warp.from_torch(step_view._before_tensor), device=device
+                )
             if full_refresh:
                 t_sens = time.perf_counter()
                 self._execute_device_forward()
-                self._clear_dynamic_sensor_rows(mask_tensor)
+                if self._dynamic_sensor_column_mask_wp is not None:
+                    launch_clear_dynamic_sensors_masked(
+                        mask_wp,
+                        self._dynamic_sensor_column_mask_wp,
+                        self._device_data.sensordata,
+                        device=device,
+                    )
                 sensor_refresh_ms = (time.perf_counter() - t_sens) * 1000.0
             elif refresh_masked_kin:
                 if (
@@ -5864,22 +6357,66 @@ class MjwarpBackend(RenderProjection, SimBackend):
                     launch_masked_kinematics_refresh(
                         self._masked_set_const.sleep_model,
                         self._device_data,
-                        self._reset_mask_device,
+                        mask_wp,
                         ntree=int(self._device_model.ntree),
                         device=device,
                     )
-                    self._launch_tracked_body_extract(mask=self._reset_mask_device)
-                self._refresh_tracked_subset_buffers()
+                    self._launch_tracked_body_extract(mask=mask_wp)
+                self._refresh_tracked_subset_buffers(mask_device=mask_wp)
 
-        if (
-            self._external_capture is not None
-            and not full_refresh
-            and self._any_reset_flag is not None
-            and hasattr(self._warp, "capture_if")
-        ):
-            self._warp.capture_if(self._any_reset_flag, on_true=_masked_body)
+        def _masked_body_fallback() -> None:
+            nonlocal sensor_refresh_ms
+            import torch
+
+            if prepared_dr is not None:
+                self._commit_device_reset_randomization(
+                    None,
+                    prepared_dr,
+                    reset_mask=mask_tensor,
+                    reset_mask_device=self._reset_mask_device,
+                )
+            self._randomize_floating_root_servos_device(reset_mask=mask_tensor)
+            self._save_persistent_joint_force()
+            self._execute_device_reset()
+            stable_qpos = self._stable_tensor_field_view("qpos")
+            stable_qvel = self._stable_tensor_field_view("qvel")
+            torch.where(mask_tensor[:, None], qpos_tensor, stable_qpos, out=stable_qpos)
+            torch.where(mask_tensor[:, None], qvel_tensor, stable_qvel, out=stable_qvel)
+            self._stable_tensor_field_view("time").masked_fill_(mask_tensor, 0.0)
+            self._restore_persistent_generalized_forces()
+            if not full_refresh:
+                self._clear_dynamic_sensor_rows(mask_tensor)
+                self._mark_contact_record_rows_reset(mask_tensor)
+            if self._body_pair_contact_views:
+                self._clear_body_pair_contact_rows(mask_tensor, publish_host=False)
+            self._clear_contact_wrench_rows(mask_tensor)
+            for view in self._physics_step_tensor_views:
+                view._reset_mask(mask_tensor)
+            if full_refresh:
+                t_sens = time.perf_counter()
+                self._execute_device_forward()
+                self._clear_dynamic_sensor_rows(mask_tensor)
+                sensor_refresh_ms = (time.perf_counter() - t_sens) * 1000.0
+            elif refresh_masked_kin:
+                assert self._masked_set_const is not None
+                launch_masked_kinematics_refresh(
+                    self._masked_set_const.sleep_model,
+                    self._device_data,
+                    self._reset_mask_device,
+                    ntree=int(self._device_model.ntree),
+                    device=device,
+                )
+                self._launch_tracked_body_extract(mask=self._reset_mask_device)
+                self._refresh_tracked_subset_buffers(mask_device=self._reset_mask_device)
+
+        if can_capture_if:
+            self._warp.capture_if(self._any_reset_flag, on_true=_masked_body_pure_warp)
+        elif use_fast_warp:
+            if self._floating_root_servos:
+                self._randomize_floating_root_servos_device(reset_mask=mask_tensor)
+            _masked_body_pure_warp()
         else:
-            _masked_body()
+            _masked_body_fallback()
         return sensor_refresh_ms
 
     def _after_mask_reset_host(
@@ -5911,6 +6448,8 @@ class MjwarpBackend(RenderProjection, SimBackend):
         if self._body_pair_contact_views:
             self._body_pair_contacts_stale = False
             self._body_pair_contacts_allow_decode = False
+        if self._contact_wrench_views is not None:
+            self._contact_wrench_allow_decode = False
 
     def get_reset_term_default(self, term: str) -> np.ndarray:
         """Return canonical or fixed-variant authoritative reset defaults."""

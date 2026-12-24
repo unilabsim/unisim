@@ -2056,6 +2056,12 @@ class MuJoCoBackend(RenderProjection, SimBackend):
             create_discardvisual_xml,
         )
 
+        if self._active_sensor_names is not None:
+            raise NotImplementedError(
+                "mujoco backend does not yet support active_sensor_names combined with "
+                "fixed_variant_plan."
+            )
+
         report_fields: list[ConfigurationField] = []
         temp_paths: list[str] = []
         valid_bnames: list[str] | None = None
