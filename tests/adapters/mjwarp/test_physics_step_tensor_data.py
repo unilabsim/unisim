@@ -181,7 +181,11 @@ def _state_commit_shell(fake: _CPUBackend, view):
     backend._execute_device_reset = lambda: None
     backend._synchronize = lambda: None
     backend._refresh_host_cache = lambda: None
-    backend._can_use_reset_scratch = lambda rows: False
+    backend._any_reset_flag = None
+    backend._masked_set_const = None
+    backend._masked_kinematics_refresh_graph = None
+    backend._kinematics_state_dirty = True
+    backend._kinematic_sensor_names = set()
     return backend
 
 

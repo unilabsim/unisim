@@ -6,10 +6,11 @@ dimensions (``(..., 4)`` for quaternions, ``(..., 3)`` for vectors).
 Scalar (non-batched) inputs follow the same broadcast rules, so ``(4,)``
 quaternions and ``(3,)`` vectors return non-batched results naturally.
 
-Naming rule: unprefixed functions are the Torch primitives
-(``@torch.jit.script`` for hot-path use), NumPy primitives carry the
+Naming rule: unprefixed functions are the pure-Torch primitives
+(directly traceable by ``torch.compile`` / TorchDynamo / ``torch.export``
+without deprecated TorchScript), NumPy primitives carry the
 ``np_`` prefix.  The NumPy primitives are always available; the Torch
-primitives are compiled lazily on first access, and accessing them without
+primitives are published lazily on first access, and accessing them without
 PyTorch raises a targeted :class:`ImportError`.  The base wheel therefore
 stays NumPy-only: importing ``unisim.utils.math`` never imports or even
 probes Torch, so the package import boundary stays Torch-free.
@@ -17,8 +18,7 @@ probes Torch, so the package import boundary stays Torch-free.
 Isaac worker runtimes may load this module by file path inside external
 Python 3.8 interpreters, so keep it self-contained and compatible with
 Python 3.8 at runtime: standard library plus NumPy at import time, Torch
-optional, no package imports, and TorchScript-compatible syntax in the
-tensor section (static error messages, no star-args).
+optional, no package imports.
 """
 
 from __future__ import annotations
@@ -406,7 +406,7 @@ def np_subtract_anchor_frame_transforms(
 
 
 # --------------------------------------------------------------------------- #
-# Torch primitives (unprefixed, TorchScript-compiled lazily on first access)
+# Torch primitives (unprefixed, published lazily on first access)
 # --------------------------------------------------------------------------- #
 
 if TYPE_CHECKING:
@@ -725,7 +725,7 @@ def _wrap_to_pi_impl(angle: torch.Tensor) -> torch.Tensor:
 
 
 def _load_torch_primitives() -> None:
-    """Compile and publish the Torch primitives on first access.
+    """Publish the pure-Torch primitives on first access.
 
     Runs only when an unprefixed (Torch) name is requested, so importing this
     module never probes Torch and the package import boundary stays Torch-free.
@@ -739,7 +739,7 @@ def _load_torch_primitives() -> None:
             "install torch or use the np_-prefixed NumPy counterparts"
         ) from None
     for public_name, impl_name in _TORCH_PRIMITIVE_IMPLS.items():
-        globals()[public_name] = torch.jit.script(globals()[impl_name])
+        globals()[public_name] = globals()[impl_name]
 
 
 def __getattr__(name: str) -> Any:

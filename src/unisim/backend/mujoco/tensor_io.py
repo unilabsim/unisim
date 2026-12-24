@@ -68,10 +68,10 @@ class MuJoCoHostBridgeTransferPlan(HostBridgeTransferPlan):
             raise RuntimeError("MuJoCo packed tensor I/O requires the host-bridge lifecycle")
 
         requested_fields = tuple(spec.state_fields)
-        if set(requested_fields) - {"qpos", "qvel"} or (
+        if set(requested_fields) - {"qpos", "qvel", "ctrl", "time"} or (
             not requested_fields and spec.body_names == ()
         ):
-            raise ValueError("MuJoCo packed state I/O supports qpos and qvel only")
+            raise ValueError("MuJoCo packed state I/O supports qpos, qvel, ctrl, and time only")
         sensor_names = tuple(spec.sensor_names)
         for name in sensor_names:
             if name not in backend._sensor_views:
@@ -106,7 +106,12 @@ class MuJoCoHostBridgeTransferPlan(HostBridgeTransferPlan):
         self.device = target
         self._pin = target.type == "cuda"
 
-        field_widths = {"qpos": backend.nq, "qvel": backend.nv}
+        field_widths = {
+            "qpos": backend.nq,
+            "qvel": backend.nv,
+            "ctrl": backend.num_actuators,
+            "time": 1,
+        }
         sensor_widths: dict[str, int] = {}
         cursor = 0
         offsets: dict[str, int] = {}
@@ -142,7 +147,7 @@ class MuJoCoHostBridgeTransferPlan(HostBridgeTransferPlan):
         self._host_ctrl = _torch.empty(
             (num_envs, backend.num_actuators), dtype=_torch.float32, pin_memory=self._pin
         )
-        reset_width = 2 + backend.nq + backend.nv
+        reset_width = 1 + backend.nq + backend.nv
         self._reset_device = _torch.empty(
             (num_envs, reset_width), dtype=_torch.int32, device=target
         )
@@ -203,6 +208,7 @@ class MuJoCoHostBridgeTransferPlan(HostBridgeTransferPlan):
         self._last_reset_rows_device: torch.Tensor | None = None
         self._closed = False
         self._published = False
+        self._cached_views: dict[str, torch.Tensor] = self._build_views()
         self._validate_layout()
 
     @property
@@ -213,7 +219,8 @@ class MuJoCoHostBridgeTransferPlan(HostBridgeTransferPlan):
     def transfer_stats(self) -> dict[str, int]:
         return dict(self._transfer_stats)
 
-    def _validate_layout(self) -> None:
+    def _check_buffer_layout(self) -> None:
+        """Hot-path buffer-shape verification (no per-sensor metadata re-scan)."""
         if self._host_packet.shape != (self._backend.num_envs, self._row_width):
             raise RuntimeError("MuJoCo packed tensor host layout changed after compilation")
         if self._device_packet.shape != self._host_packet.shape:
@@ -222,11 +229,19 @@ class MuJoCoHostBridgeTransferPlan(HostBridgeTransferPlan):
             raise RuntimeError("MuJoCo packed tensor selected host layout is inconsistent")
         if self._selected_packet.shape != self._device_packet.shape:
             raise RuntimeError("MuJoCo packed tensor selected device layout is inconsistent")
+
+    def _validate_layout(self) -> None:
+        self._check_buffer_layout()
+        expected_widths = {
+            "qpos": self._backend.nq,
+            "qvel": self._backend.nv,
+            "ctrl": self._backend.num_actuators,
+            "time": 1,
+        }
         for name, width in self._field_widths.items():
             if name not in self._spec.state_fields:
                 continue
-            expected_width = self._backend.nq if name == "qpos" else self._backend.nv
-            if width != expected_width:
+            if width != expected_widths[name]:
                 raise RuntimeError(f"MuJoCo state field {name!r} layout changed after compilation")
         for name in self._spec.sensor_names:
             expected = (self._backend.num_envs, self._sensor_widths[name])
@@ -268,23 +283,47 @@ class MuJoCoHostBridgeTransferPlan(HostBridgeTransferPlan):
         else:
             self._backend._host_get_body_pose_w_rows(rows, self._tracked_body_ids)
 
-    def _read_packet_body_poses(self, rows: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+    def _read_packet_body_poses(self, rows: np.ndarray | None) -> tuple[np.ndarray, ...]:
+        needs_vel = self._body_block is not None and bool(
+            {"lin_vel_w", "ang_vel_w"} & set(self._body_block.body_fields)
+        )
         if not self._packet_body_ids.size:
             # Every requested body is a constant row; the adapter read is empty.
             count = self._backend.num_envs if rows is None else int(np.asarray(rows).shape[0])
-            return np.empty((count, 0, 3), dtype=np.float32), np.empty(
-                (count, 0, 4), dtype=np.float32
-            )
+            empty_pos = np.empty((count, 0, 3), dtype=np.float32)
+            empty_quat = np.empty((count, 0, 4), dtype=np.float32)
+            if needs_vel:
+                return empty_pos, empty_quat, empty_pos.copy(), empty_pos.copy()
+            return empty_pos, empty_quat
         if rows is None:
-            return self._backend._host_get_body_state_w(self._packet_body_ids)[:2]
-        return self._backend._host_get_body_pose_w_rows(rows, self._packet_body_ids)
+            state = self._backend._host_get_body_state_w(self._packet_body_ids)
+            return state if needs_vel else state[:2]
+        pos, quat = self._backend._host_get_body_pose_w_rows(rows, self._packet_body_ids)
+        if needs_vel:
+            lin = self._backend._host_get_body_lin_vel_w_rows(rows, self._packet_body_ids)
+            ang = self._backend._host_get_body_ang_vel_w_rows(rows, self._packet_body_ids)
+            return pos, quat, lin, ang
+        return pos, quat
 
     def _pack_host_packet(self, rows: np.ndarray | None = None) -> torch.Tensor:
         backend = self._backend
         packet = self._selected_host[: rows.shape[0]] if rows is not None else self._host_packet
         packet_np = packet.numpy()
         for name in self._spec.state_fields:
-            value = backend._qpos_view if name == "qpos" else backend._qvel_view
+            if name == "qpos":
+                value = backend._qpos_view
+            elif name == "qvel":
+                value = backend._qvel_view
+            elif name == "ctrl":
+                value = (
+                    backend._ctrl_view
+                    if backend._pool is not None
+                    else backend._host_get_state("ctrl")["ctrl"]
+                )
+            elif name == "time":
+                value = backend._time_view.reshape(backend.num_envs, 1)
+            else:
+                raise KeyError(f"unknown MuJoCo packed state field {name!r}")
             width = self._field_widths[name]
             destination = packet_np[:, self._offsets[name] : self._offsets[name] + width]
             if rows is None:
@@ -319,7 +358,7 @@ class MuJoCoHostBridgeTransferPlan(HostBridgeTransferPlan):
             )
         return packet
 
-    def _views(self) -> dict[str, torch.Tensor]:
+    def _build_views(self) -> dict[str, torch.Tensor]:
         packet = self._device_packet
         views: dict[str, torch.Tensor] = {}
         names = (*self._spec.state_fields, *self._spec.sensor_names)
@@ -336,10 +375,13 @@ class MuJoCoHostBridgeTransferPlan(HostBridgeTransferPlan):
             views[name] = packet[:, start : start + width]
         return views
 
+    def _views(self) -> dict[str, torch.Tensor]:
+        return dict(self._cached_views)
+
     def get_body_pose_views(self) -> HostBodyPoseViews:
         self._require_open()
         self._backend._require_entity_healthy()
-        self._validate_layout()
+        self._check_buffer_layout()
         if self._body_block is None:
             raise RuntimeError("MuJoCo packed tensor I/O plan did not request body poses")
         if not self._published:
@@ -403,7 +445,7 @@ class MuJoCoHostBridgeTransferPlan(HostBridgeTransferPlan):
     def read_state_sensors(self) -> Mapping[str, Any]:
         self._require_open()
         self._backend._require_entity_healthy()
-        self._validate_layout()
+        self._check_buffer_layout()
         self.last_timing = {}
         started = time.perf_counter()
         self._pack_host_packet(None)
@@ -468,12 +510,10 @@ class MuJoCoHostBridgeTransferPlan(HostBridgeTransferPlan):
         if count == 0:
             return {"timing": {}}
 
-        qpos_offset = 2
+        qpos_offset = 1
         qvel_offset = qpos_offset + self._backend.nq
-        finite = torch.isfinite(qpos).all(dim=1) & torch.isfinite(qvel).all(dim=1)
         packet = self._reset_device[:count]
         packet[:, 0] = env_indices.to(dtype=torch.int32)
-        packet[:, 1] = finite.to(dtype=torch.int32)
         packet[:, qpos_offset:qvel_offset] = qpos.view(dtype=torch.int32)
         packet[:, qvel_offset:] = qvel.view(dtype=torch.int32)
 
@@ -511,6 +551,20 @@ class MuJoCoHostBridgeTransferPlan(HostBridgeTransferPlan):
         result["timing"] = timing
         return result
 
+    def _publish_mask_reset_rows(
+        self,
+        rows_device: Any,
+        rows_host: np.ndarray,
+    ) -> None:
+        """Record selected mask-reset rows shared by ``set_state_tensor_mask``."""
+        self._require_open()
+        self._last_reset_rows_host = np.asarray(rows_host, dtype=np.intp)
+        self._last_reset_rows_device = (
+            rows_device.to(device=self.device)
+            if rows_device.device != self.device
+            else rows_device.detach()
+        )
+
     def read_selected_state_sensors(self) -> Mapping[str, Any]:
         self._require_open()
         self._backend._require_entity_healthy()
@@ -518,7 +572,7 @@ class MuJoCoHostBridgeTransferPlan(HostBridgeTransferPlan):
         rows_device = self._last_reset_rows_device
         if rows is None or rows_device is None or rows.size == 0:
             raise RuntimeError("apply_reset() must complete before a selected packed read")
-        self._validate_layout()
+        self._check_buffer_layout()
         self.last_timing = {}
         started = time.perf_counter()
         count = int(rows.shape[0])
@@ -544,6 +598,7 @@ class MuJoCoHostBridgeTransferPlan(HostBridgeTransferPlan):
         self._published = False
         self._last_reset_rows_host = None
         self._last_reset_rows_device = None
+        self._cached_views = {}
         self._packet_body_ids = np.empty(0, dtype=np.intp)
         self._closed = True
 

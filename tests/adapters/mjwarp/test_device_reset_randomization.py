@@ -91,12 +91,7 @@ def _cpu_framelinvel_reference(
 def _select_refresh_mode(
     backend: MjwarpBackend, monkeypatch: pytest.MonkeyPatch, graphs: bool
 ) -> tuple[list, list[dict]]:
-    """Run the derived-constant refresh through graphs or eagerly, and record both.
-
-    Returns ``(graph_launches, set_const_calls)``: every graph handed to
-    ``warp.capture_launch`` and the keyword arguments of every eager
-    ``mujoco_warp.set_const`` call.
-    """
+    """Run the derived-constant refresh through graphs or eagerly, and record both."""
     if graphs and not backend._cuda_graph_enabled:
         reason = backend._cuda_graph_disable_reason or "unknown reason"
         pytest.skip(f"test requires mjwarp CUDA graphs; graphs disabled: {reason}")
@@ -117,16 +112,30 @@ def _select_refresh_mode(
         "set_const",
         lambda *args, **kwargs: (set_const_calls.append(kwargs), set_const(*args, **kwargs))[1],
     )
+    if backend._masked_set_const is not None:
+        orig_run = backend._masked_set_const.run_masked
+        monkeypatch.setattr(
+            backend._masked_set_const,
+            "run_masked",
+            lambda mask, *, level, restore_qpos=True: (
+                set_const_calls.append(
+                    {"masked": True, "level": level, "restore_qpos": restore_qpos}
+                ),
+                orig_run(mask, level=level, restore_qpos=restore_qpos),
+            )[1],
+        )
     if not graphs:
         backend._cuda_graph_enabled = False
     return graph_launches, set_const_calls
 
 
-def _launched_constant_graphs(
-    backend: MjwarpBackend, graph_launches: list
-) -> list[tuple[int, bool]]:
-    """Refresh variants whose backend-owned graph was handed to ``capture_launch``."""
-    return [key for key, graph in backend._set_const_graphs.items() if graph in graph_launches]
+def _launched_constant_graphs(backend: MjwarpBackend, graph_launches: list) -> list[int]:
+    """Masked set_const levels whose backend-owned graph was handed to ``capture_launch``."""
+    return [
+        level
+        for level, graph in backend._masked_set_const_graphs.items()
+        if graph in graph_launches
+    ]
 
 
 def _assert_derived_constant_refresh(
@@ -138,13 +147,20 @@ def _assert_derived_constant_refresh(
     *,
     restore: bool = False,
 ) -> None:
-    """Exactly the ``level`` refresh ran, through its graph or through one eager pass."""
-    if graphs:
-        assert _launched_constant_graphs(backend, graph_launches) == [(level, restore)]
+    """Exactly the ``level`` refresh ran, through its masked graph or masked eager runner."""
+    if graphs and not restore:
+        assert _launched_constant_graphs(backend, graph_launches) == [level]
         assert set_const_calls == []
         return
-    groups = backend._mujoco_warp.SetConstGroup
     assert _launched_constant_graphs(backend, graph_launches) == []
+    if (
+        not restore
+        and backend._masked_set_const is not None
+        and backend._masked_set_const.can_run_masked(level)
+    ):
+        assert set_const_calls == [{"masked": True, "level": level, "restore_qpos": False}]
+        return
+    groups = backend._mujoco_warp.SetConstGroup
     assert set_const_calls == [
         {
             "groups": groups.ALL if level == 2 else groups.KIN0 | groups.INERT0,
@@ -441,38 +457,10 @@ def test_device_payload_base_mass_delta_merges_with_default(tmp_path: Path) -> N
     backend.close()
 
 
-def test_device_payload_skips_scratch_sensor_publication(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    backend = _make_backend(tmp_path)
-    published = []
-    monkeypatch.setattr(
-        backend,
-        "_publish_selected_tensor_reset_sensors",
-        lambda rows: (published.append(rows), False)[1],
-    )
-    rows, qpos, qvel = _rows_qpos_qvel(backend, [1])
-    payload = TensorResetRandomizationPayload(
-        body_mass=torch.tensor([[5.0, 4.0]], dtype=torch.float32, device="cuda")
-    )
-    backend.set_state_tensor(rows, qpos, qvel, payload)
-    # The scratch replay reads model rows 0..n-1 for scratch worlds, so a
-    # randomized model must fall back to the lazy full-model refresh.
-    assert published == []
-    assert backend._tracked_body_state_dirty is False  # no tracked bodies configured
-
-    # The committed model rows stay nonuniform, so a later state-only reset
-    # must keep using the full-model refresh too.
-    backend.set_state_tensor(*_rows_qpos_qvel(backend, [1]))
-    assert published == []
-    backend.close()
-
-
 def test_pure_state_reset_after_body_ipos_randomization_uses_live_model_row(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    backend = _make_backend(tmp_path, xml=IPOS_SENSOR_MODEL, num_envs=1024)
-    assert backend._can_use_reset_scratch(1)
+    backend = _make_backend(tmp_path, xml=IPOS_SENSOR_MODEL, num_envs=64)
     body_ipos = np.zeros((backend._nbody, 3), dtype=np.float32)
     body_ipos[1, 0] = 0.2
     rows, qpos, qvel = _rows_qpos_qvel(backend, [1])
@@ -497,11 +485,6 @@ def test_pure_state_reset_after_body_ipos_randomization_uses_live_model_row(
     full_qvel = torch.zeros_like(full_qpos)
     full_qpos[1, 0] = -0.2
     full_qvel[1, 0] = -2.5
-    monkeypatch.setattr(
-        backend,
-        "_publish_selected_tensor_reset_sensors",
-        lambda rows: pytest.fail("mask reset must not use selected-row scratch publication"),
-    )
     backend.set_state_tensor_mask(mask, full_qpos, full_qvel)
     expected = _cpu_framelinvel_reference(
         backend, tmp_path / "model.xml", body_ipos, -0.2, -2.5

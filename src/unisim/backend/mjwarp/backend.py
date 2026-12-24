@@ -10,7 +10,6 @@ transfer.
 from __future__ import annotations
 
 import gc
-import inspect
 import time
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -65,6 +64,7 @@ from unisim.backend.graph_capture import (
     capture_scope_active,
     closing_capture,
     release_parked,
+    warp_stream_from_torch,
 )
 from unisim.backend.model_index import CompiledModelIndex
 from unisim.capabilities.inspection import (
@@ -162,34 +162,14 @@ _GRAPH_CAPTURE_MIN_DRIVER = (12, 4)
 # MuJoCo compiles ``data="found force pos"`` to this sensor_intprm dataspec.
 _CONTACT_DATASPEC_AGGREGATE = 19
 _VECTORIZED_BODY_PAIR_CONTACT_MIN_PLANS = 8
-# Derived-constant refresh variants captured as backend-owned graphs, keyed
-# by (refresh level, restore).  Level 2 is the complete ``set_const`` recompute
-# and level 1 is its qpos0-dependent groups; the device randomization path
-# skips the restore passes and the host randomization path keeps them.
-_SET_CONST_REFRESH_VARIANTS = ((2, False), (2, True), (1, False), (1, True))
-# Reset scratch storage is deliberately bounded.  The original 128-world
-# allocation covers the smaller G1 owners, while the 8192-world motion
-# tracking owner routinely resets about 250 rows per vector step.  Scale the
-# cold-path allocation with the world count and cap it at 512 so that this
-# workload stays on the sparse route without making an unbounded per-task
-# allocation.  Keeping the minimum at 128 preserves the #1288 route for the
-# 1024/2048-world owners.
-_RESET_SCRATCH_CAPACITY = 512
-_RESET_SCRATCH_MIN_CAPACITY = 128
-_RESET_SCRATCH_MIN_BATCH_SIZE = 8 * _RESET_SCRATCH_MIN_CAPACITY
-_RESET_SCRATCH_WORLD_FRACTION = 16
-
-
-def _public_step_supports_skip_sensor(mujoco_warp: Any) -> bool:
-    """Return whether public ``step`` accepts ``skip_sensor`` as a keyword."""
-    try:
-        parameter = inspect.signature(mujoco_warp.step).parameters.get("skip_sensor")
-    except (TypeError, ValueError):
-        return False
-    return parameter is not None and parameter.kind in (
-        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        inspect.Parameter.KEYWORD_ONLY,
-    )
+# Virtual tracked-body sensor layout served directly from native
+# ``xpos``/``xquat``/``cvel``/``subtree_com`` without injecting XML sensors.
+_TRACKED_VIRTUAL_SENSOR_LAYOUT: tuple[tuple[str, str, int, str], ...] = (
+    ("track_pos_w", "pos_w", 3, "position"),
+    ("track_quat_w", "quat_w", 4, "position"),
+    ("track_linvel_w", "lin_vel_w", 3, "velocity"),
+    ("track_angvel_w", "ang_vel_w", 3, "velocity"),
+)
 
 
 def _expand_reset_mask(mask: Any, ndim: int) -> Any:
@@ -207,22 +187,6 @@ def _reset_payload_plane_device(payload: TensorResetRandomizationPayload) -> Any
     first = getattr(payload, sorted(payload.requested_fields())[0])
     validate_tensor_reset_payload(payload, device=first.device, allow_actuator_gain_masks=True)
     return first.device
-
-
-def _reset_scratch_capacity_for_batch(num_envs: int) -> int:
-    """Choose a bounded, power-of-two scratch capacity on the cold path.
-
-    A fixed shape is required by the captured reset graphs.  The capacity is
-    rounded down to a power of two so graph/data shapes stay predictable, and
-    is never allowed below the proven 128-world route or above the 512-world
-    memory bound.  Small batches retain the eager/full-forward fallback rather
-    than paying for a second ``mujoco_warp.Data`` instance.
-    """
-    if num_envs < _RESET_SCRATCH_MIN_BATCH_SIZE:
-        return 0
-    target = max(_RESET_SCRATCH_MIN_CAPACITY, num_envs // _RESET_SCRATCH_WORLD_FRACTION)
-    power_of_two = 1 << (target.bit_length() - 1)
-    return min(_RESET_SCRATCH_CAPACITY, power_of_two)
 
 
 @dataclass(frozen=True)
@@ -428,32 +392,53 @@ class MjwarpBackend(RenderProjection, SimBackend):
     _actuator_target_kinds: tuple[str, ...]
     _actuator_target_dofs: tuple[int, ...]
     _actuator_gain_scale_compatible: tuple[bool, ...]
-    _tracked_sensor_slots: dict[str, tuple[int, int]]
     _physics_step_tensor_views: tuple[MjwarpPhysicsStepTensorDataView, ...] = ()
-    _tracked_field_dims: dict[str, int]
     # The eager default also covers constructor-free instances (see above), so
     # their final-state, derived-constant, and contact refreshes never look for a graph.
     _enable_internal_cuda_graphs: bool = True
     _expanded_model_fields: tuple[str, ...] | None = None
+    _active_sensor_names: tuple[str, ...] | None = None
     _cuda_graph_enabled: bool = False
     _skip_intermediate_sensors: bool = False
+    _device_model_nosens: Any | None = None
+    _masked_set_const: Any | None = None
+    _any_reset_flag: Any | None = None
+    _default_mocap_pos_device: Any | None = None
+    _default_mocap_quat_device: Any | None = None
     _step_graph: Any | None
     _step_skip_sensor_graph: Any | None = None
     _forward_graph: Any | None
     _reset_graph: Any | None
-    _reset_scratch_reset_graph: Any | None
-    _reset_scratch_forward_graph: Any | None
     # Final-state kinematics/sensor refresh shared by the tensor read paths,
-    # derived-constant refreshes after a per-world model write, and the optional
-    # per-body contact extraction all share the step/reset graph lifecycle.
+    # masked derived-constant refreshes, and the optional per-body contact
+    # extraction share the step/reset graph lifecycle.
     _refresh_graph: Any | None
-    _set_const_graphs: dict[tuple[int, bool], Any]
+    _masked_set_const_graphs: dict[int, Any]
     _contact_wrench_graph: Any | None = None
     _contact_wrench_views: ContactWrenchViews | None = None
     _contact_wrench_allow_decode: bool = True
-    _reset_scratch_model_rows_uniform: bool = True
     _cuda_graph_disable_reason: str | None
     _device_xfrc_pending: bool
+    _kinematics_state_dirty: bool = False
+    _tracked_body_names: tuple[str, ...] = ()
+    _tracked_body_ids_device: Any | None = None
+    _tracked_pos_device: Any | None = None
+    _tracked_quat_device: Any | None = None
+    _tracked_linvel_device: Any | None = None
+    _tracked_angvel_device: Any | None = None
+    _tracked_pos_torch: Any | None = None
+    _tracked_quat_torch: Any | None = None
+    _tracked_linvel_torch: Any | None = None
+    _tracked_angvel_torch: Any | None = None
+    _tracked_sensor_virtual_slots: dict[str, tuple[str, int, int, str]]
+    _tracked_subset_buffers: dict[
+        tuple[str, ...], tuple[Any, Any, Any, Any, Any, TrackedBodyStateViews]
+    ]
+    _kinematic_sensor_names: set[str]
+    _tracked_body_state_dirty: bool = False
+    _authored_sensor_state_dirty: bool = False
+    _mocap_tensor_pending: bool = False
+    _host_cache_stale: bool = False
     # Sequence of the newest ``step_tensor`` receipt that no read gate has
     # awaited yet (``None`` once awaited, or once the backend synchronized the
     # device after publishing it).  It is distinct from ``_host_cache_stale``:
@@ -488,6 +473,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         skip_intermediate_sensors: bool = True,
         expanded_model_fields: Sequence[str] | None = None,
         enable_internal_cuda_graphs: bool = True,
+        active_sensor_names: Sequence[str] | None = None,
         **unexpected_kwargs: Any,
     ) -> None:
         self._composed_scene = None
@@ -527,6 +513,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 skip_intermediate_sensors=skip_intermediate_sensors,
                 expanded_model_fields=expanded_model_fields,
                 enable_internal_cuda_graphs=enable_internal_cuda_graphs,
+                active_sensor_names=active_sensor_names,
                 **unexpected_kwargs,
             )
             if self._composed_scene is not None:
@@ -555,6 +542,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         skip_intermediate_sensors: bool = True,
         expanded_model_fields: Sequence[str] | None = None,
         enable_internal_cuda_graphs: bool = True,
+        active_sensor_names: Sequence[str] | None = None,
         **unexpected_kwargs: Any,
     ) -> None:
         self._floating_root_servos: dict[str, MjwarpFloatingRootServo] = {}
@@ -628,10 +616,32 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 "host or select the mujoco backend."
             )
 
+        if active_sensor_names is not None:
+            if isinstance(active_sensor_names, (str, bytes)) or not isinstance(
+                active_sensor_names, Sequence
+            ):
+                raise TypeError(
+                    "MjwarpBackend active_sensor_names must be a sequence of sensor names or None"
+                )
+            active_tuple = tuple(active_sensor_names)
+            if any(not isinstance(name, str) or not name for name in active_tuple):
+                raise ValueError(
+                    "MjwarpBackend active_sensor_names must contain non-empty sensor names"
+                )
+            if len(set(active_tuple)) != len(active_tuple):
+                raise ValueError(
+                    f"MjwarpBackend active_sensor_names must be unique: {active_tuple}"
+                )
+            active_sensors: tuple[str, ...] | None = active_tuple
+        else:
+            active_sensors = None
+        self._active_sensor_names = active_sensors
+
         scene_context = materialize_scene(
             scene,
             add_body_sensors=add_body_sensors,
             tracked_body_names=selection,
+            active_sensor_names=active_sensors,
         )
         self._scene_cleanup_handle = scene_context.cleanup_handle
         self.scene_model_file = scene_context.diagnostic_model_file
@@ -680,10 +690,16 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._tensor_verdicts = DeviceVerdicts()
         self._external_capture: ExternalGraphCapture | None = None
         self._tracked_body_names = scene_context.tracked_body_names
-        self._tracked_sensor_slots: dict[str, tuple[int, int]] = {}
-        self._tracked_field_dims: dict[str, int] = {}
+        self._tracked_sensor_virtual_slots: dict[str, tuple[str, int, int, str]] = {}
         self._tracked_sensor_names: set[str] = set()
+        self._tracked_subset_buffers: dict[
+            tuple[str, ...], tuple[Any, Any, Any, Any, Any, TrackedBodyStateViews]
+        ] = {}
+        self._kinematics_state_dirty = False
+        self._masked_set_const_graphs: dict[int, Any] = {}
+        self._masked_kinematics_refresh_graph: Any = None
         self._state_torch_views: dict[str, Any] = {}
+        self._verdict_flag_wp_cache: dict[str, tuple[int, Any]] = {}
         self._sensor_torch_views: dict[str, Any] = {}
         self._body_pair_sensor_plans: dict[str, MjwarpBodyPairContactPlan] = {}
         self._mocap_pose_bindings: dict[str, MocapPoseBinding] = {}
@@ -695,6 +711,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._authored_sensor_state_dirty = False
         self._dynamic_sensor_rows = np.empty(0, dtype=np.intp)
         self._dynamic_sensor_column_mask: Any | None = None
+        self._dynamic_sensor_column_mask_wp: Any | None = None
         self._kinematic_sensor_names: set[str] = set()
         self._body_pair_contact_scratch_ids: Any | None = None
         self._body_pair_contact_scratch_force: Any | None = None
@@ -721,17 +738,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._mujoco = deps.mujoco
         self._mujoco_warp = deps.mujoco_warp
         self._warp = deps.warp
-        self._skip_intermediate_sensors = (
-            skip_intermediate_sensors and _public_step_supports_skip_sensor(deps.mujoco_warp)
-        )
-        if skip_intermediate_sensors and not self._skip_intermediate_sensors:
-            warnings.warn(
-                "mjwarp skip_intermediate_sensors=True requires public "
-                "mujoco_warp.step(skip_sensor=...); this runtime does not expose it, "
-                "so every substep retains the full sensor pass",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+        self._skip_intermediate_sensors = bool(skip_intermediate_sensors)
         self._fixed_variant_plan: FixedVariantPlan | None = scene.fixed_variant_plan
         self._fixed_variant_realization: FixedVariantRealization | None = None
         if self._fixed_variant_plan is not None:
@@ -739,7 +746,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             self._fixed_variant_realization = prepare_fixed_variants(
                 self._fixed_variant_plan,
                 sim_dt=self._sim_dt,
-                sensor_body_names=scene_context.tracked_body_names,
+                sensor_body_names=(),
             )
         if self._fixed_variant_realization is None:
             try:
@@ -811,6 +818,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             )
             mask[columns] = True
             self._dynamic_sensor_column_mask = mask
+            self._dynamic_sensor_column_mask_wp = self._warp.from_torch(mask)
         self._kinematic_sensor_names = self._resolve_kinematic_sensor_names()
         self._bind_contact_record_sensors()
         self._keyframe_qpos = self._bind_keyframes()
@@ -930,23 +938,37 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._ctrl_staging = np.zeros((self._num_envs, self._nu), dtype=np.float32)
         self._reset_mask_host = np.zeros((self._num_envs,), dtype=np.bool_)
         self._reset_mask_device = deps.warp.zeros(self._num_envs, dtype=bool)
-        # A bounded secondary Data avoids running reset-time forward over every
-        # production world when only a small row set terminated.  It is built
-        # only for batches large enough to amortize the extra graph and copies.
-        self._reset_scratch_capacity = _reset_scratch_capacity_for_batch(self._num_envs)
-        self._reset_scratch_model_rows_uniform = self._fixed_variant_plan is None
-        self._reset_scratch_data: Any | None = None
-        self._reset_scratch_mask_device: Any | None = None
-        self._reset_scratch_qpos_staging: np.ndarray | None = None
-        self._reset_scratch_qvel_staging: np.ndarray | None = None
-        self._reset_scratch_sensor_storage: Any | None = None
-        self._reset_scratch_sensor_cache: np.ndarray | None = None
+        self._any_reset_flag = deps.warp.zeros(
+            1, dtype=int, device=self._device_data.qpos.device
+        )
+        from .fast_kernels import MaskedSetConstRunner, make_nosens_model
+
+        if bool(getattr(self._device_model, "has_sensor_history", False)):
+            self._skip_intermediate_sensors = False
+        self._device_model_nosens = make_nosens_model(self._device_model)
+        self._masked_set_const = MaskedSetConstRunner(
+            self._cpu_model, self._device_model, self._device_data
+        )
+        if self._nmocap:
+            self._default_mocap_pos_device = deps.warp.array(
+                np.ascontiguousarray(self._default_mocap_pos, dtype=np.float32),
+                dtype=deps.warp.vec3,
+                device=self._device_data.qpos.device,
+            )
+            self._default_mocap_quat_device = deps.warp.array(
+                np.ascontiguousarray(self._default_mocap_quat, dtype=np.float32),
+                dtype=deps.warp.quat,
+                device=self._device_data.qpos.device,
+            )
+        else:
+            self._default_mocap_pos_device = None
+            self._default_mocap_quat_device = None
         self._tensor_reset_defaults: dict[str, Any] | None = None
         self._torch_true_verdict: Any | None = None
         self._completion_sequence = 0
         self._completion_producer_id = f"mjwarp-{id(self):016x}"
-        # Tracked-body views are zero-copy slices of _sensor_cache; they must be
-        # bound before the first forward barrier refreshes the cache below.
+        # Native tracked-body buffers are extracted directly from xpos/xquat/cvel/subtree_com
+        # without injecting XML tracking sensors.
         self._body_id_to_tracked_idx: np.ndarray | None = None
         if self._add_body_sensors:
             self._bind_tracked_body_state()
@@ -962,8 +984,11 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._upload(self._device_data.qpos, self._qpos_cache)
         self._upload(self._device_data.qvel, self._qvel_cache)
         self._mujoco_warp.forward(self._device_model, self._device_data)
+        self._launch_tracked_body_extract(mask=None)
         self._synchronize()
         self._refresh_host_cache()
+        if self._tracked_body_names:
+            self._download_tracked_body_host_cache()
         self._initialize_cuda_graphs(device)
         self._capture_import_report(report_requested)
         if self._fixed_variant_realization is not None:
@@ -1037,6 +1062,8 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._execute_device_forward()
         self._synchronize()
         self._refresh_host_cache()
+        if self._tracked_body_names:
+            self._download_tracked_body_host_cache()
         fields = []
         actual = {name: getattr(self._device_data, name).numpy() for name in self._entity_defaults}
         groups = (
@@ -1308,11 +1335,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         }
 
     def _commit_state(self, plan: StateCommitPlan) -> dict[str, float]:
-        """Submit every reset intent through one main Data/native barrier.
-
-        Scratch forward remains a derived-cache optimization for homogeneous
-        host full resets only; it never selects per-world variant model rows.
-        """
+        """Submit every reset intent through one main Data/native barrier."""
         self._require_entity_healthy()
         rows = plan.rows
         timing = {
@@ -1331,14 +1354,6 @@ class MjwarpBackend(RenderProjection, SimBackend):
         sensors = self._sensor_cache.copy()
         dirty = self._tracked_body_state_dirty
         updates = plan.model_updates
-        use_scratch = (
-            plan.allow_scratch
-            and self._can_use_reset_scratch(len(rows))
-            and self._fixed_variant_plan is None
-            and not self._nmocap
-            and not updates.fields
-            and not updates.actuator_fields
-        )
         try:
             start = time.perf_counter()
             self._apply_model_updates(updates)
@@ -1365,13 +1380,8 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 self._upload(getattr(self._device_data, name), values)
             timing["reset_upload_ms"] = (time.perf_counter() - start) * 1000.0
             start = time.perf_counter()
-            if use_scratch:
-                self._execute_reset_scratch_forward(plan.qpos[rows], plan.qvel[rows])
-                # The scratch forward left the production contact records alone.
-                self._mark_contact_record_rows_reset(rows)
-                self._freeze_contact_record_sensors()
-            else:
-                self._execute_device_forward()
+            self._execute_device_forward()
+            self._launch_tracked_body_extract(mask=None)
             # Forward may update warmstart; retain unselected channels exactly
             # and the explicitly cleared selected warmstart for the next step.
             self._upload(self._device_data.qacc_warmstart, plan.channels["qacc_warmstart"])
@@ -1381,12 +1391,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
             self._synchronize()
             timing["reset_forward_ms"] = (time.perf_counter() - start) * 1000.0
             start = time.perf_counter()
-            if use_scratch:
-                self._qpos_cache[:] = plan.qpos
-                self._qvel_cache[:] = plan.qvel
-                self._refresh_reset_scratch_cache(rows)
-            else:
-                self._refresh_host_cache()
+            self._refresh_host_cache()
+            if self._tracked_body_names:
+                self._download_tracked_body_host_cache()
             self._sensor_cache[complement] = sensors[complement]
             if plan.entity_names is not None:
                 # Authoritative authored force/contact snapshots on untouched
@@ -1405,6 +1412,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             self._xfrc_pending = bool(np.any(plan.staged_wrenches))
             self._device_xfrc_pending = False
             # Persistent generalized-force controls are reset-independent.
+            self._kinematics_state_dirty = False
             self._tracked_body_state_dirty = dirty
             self._authored_sensor_state_dirty = dirty
             self._body_pair_contacts_stale = dirty
@@ -1417,8 +1425,6 @@ class MjwarpBackend(RenderProjection, SimBackend):
 
     def _apply_model_updates(self, updates: ModelUpdates) -> None:
         """Upload validated per-world model fields and refresh derived constants."""
-        if updates.fields or updates.actuator_fields:
-            self._mark_reset_scratch_model_rows_nonuniform()
         for name, values in updates.fields.items():
             mirror = getattr(self, f"_dr_{name}")
             mirror[:] = values
@@ -1539,6 +1545,10 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._body_pair_contact_scratch_ids = None
         self._body_pair_contact_scratch_force = None
         self._body_pair_contact_index = None
+        self._tracked_subset_buffers = {}
+        self._masked_set_const = None
+        self._masked_set_const_graphs = {}
+        self._masked_kinematics_refresh_graph = None
         self.cleanup_scene_assets()
 
     # ------------------------------------------------------------------ #
@@ -2008,12 +2018,14 @@ class MjwarpBackend(RenderProjection, SimBackend):
                     mirror[...] = realization.fields[name][self._reset_default_assignment]
 
     def _bind_tracked_body_state(self) -> None:
-        """Bind zero-copy tracked-body views into the per-step sensor cache.
+        """Bind native tracked-body device buffers directly from Data kinematics.
 
-        Sensor columns follow the ``tracked_body_names`` insertion order from
-        the cold-path injection; body ids are rebuilt from the compiled model
-        because MjSpec compilation can reorder bodies (same reasoning as the
-        MuJoCo backend).
+        Instead of injecting ``4 * K`` ``mjSENS_FRAME*`` XML sensors into the
+        compiled model, one fused Warp kernel extracts link-origin ``pos_w``,
+        ``quat_w``, ``lin_vel_w``, and ``ang_vel_w`` directly from native
+        ``xpos``, ``xquat``, ``cvel``, and ``subtree_com`` into four persistent
+        fixed-address buffers. Virtual ``track_<field>_w_<body>`` sensor views
+        alias columns of those buffers directly with zero copy.
         """
         names = self._tracked_body_names
         if not names:
@@ -2025,76 +2037,151 @@ class MjwarpBackend(RenderProjection, SimBackend):
         missing = [name for name, body_id in zip(names, tracked_ids, strict=True) if body_id < 0]
         if missing:
             raise ValueError(
-                "Injected mjwarp body tracking sensors reference bodies missing from "
-                f"the compiled model: {missing}"
+                "Tracked mjwarp bodies reference bodies missing from the compiled model: "
+                f"{missing}"
             )
         mapping = np.full(self._nbody, -1, dtype=np.intp)
         for index, body_id in enumerate(tracked_ids):
             mapping[body_id] = index
         self._body_id_to_tracked_idx = mapping
-        self._tracked_pos_w_all = self._tracked_sensor_view("track_pos_w", 3)
-        self._tracked_quat_w_all = self._tracked_sensor_view("track_quat_w", 4)
-        self._tracked_linvel_w_all = self._tracked_sensor_view("track_linvel_w", 3)
-        self._tracked_angvel_w_all = self._tracked_sensor_view("track_angvel_w", 3)
-        slots = sorted(self._tracked_sensor_slots.values())
-        first = slots[0][0]
-        stop = first
-        for start, width in slots:
-            if start != stop:
-                raise ValueError("Injected mjwarp tracking sensor blocks must be contiguous")
-            stop += width
-        self._tracked_first = first
-        self._tracked_stop = stop
-        self._tracked_field_layout = tuple(
-            (prefix, slot_first - first, width, self._tracked_field_dims[prefix])
-            for prefix, (slot_first, width) in sorted(
-                self._tracked_sensor_slots.items(), key=lambda item: item[1][0]
-            )
-        )
-        self._tracked_flat_column_cache: dict[tuple[str, ...], Any] = {}
-        self._tracked_refresh_source = self._device_data.sensordata[:, first:stop]
-        # Cross-device copies of strided Warp arrays allocate temporary device
-        # storage. Pack into one stable allocation before the single D2H copy.
-        self._tracked_refresh_device = self._warp.empty(
-            self._tracked_refresh_source.shape,
-            dtype=self._tracked_refresh_source.dtype,
-            device=self._tracked_refresh_source.device,
-        )
-        self._tracked_refresh_storage, self._tracked_refresh_cache = (
-            self._allocate_pinned_host_cache(self._tracked_refresh_device)
-        )
-        self._tracked_refresh_public = self._sensor_cache[:, first:stop]
 
-    def _tracked_sensor_view(self, prefix: str, dim: int) -> np.ndarray:
-        count = len(self._tracked_body_names)
-        addresses = []
-        for name in self._tracked_body_names:
-            sensor_name = f"{prefix}_{name}"
-            try:
-                address, sensor_dim = self._sensor_slots[sensor_name]
-            except KeyError as exc:
-                raise ValueError(
-                    f"Injected mjwarp tracking sensor {sensor_name!r} is missing from the "
-                    "compiled model"
-                ) from exc
-            if sensor_dim != dim:
-                raise ValueError(
-                    f"Injected mjwarp tracking sensor {sensor_name!r} has dim {sensor_dim}; "
-                    f"expected {dim}"
-                )
-            addresses.append(address)
-        first = addresses[0]
-        if addresses != [first + index * dim for index in range(count)]:
-            raise ValueError(
-                f"Injected mjwarp tracking sensors {prefix}_* are not one contiguous "
-                "sensor block in tracked-body order"
-            )
-        self._tracked_sensor_slots[prefix] = (first, count * dim)
-        self._tracked_field_dims[prefix] = dim
-        self._tracked_sensor_names.update(f"{prefix}_{name}" for name in self._tracked_body_names)
-        return self._sensor_cache[:, first : first + count * dim].reshape(
-            self._num_envs, count, dim
+        count = len(names)
+        warp = self._warp
+        device = self._device_data.xpos.device
+        self._tracked_body_ids_device = warp.array(
+            np.asarray(tracked_ids, dtype=np.int32), dtype=int, device=device
         )
+        self._tracked_pos_device = warp.zeros(
+            (self._num_envs, count), dtype=warp.vec3, device=device
+        )
+        self._tracked_quat_device = warp.zeros(
+            (self._num_envs, count), dtype=warp.quat, device=device
+        )
+        self._tracked_linvel_device = warp.zeros(
+            (self._num_envs, count), dtype=warp.vec3, device=device
+        )
+        self._tracked_angvel_device = warp.zeros(
+            (self._num_envs, count), dtype=warp.vec3, device=device
+        )
+        self._tracked_pos_torch = self._torch_view(self._tracked_pos_device)
+        self._tracked_quat_torch = self._torch_view(self._tracked_quat_device)
+        self._tracked_linvel_torch = self._torch_view(self._tracked_linvel_device)
+        self._tracked_angvel_torch = self._torch_view(self._tracked_angvel_device)
+
+        self._tracked_pos_storage, self._tracked_pos_w_all = self._allocate_pinned_host_cache(
+            self._tracked_pos_device
+        )
+        self._tracked_quat_storage, self._tracked_quat_w_all = self._allocate_pinned_host_cache(
+            self._tracked_quat_device
+        )
+        self._tracked_linvel_storage, self._tracked_linvel_w_all = self._allocate_pinned_host_cache(
+            self._tracked_linvel_device
+        )
+        self._tracked_angvel_storage, self._tracked_angvel_w_all = self._allocate_pinned_host_cache(
+            self._tracked_angvel_device
+        )
+
+        self._tracked_sensor_virtual_slots = {}
+        self._tracked_sensor_names = set()
+        for prefix, field, width, category in _TRACKED_VIRTUAL_SENSOR_LAYOUT:
+            for slot, body_name in enumerate(names):
+                sensor_name = f"{prefix}_{body_name}"
+                self._tracked_sensor_virtual_slots[sensor_name] = (field, slot, width, category)
+                self._tracked_sensor_names.add(sensor_name)
+        self._tracked_subset_buffers = {}
+
+    def _launch_tracked_body_extract(self, *, mask: Any | None = None) -> None:
+        """Populate persistent tracked-body buffers directly from native Data arrays."""
+        if not self._tracked_body_names or self._tracked_body_ids_device is None:
+            return
+        from .fast_kernels import (
+            _extract_tracked_body_views_all,
+            _extract_tracked_body_views_masked,
+        )
+
+        count = len(self._tracked_body_names)
+        data = self._device_data
+        device = data.xpos.device
+        if mask is None:
+            self._warp.launch(
+                _extract_tracked_body_views_all,
+                dim=(self._num_envs, count),
+                inputs=[
+                    self._tracked_body_ids_device,
+                    self._device_model.body_rootid,
+                    data.xpos,
+                    data.xquat,
+                    data.subtree_com,
+                    data.cvel,
+                ],
+                outputs=[
+                    self._tracked_pos_device,
+                    self._tracked_quat_device,
+                    self._tracked_linvel_device,
+                    self._tracked_angvel_device,
+                ],
+                device=device,
+            )
+        else:
+            self._warp.launch(
+                _extract_tracked_body_views_masked,
+                dim=(self._num_envs, count),
+                inputs=[
+                    mask,
+                    self._tracked_body_ids_device,
+                    self._device_model.body_rootid,
+                    data.xpos,
+                    data.xquat,
+                    data.subtree_com,
+                    data.cvel,
+                ],
+                outputs=[
+                    self._tracked_pos_device,
+                    self._tracked_quat_device,
+                    self._tracked_linvel_device,
+                    self._tracked_angvel_device,
+                ],
+                device=device,
+            )
+
+    def _refresh_tracked_subset_buffers(self, *, mask_device: Any | None = None) -> None:
+        """Refresh any cached reordered/subset tracked-body views in place via pure Warp."""
+        if not self._tracked_subset_buffers:
+            return
+        from .fast_kernels import launch_gather_tracked_subset
+
+        assert (
+            self._tracked_pos_device is not None
+            and self._tracked_quat_device is not None
+            and self._tracked_linvel_device is not None
+            and self._tracked_angvel_device is not None
+        )
+        device = self._device_data.qpos.device
+        for col_ids_wp, dst_pos, dst_quat, dst_lin, dst_ang, _views in (
+            self._tracked_subset_buffers.values()
+        ):
+            launch_gather_tracked_subset(
+                col_ids_wp,
+                src_pos=self._tracked_pos_device,
+                src_quat=self._tracked_quat_device,
+                src_lin=self._tracked_linvel_device,
+                src_ang=self._tracked_angvel_device,
+                dst_pos=dst_pos,
+                dst_quat=dst_quat,
+                dst_lin=dst_lin,
+                dst_ang=dst_ang,
+                mask=mask_device,
+                device=device,
+            )
+
+    def _download_tracked_body_host_cache(self) -> None:
+        """Download the four tracked-body buffers into pinned host mirrors."""
+        self._download(self._tracked_pos_device, self._tracked_pos_storage)
+        self._download(self._tracked_quat_device, self._tracked_quat_storage)
+        self._download(self._tracked_linvel_device, self._tracked_linvel_storage)
+        self._download(self._tracked_angvel_device, self._tracked_angvel_storage)
+        self._synchronize()
+        self._tracked_body_host_dirty = False
 
     def _mapped_tracked_ids(self, operation: str, body_ids: np.ndarray) -> np.ndarray:
         mapping = self._body_id_to_tracked_idx
@@ -2149,23 +2236,10 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._pending_step_sequence = None
 
     def _refresh_tracked_body_state_device(self) -> None:
-        """Refresh only tracked body sensors for the final generalized state.
-
-        ``step`` leaves MuJoCo phase data at the last substep boundary.  These
-        kinematics and frame-sensor kernels use the live per-world model and
-        final qpos/qvel without re-running constraint solving.  Only the four
-        tracked frame-sensor blocks are copied back into the public host cache;
-        unrelated authored sensors retain their completed-substep values.
-        """
+        """Refresh tracked body buffers for the final generalized state and mirror to host."""
         self._refresh_tracked_body_state_device_only()
-
-        # Cross-device copies of strided Warp arrays allocate temporary device
-        # storage. Pack into the stable allocation before the single D2H copy.
-        self._warp.copy(self._tracked_refresh_device, self._tracked_refresh_source)
-        self._download(self._tracked_refresh_device, self._tracked_refresh_storage)
-        self._synchronize()
-        np.copyto(self._tracked_refresh_public, self._tracked_refresh_cache)
-        self._tracked_body_host_dirty = False
+        if self._tracked_body_names:
+            self._download_tracked_body_host_cache()
 
     def _dynamic_sensor_kinematic_required(self, address: int, dimension: int) -> bool:
         """Whether a dynamic sensor is republished by kinematic kernels.
@@ -2188,34 +2262,60 @@ class MjwarpBackend(RenderProjection, SimBackend):
         if not self._kinematic_sensor_names:
             self._authored_sensor_state_dirty = False
             return
-        # MuJoCo sensor dispatch overwrites only the selected sensor columns;
-        # contact/acceleration history remains exactly as it was.
         self._launch_final_state_refresh()
+        self._kinematics_state_dirty = False
         self._authored_sensor_state_dirty = False
+        if self._tracked_body_names:
+            self._refresh_tracked_subset_buffers()
+            if not self._host_cache_stale:
+                self._tracked_body_host_dirty = True
+            self._tracked_body_state_dirty = False
 
     def _publish_tensor_state_derived_views(self) -> None:
         """Publish all public views made stale by committed qpos/qvel state.
 
-        The dynamic-sensor and tracked-body refreshes replay the exact same
-        kernel sequence, so run it once when both are stale and clear both
-        flags instead of replaying the pass twice per public read.
+        When every kinematic and authored-sensor view is already clean, this is
+        an immediate no-op (no graph launch).
         """
-        needs_kinematics = bool(self._kinematic_sensor_names)
+        needs_authored = bool(self._kinematic_sensor_names) and self._authored_sensor_state_dirty
         needs_tracked = bool(self._tracked_body_names) and self._tracked_body_state_dirty
-        if not needs_kinematics and not needs_tracked:
+        needs_kinematics = needs_authored or needs_tracked or self._kinematics_state_dirty
+        if not needs_kinematics:
             if not self._mocap_tensor_pending:
                 return
-            # Staged mocap writes must publish before any read; the flush
-            # replay refreshes every kinematic quantity on device.
             self.flush_mocap_tensor_scatter()
             return
         self.flush_mocap_tensor_scatter()
         self._launch_final_state_refresh()
+        if self._tracked_body_names:
+            self._refresh_tracked_subset_buffers()
+        self._host_transition("publish_tensor_views", self._after_publish_views_host)
+
+    def _after_publish_views_host(self) -> None:
+        self._kinematics_state_dirty = False
         self._authored_sensor_state_dirty = False
-        if needs_tracked:
+        if self._tracked_body_names:
             if not self._host_cache_stale:
                 self._tracked_body_host_dirty = True
             self._tracked_body_state_dirty = False
+
+    def publish_tensor_views(self) -> None:
+        """Make all cold-bound state, kinematics, tracked-body, and sensor views authoritative.
+
+        100% CUDA-graph capturable with zero host synchronization. Compiled
+        MDP loops call this explicitly at post-step / post-reset boundaries so
+        static tensor pointers bound once at init remain fresh every tick.
+        """
+        self._require_entity_healthy()
+        device = self._stable_tensor_field_view("qpos").device
+        with self._torch_execution_context(device):
+            self._publish_tensor_state_derived_views()
+            if (
+                self._body_pair_contact_views
+                and self._body_pair_contacts_stale
+                and self._body_pair_contacts_allow_decode
+            ):
+                self._refresh_body_pair_contacts_device_only()
 
     def _clear_dynamic_sensor_rows(self, reset_mask: Any) -> None:
         """Clear acceleration/contact-phase sensor columns only on reset rows."""
@@ -2271,62 +2371,28 @@ class MjwarpBackend(RenderProjection, SimBackend):
             self._body_pair_contacts_stale = False
             self._body_pair_contacts_allow_decode = False
 
-    def _refresh_tracked_body_state_device_only(self) -> None:
-        """Refresh tracked body sensors without a host-cache transfer.
+    def _publish_kinematics_views_only(self) -> None:
+        """Refresh kinematics and tracked-body views without forcing authored-sensor work."""
+        needs_kinematics = (
+            self._kinematics_state_dirty
+            or (bool(self._tracked_body_names) and self._tracked_body_state_dirty)
+        )
+        if not needs_kinematics:
+            if not self._mocap_tensor_pending:
+                return
+            self.flush_mocap_tensor_scatter()
+            return
+        self.flush_mocap_tensor_scatter()
+        self._launch_final_state_refresh()
+        if self._tracked_body_names:
+            self._refresh_tracked_subset_buffers()
+        self._host_transition("publish_tensor_views", self._after_publish_views_host)
 
-        The refresh kernels stay on the backend's (blocking) Warp stream.
-        Tensor consumers are ordered through the legacy default stream or the
-        step completion event, and host consumers pass through
-        ``_refresh_host_cache``, which synchronizes after its downloads — so no
-        device-wide synchronize is needed here.  A host-blocking barrier on the
-        tensor read path would serialize obs assembly behind the physics tail
-        on every step.
-        """
+    def _refresh_tracked_body_state_device_only(self) -> None:
+        """Refresh tracked body buffers on device without a host transfer."""
         if not self._tracked_body_names:
             return
-        self._launch_final_state_refresh()
-        if not self._host_cache_stale:
-            self._tracked_body_host_dirty = True
-        self._tracked_body_state_dirty = False
-
-    def _publish_selected_tensor_reset_sensors(self, rows: Any) -> bool:
-        """Refresh only selected tensor-reset rows through bounded scratch Data.
-
-        Tensor selected reset commits dynamic row sets.  Replaying the
-        bounded scratch forward graphs and scattering only their sensor rows
-        avoids running kinematics/sensor kernels over every production world.
-        The full-width refresh remains the correctness fallback for overflow,
-        model randomization, fixed variants, and graphs being unavailable.
-        """
-        if self._fixed_variant_plan is not None or not self._can_use_reset_scratch(
-            int(rows.shape[0])
-        ):
-            return False
-
-        import torch
-
-        data = self._reset_scratch_data
-        staging = self._reset_scratch_sensor_storage
-        assert data is not None and staging is not None
-        qpos = self._stable_tensor_field_view("qpos").index_select(0, rows)
-        qvel = self._stable_tensor_field_view("qvel").index_select(0, rows)
-        try:
-            # The scratch mask is all-true and its fixed-capacity Data is warm.
-            # Copy the exact selected rows into that stable storage, then use
-            # the already-captured reset/forward graphs.
-            self._torch_view(data.qpos)[: qpos.shape[0]].copy_(qpos)
-            self._torch_view(data.qvel)[: qvel.shape[0]].copy_(qvel)
-            self._warp.capture_launch(self._reset_scratch_reset_graph)
-            self._warp.capture_launch(self._reset_scratch_forward_graph)
-            self._stable_tensor_field_view("sensordata").index_copy_(
-                0, rows, self._torch_view(data.sensordata)[: rows.shape[0]]
-            )
-            torch.cuda.current_stream(rows.device).synchronize()
-        except BaseException:
-            self._entity_faulted = True
-            raise
-        self._tracked_body_state_dirty = False
-        return True
+        self._publish_kinematics_views_only()
 
     def _sync_host_cache(self) -> None:
         """Lazily publish a tensor step/reset to host NumPy consumers."""
@@ -2334,11 +2400,14 @@ class MjwarpBackend(RenderProjection, SimBackend):
             return
         self._publish_tensor_state_derived_views()
         self._refresh_host_cache()
+        if self._tracked_body_names:
+            self._download_tracked_body_host_cache()
         self._time_cache[:] = self._device_data.time.numpy()
         self._ctrl_staging[:] = self._device_data.ctrl.numpy()
         if self._nmocap:
             self._refresh_mocap_mirrors()
         self._host_cache_stale = False
+        self._kinematics_state_dirty = False
         self._tracked_body_state_dirty = False
         self._tracked_body_host_dirty = False
 
@@ -2367,6 +2436,27 @@ class MjwarpBackend(RenderProjection, SimBackend):
     def _stable_device_xfrc_view(self) -> Any:
         """Return the live Torch external-wrench field for device pushes."""
         return self._stable_tensor_field_view("xfrc_applied")
+
+    def _verdict_flag_wp(self, name: str, rule: str, device: Any) -> Any:
+        """Return a cached 1-element Warp view of one persistent ``DeviceVerdicts`` flag."""
+        key = f"{name}:{rule}"
+        message = (
+            self._torch_rule_error(name, rule)
+            if rule != "bool"
+            else f"mjwarp tensor {name} is invalid"
+        )
+        flag = self._tensor_verdicts.ensure(key, device=device, message=message)
+        ptr = int(flag.data_ptr())
+        cache = getattr(self, "_verdict_flag_wp_cache", None)
+        if cache is None:
+            cache = {}
+            self._verdict_flag_wp_cache = cache
+        cached = cache.get(key)
+        if cached is not None and cached[0] == ptr:
+            return cached[1]
+        wp_flag = self._warp.from_torch(flag.reshape(1))
+        cache[key] = (ptr, wp_flag)
+        return wp_flag
 
     def _validate_torch_operand(
         self,
@@ -2401,7 +2491,18 @@ class MjwarpBackend(RenderProjection, SimBackend):
             and self._tensor_validation_deferred
             and value.numel()
         ):
-            self._tensor_verdicts.record(f"{name}:finite", torch.isfinite(value).all(), message)
+            wp_dev = getattr(getattr(self._device_data, "qpos", None), "device", None)
+            if dtype_name == "torch.float32" and wp_dev is not None and bool(wp_dev.is_cuda):
+                from .fast_kernels import launch_validate_rule
+
+                launch_validate_rule(
+                    "finite",
+                    value,
+                    self._verdict_flag_wp(name, "finite", value.device),
+                    device=wp_dev,
+                )
+            else:
+                self._tensor_verdicts.record(f"{name}:finite", torch.isfinite(value).all(), message)
         if (
             check_finite
             and self._validate_tensor_finite
@@ -2523,10 +2624,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._step_skip_sensor_graph = None
         self._forward_graph = None
         self._reset_graph = None
-        self._reset_scratch_reset_graph = None
-        self._reset_scratch_forward_graph = None
         self._refresh_graph = None
-        self._set_const_graphs = {}
+        self._masked_set_const_graphs = {}
+        self._masked_kinematics_refresh_graph = None
         self._contact_wrench_graph = None
 
     def _disable_cuda_graphs(self, reason: str) -> None:
@@ -2612,41 +2712,6 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 if not capturing:
                     caller_stream.wait_stream(stream)
 
-    def _prepare_reset_scratch(self) -> None:
-        """Materialize and warm the bounded reset-forward data on the cold path."""
-        if self._reset_scratch_capacity == 0 or self._reset_scratch_data is not None:
-            return
-
-        capacity = self._reset_scratch_capacity
-        data = self._mujoco_warp.make_data(
-            self._cpu_model,
-            nworld=capacity,
-            nconmax=self._nconmax,
-            njmax=self._njmax,
-        )
-        qpos = np.broadcast_to(
-            np.asarray(self._cpu_model.qpos0, dtype=np.float32),
-            (capacity, self._nq),
-        ).copy()
-        qvel = np.zeros((capacity, self._nv), dtype=np.float32)
-        reset_mask = self._warp.ones(capacity, dtype=bool)
-        sensor_storage, sensor_cache = self._allocate_pinned_host_cache(data.sensordata)
-
-        self._reset_scratch_data = data
-        self._reset_scratch_mask_device = reset_mask
-        self._reset_scratch_qpos_staging = qpos
-        self._reset_scratch_qvel_staging = qvel
-        self._reset_scratch_sensor_storage = sensor_storage
-        self._reset_scratch_sensor_cache = sensor_cache
-
-        # Warm dynamically specialized reset/forward kernels before capture;
-        # compiling or allocating from inside a CUDA capture is unsupported.
-        self._mujoco_warp.reset_data(self._device_model, data, reset=reset_mask)
-        self._upload(data.qpos, qpos)
-        self._upload(data.qvel, qvel)
-        self._mujoco_warp.forward(self._device_model, data)
-        self._synchronize()
-
     def _initialize_cuda_graphs(self, device: Any) -> None:
         """Capture fixed-address device operations or retain the eager fallback.
 
@@ -2674,30 +2739,44 @@ class MjwarpBackend(RenderProjection, SimBackend):
             return
 
         try:
-            self._prepare_reset_scratch()
-            # Assign only after all captures succeed. This keeps step/reset on
-            # one execution mode if any MJWarp operation is not capturable.
-            # Final-state, contact, and derived-constant graphs are recorded
-            # through their own dispatchers: backend graphs are still disabled
-            # here, so each dispatcher launches its eager kernels into the
-            # capture and a recorded graph cannot drift from the eager path.
+            # Warm masked set_const and masked kinematics kernels before graph
+            # capture so Warp compiles every specialized kernel outside capture.
+            runner = self._masked_set_const
+            if runner is not None and self._any_reset_flag is not None:
+                from .fast_kernels import launch_masked_kinematics_refresh
+
+                for level in (2, 1):
+                    if runner.can_run_masked(level):
+                        runner.run_masked(
+                            self._reset_mask_device, level=level, restore_qpos=True
+                        )
+                launch_masked_kinematics_refresh(
+                    runner.sleep_model,
+                    self._device_data,
+                    self._reset_mask_device,
+                    ntree=int(self._device_model.ntree),
+                    device=device,
+                )
+                self._launch_tracked_body_extract(mask=self._reset_mask_device)
+                self._synchronize()
+
             with _suspend_gc(), self._warp.ScopedDevice(device):
                 with self._warp.ScopedCapture() as step_capture:
                     if self._floating_root_servos:
                         self._launch_floating_root_servos()
                     self._mujoco_warp.step(self._device_model, self._device_data)
                 step_skip_sensor_capture = None
-                if self._skip_intermediate_sensors:
+                if self._skip_intermediate_sensors and self._device_model_nosens is not None:
                     with self._warp.ScopedCapture() as step_skip_sensor_capture:
                         if self._floating_root_servos:
                             self._launch_floating_root_servos()
                         self._mujoco_warp.step(
-                            self._device_model,
+                            self._device_model_nosens,
                             self._device_data,
-                            skip_sensor=True,
                         )
                 with self._warp.ScopedCapture() as forward_capture:
                     self._mujoco_warp.forward(self._device_model, self._device_data)
+                    self._launch_tracked_body_extract(mask=None)
                 with self._warp.ScopedCapture() as reset_capture:
                     self._mujoco_warp.reset_data(
                         self._device_model,
@@ -2710,26 +2789,43 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 if self._contact_wrench_views is not None:
                     with self._warp.ScopedCapture() as contact_wrench_capture:
                         self._launch_contact_wrench_refresh()
-                set_const_graphs: dict[tuple[int, bool], Any] = {}
-                for level, restore in _SET_CONST_REFRESH_VARIANTS:
-                    with self._warp.ScopedCapture() as set_const_capture:
-                        self._refresh_derived_constants(level, restore=restore)
-                    set_const_graphs[(level, restore)] = set_const_capture.graph
-                reset_scratch_reset_capture = None
-                reset_scratch_forward_capture = None
-                if self._reset_scratch_data is not None:
-                    assert self._reset_scratch_mask_device is not None
-                    with self._warp.ScopedCapture() as reset_scratch_reset_capture:
-                        self._mujoco_warp.reset_data(
-                            self._device_model,
-                            self._reset_scratch_data,
-                            reset=self._reset_scratch_mask_device,
+                masked_set_const_graphs: dict[int, Any] = {}
+                masked_kinematics_capture = None
+                if (
+                    runner is not None
+                    and self._any_reset_flag is not None
+                    and hasattr(self._warp, "capture_if")
+                ):
+                    for level in (2, 1):
+                        if not runner.can_run_masked(level):
+                            continue
+
+                        def _run_level(_lvl: int = level) -> None:
+                            runner.run_masked(
+                                self._reset_mask_device, level=_lvl, restore_qpos=False
+                            )
+                            self._restore_fixed_variant_inputs()
+                            self._refresh_fixed_variant_static_frames()
+
+                        with self._warp.ScopedCapture() as sc_capture:
+                            self._warp.capture_if(self._any_reset_flag, on_true=_run_level)
+                        masked_set_const_graphs[level] = sc_capture.graph
+
+                    def _run_masked_kin() -> None:
+                        from .fast_kernels import launch_masked_kinematics_refresh
+
+                        launch_masked_kinematics_refresh(
+                            runner.sleep_model,
+                            self._device_data,
+                            self._reset_mask_device,
+                            ntree=int(self._device_model.ntree),
+                            device=device,
                         )
-                    with self._warp.ScopedCapture() as reset_scratch_forward_capture:
-                        self._mujoco_warp.forward(
-                            self._device_model,
-                            self._reset_scratch_data,
-                        )
+                        self._launch_tracked_body_extract(mask=self._reset_mask_device)
+
+                    with self._warp.ScopedCapture() as masked_kinematics_capture:
+                        self._warp.capture_if(self._any_reset_flag, on_true=_run_masked_kin)
+
             step_graph = step_capture.graph
             step_skip_sensor_graph = (
                 None if step_skip_sensor_capture is None else step_skip_sensor_capture.graph
@@ -2740,13 +2836,8 @@ class MjwarpBackend(RenderProjection, SimBackend):
             contact_wrench_graph = (
                 None if contact_wrench_capture is None else contact_wrench_capture.graph
             )
-            reset_scratch_reset_graph = (
-                None if reset_scratch_reset_capture is None else reset_scratch_reset_capture.graph
-            )
-            reset_scratch_forward_graph = (
-                None
-                if reset_scratch_forward_capture is None
-                else reset_scratch_forward_capture.graph
+            masked_kinematics_graph = (
+                None if masked_kinematics_capture is None else masked_kinematics_capture.graph
             )
         except Exception as exc:
             reason = f"capture failed: {type(exc).__name__}: {exc}"
@@ -2763,10 +2854,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._forward_graph = forward_graph
         self._reset_graph = reset_graph
         self._refresh_graph = refresh_graph
-        self._set_const_graphs = set_const_graphs
+        self._masked_set_const_graphs = masked_set_const_graphs
+        self._masked_kinematics_refresh_graph = masked_kinematics_graph
         self._contact_wrench_graph = contact_wrench_graph
-        self._reset_scratch_reset_graph = reset_scratch_reset_graph
-        self._reset_scratch_forward_graph = reset_scratch_forward_graph
         self._cuda_graph_enabled = True
         self._cuda_graph_disable_reason = None
 
@@ -2803,7 +2893,11 @@ class MjwarpBackend(RenderProjection, SimBackend):
         if self._floating_root_servos:
             self._servo_base_xfrc_torch.copy_(self._stable_device_xfrc_view(), non_blocking=True)
         for substep in range(nsteps):
-            skip_sensor = self._skip_intermediate_sensors and substep + 1 < nsteps
+            skip_sensor = (
+                self._skip_intermediate_sensors
+                and self._device_model_nosens is not None
+                and substep + 1 < nsteps
+            )
             for view in self._physics_step_tensor_views:
                 view.before_step()
             if self._floating_root_servos and not self._replay_backend_graphs:
@@ -2816,9 +2910,8 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 self._warp.capture_launch(graph)
             elif skip_sensor:
                 self._mujoco_warp.step(
-                    self._device_model,
+                    self._device_model_nosens,
                     self._device_data,
-                    skip_sensor=True,
                 )
             else:
                 self._mujoco_warp.step(self._device_model, self._device_data)
@@ -2842,12 +2935,14 @@ class MjwarpBackend(RenderProjection, SimBackend):
         )
 
     def _execute_device_forward(self) -> None:
-        """Refresh kinematics after the host state upload."""
+        """Refresh kinematics and tracked-body views after a state upload."""
         if self._replay_backend_graphs:
             assert self._forward_graph is not None
             self._warp.capture_launch(self._forward_graph)
         else:
             self._mujoco_warp.forward(self._device_model, self._device_data)
+            self._launch_tracked_body_extract(mask=None)
+        self._refresh_tracked_subset_buffers()
         self._rearm_contact_record_sensors()
 
     def _rearm_contact_record_sensors(self) -> None:
@@ -2925,20 +3020,23 @@ class MjwarpBackend(RenderProjection, SimBackend):
         )
 
     def _launch_final_state_refresh(self) -> None:
-        """Publish kinematics and position/velocity sensors for the final state.
+        """Publish kinematics, tracked-body views, and authored pos/vel sensors.
 
         ``step`` leaves MuJoCo phase data at the last substep boundary, so this
-        sequence recomputes every kinematic quantity and authored
-        position/velocity sensor from the committed qpos/qvel without re-running
-        constraint solving.  Every tensor read path shares one backend-owned
-        graph; under an external Torch capture, or when that graph is
-        unavailable, the same kernels are launched directly instead.  The
-        position/velocity kernels also republish the contact-record sensors from
-        the live contact records, so between a reset and the next step or
-        forward those columns are stashed and put back: untouched rows keep
-        their completed values and reset rows stay cleared.
+        sequence recomputes kinematics (``xpos``, ``xquat``, ``subtree_com``,
+        ``cvel``) and extracts tracked-body views without re-running constraint
+        solving. ``sensor_pos`` and ``sensor_vel`` are launched ONLY when the
+        model has authored position/velocity sensors, so sensor-pruned models
+        pay zero sensor-pass or contact-sort cost.
         """
-        frozen = self._contact_record_frozen
+        has_authored_kin = bool(
+            getattr(self, "_kinematic_sensor_names", None)
+            or (
+                not hasattr(self, "_kinematic_sensor_names")
+                and getattr(self, "_contact_record_guard", None) is not None
+            )
+        )
+        frozen = self._contact_record_frozen and has_authored_kin
         if frozen:
             self._stash_contact_record_sensors()
         if self._replay_backend_graphs and self._refresh_graph is not None:
@@ -2947,8 +3045,11 @@ class MjwarpBackend(RenderProjection, SimBackend):
             self._mujoco_warp.kinematics(self._device_model, self._device_data)
             self._mujoco_warp.com_pos(self._device_model, self._device_data)
             self._mujoco_warp.com_vel(self._device_model, self._device_data)
-            self._mujoco_warp.sensor_pos(self._device_model, self._device_data)
-            self._mujoco_warp.sensor_vel(self._device_model, self._device_data)
+            if has_authored_kin:
+                self._mujoco_warp.sensor_pos(self._device_model, self._device_data)
+                self._mujoco_warp.sensor_vel(self._device_model, self._device_data)
+            if getattr(self, "_tracked_body_names", None):
+                self._launch_tracked_body_extract(mask=None)
         if frozen:
             self._restore_contact_record_sensors()
 
@@ -2960,27 +3061,44 @@ class MjwarpBackend(RenderProjection, SimBackend):
 
         refresh_static_frames(self._device_model, self._device_data)
 
-    def _refresh_derived_constants(self, level: int, *, restore: bool) -> None:
+    def _refresh_derived_constants(
+        self,
+        level: int,
+        *,
+        restore: bool,
+        reset_mask_device: Any | None = None,
+    ) -> None:
         """Recompute derived model constants after a per-world model write.
 
-        ``level`` follows the ``ModelUpdates.refresh`` contract: 2 recomputes
-        every ``set_const`` group for mass/CoM/inertial-orientation rows and 1
-        recomputes only the qpos0-dependent groups for inertia/armature rows.
-        ``restore`` selects whether the Data derived state is rebuilt for the
-        live qpos as well.  ``set_const`` accepts no world mask, so each
-        variant recomputes every world; replaying it as one backend-owned
-        graph replaces its per-kernel launches with a single launch.
+        When ``reset_mask_device`` is supplied and ``restore=False``, executes
+        the masked zero-allocation :class:`MaskedSetConstRunner` (either via a
+        conditional internal graph or directly onto the active/capture stream),
+        recomputing only masked worlds. Host/unmasked updates fall back to
+        ``mujoco_warp.set_const`` with minimal group flags.
         """
-        if self._replay_backend_graphs:
-            graph = self._set_const_graphs.get((level, restore))
-            if graph is not None:
-                self._warp.capture_launch(graph)
-                return
+        runner = getattr(self, "_masked_set_const", None)
+        if (
+            reset_mask_device is not None
+            and not restore
+            and runner is not None
+            and runner.can_run_masked(level)
+        ):
+            if self._replay_backend_graphs:
+                graph = self._masked_set_const_graphs.get(level)
+                if graph is not None:
+                    self._warp.capture_launch(graph)
+                    return
+            runner.run_masked(reset_mask_device, level=level, restore_qpos=False)
+            self._restore_fixed_variant_inputs()
+            self._refresh_fixed_variant_static_frames()
+            return
+
         groups = self._mujoco_warp.SetConstGroup
+        selected_groups = groups.ALL if level == 2 else groups.KIN0 | groups.INERT0
         self._mujoco_warp.set_const(
             self._device_model,
             self._device_data,
-            groups=groups.ALL if level == 2 else groups.KIN0 | groups.INERT0,
+            groups=selected_groups,
             restore=restore,
         )
         self._restore_fixed_variant_inputs()
@@ -2993,58 +3111,6 @@ class MjwarpBackend(RenderProjection, SimBackend):
         body_source = self._fixed_variant_body_invweight0
         if body_source is not None:
             self._warp.copy(self._device_model.body_invweight0, body_source)
-
-    def _mark_reset_scratch_model_rows_nonuniform(self) -> None:
-        """Disable scratch forwards after any per-world Model mutation."""
-        self._reset_scratch_model_rows_uniform = False
-
-    def _can_use_reset_scratch(self, num_rows: int) -> bool:
-        return (
-            self._reset_scratch_model_rows_uniform
-            and self._replay_backend_graphs
-            and 0 < num_rows <= self._reset_scratch_capacity
-            and self._reset_scratch_data is not None
-            and self._reset_scratch_reset_graph is not None
-            and self._reset_scratch_forward_graph is not None
-        )
-
-    def _execute_reset_scratch_forward(
-        self,
-        qpos: np.ndarray,
-        qvel: np.ndarray,
-    ) -> None:
-        """Forward reset rows in bounded scratch storage without touching main rows."""
-        data = self._reset_scratch_data
-        qpos_staging = self._reset_scratch_qpos_staging
-        qvel_staging = self._reset_scratch_qvel_staging
-        if (
-            data is None
-            or qpos_staging is None
-            or qvel_staging is None
-            or self._reset_scratch_reset_graph is None
-            or self._reset_scratch_forward_graph is None
-        ):
-            raise RuntimeError(
-                "mjwarp reset scratch forward requires initialized internal CUDA graphs"
-            )
-
-        num_rows = len(qpos)
-        np.copyto(qpos_staging[:num_rows], qpos)
-        np.copyto(qvel_staging[:num_rows], qvel)
-        self._warp.capture_launch(self._reset_scratch_reset_graph)
-        self._upload(data.qpos, qpos_staging)
-        self._upload(data.qvel, qvel_staging)
-        self._warp.capture_launch(self._reset_scratch_forward_graph)
-
-    def _refresh_reset_scratch_cache(self, row_ids: np.ndarray) -> None:
-        """Publish scratch sensor rows while retaining complement host-cache rows."""
-        data = self._reset_scratch_data
-        storage = self._reset_scratch_sensor_storage
-        cache = self._reset_scratch_sensor_cache
-        assert data is not None and storage is not None and cache is not None
-        self._download(data.sensordata, storage)
-        self._synchronize()
-        self._sensor_cache[row_ids] = cache[: len(row_ids)]
 
     def _validate_rows(self, env_indices: np.ndarray) -> np.ndarray:
         raw = np.asarray(env_indices)
@@ -3180,7 +3246,19 @@ class MjwarpBackend(RenderProjection, SimBackend):
         return TensorLifecycleCapabilities(
             execution=TensorExecution.DEVICE_RESIDENT,
             state_views=True,
-            state_fields=frozenset({"qpos", "qvel", "ctrl", "sensordata", "time"}),
+            state_fields=frozenset(
+                {
+                    "qpos",
+                    "qvel",
+                    "ctrl",
+                    "sensordata",
+                    "time",
+                    "xpos",
+                    "xquat",
+                    "cvel",
+                    "subtree_com",
+                }
+            ),
             sensor_views=True,
             stepping=True,
             generalized_force_injection=True,
@@ -3203,6 +3281,8 @@ class MjwarpBackend(RenderProjection, SimBackend):
             mask_selected_reset=True,
             mask_selected_reset_full_refresh=True,
             external_graph_capture=True,
+            direct_kinematics_views=True,
+            explicit_view_publication=True,
         )
 
     @contextmanager
@@ -3252,7 +3332,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         stream = torch.cuda.current_stream(device) if torch_stream is None else torch_stream
         if not isinstance(stream, torch.cuda.Stream) or stream.device != device:
             raise ValueError(f"mjwarp capture stream must be a torch.cuda.Stream on {device}")
-        warp_stream = self._warp.stream_from_torch(stream)
+        warp_stream = warp_stream_from_torch(self._warp, stream)
         if not warp_stream.is_capturing:
             raise GraphCaptureError(
                 "mjwarp torch_graph_capture_scope must run inside an active Torch CUDA graph "
@@ -3399,21 +3479,30 @@ class MjwarpBackend(RenderProjection, SimBackend):
 
     def get_sensor_names(self) -> tuple[str, ...]:
         """Return every public named sensor in lexicographic order, matching MuJoCo."""
-        return tuple(sorted(self._sensor_slots))
+        names = set(self._sensor_slots)
+        names.update(getattr(self, "_tracked_sensor_virtual_slots", ()))
+        return tuple(sorted(names))
 
     def get_sensor_inventory(self) -> tuple[SensorDescriptor, ...]:
-        descriptors: list[SensorDescriptor] = []
-        for name, (_, width) in sorted(self._sensor_slots.items()):
+        by_name: dict[str, SensorDescriptor] = {}
+        for name, (_, width) in self._sensor_slots.items():
             sensor_id = self._sensor_id_by_name[name]
             sensor_type = self._mujoco.mjtSensor(int(self._cpu_model.sensor_type[sensor_id]))
-            descriptors.append(
-                SensorDescriptor(
+            by_name[name] = SensorDescriptor(
+                name=name,
+                width=width,
+                category=classify_mujoco_sensor(sensor_type.name),
+            )
+        for name, (_field, _slot, width, category) in getattr(
+            self, "_tracked_sensor_virtual_slots", {}
+        ).items():
+            if name not in by_name:
+                by_name[name] = SensorDescriptor(
                     name=name,
                     width=width,
-                    category=classify_mujoco_sensor(sensor_type.name),
+                    category=cast(Any, category),
                 )
-            )
-        return tuple(descriptors)
+        return tuple(by_name[name] for name in sorted(by_name))
 
     def get_tensor_runtime_diagnostics(self) -> dict[str, TensorRuntimeDiagnostic]:
         """Expose whether fixed-address MJWarp graph replay is active."""
@@ -3526,8 +3615,11 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 self._refresh_mocap_mirrors()
                 self._mocap_tensor_pending = False
             self._refresh_host_cache()
+            if self._tracked_body_names:
+                self._download_tracked_body_host_cache()
             self._ctrl_staging[:] = self._device_data.ctrl.numpy()
             self._host_cache_stale = False
+            self._kinematics_state_dirty = False
             self._tracked_body_host_dirty = False
             self._tracked_body_state_dirty = tracked_dirty and bool(complement.size)
             self._authored_sensor_state_dirty = authored_dirty and bool(complement.size)
@@ -3563,12 +3655,18 @@ class MjwarpBackend(RenderProjection, SimBackend):
             "ctrl": self._device_data.ctrl,
             "sensordata": self._device_data.sensordata,
             "time": self._device_data.time,
+            "xpos": self._device_data.xpos,
+            "xquat": self._device_data.xquat,
+            "cvel": self._device_data.cvel,
+            "subtree_com": self._device_data.subtree_com,
         }
         unknown = set(requested) - set(available)
         if unknown:
             raise KeyError(f"unknown mjwarp tensor state field(s): {sorted(unknown)}")
         if "sensordata" in requested:
             self._publish_tensor_state_derived_views()
+        elif set(requested) & {"xpos", "xquat", "cvel", "subtree_com"}:
+            self._publish_kinematics_views_only()
         result: dict[str, Any] = {}
         for name in requested:
             result[name] = self._stable_tensor_field_view(name)
@@ -3589,15 +3687,28 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 raise ValueError(
                     f"mjwarp sensor {name!r} must live on {reference.device}, requested {target}"
                 )
+        virtual = getattr(self, "_tracked_sensor_virtual_slots", {}).get(name)
+        if virtual is not None:
+            self._refresh_tracked_body_state_device_only()
+            view = self._sensor_torch_views.get(name)
+            if view is None:
+                field, slot, _width, _category = virtual
+                buffer = {
+                    "pos_w": self._tracked_pos_torch,
+                    "quat_w": self._tracked_quat_torch,
+                    "lin_vel_w": self._tracked_linvel_torch,
+                    "ang_vel_w": self._tracked_angvel_torch,
+                }[field]
+                assert buffer is not None
+                view = buffer[:, slot, :]
+                self._sensor_torch_views[name] = view
+            return view
         try:
             address, dimension = self._sensor_slots[name]
         except KeyError as exc:
-            available = ", ".join(sorted(self._sensor_slots))
+            available = ", ".join(self.get_sensor_names())
             raise ValueError(f"Sensor {name!r} not found; available: {available}") from exc
-        tracked_sensor = name in self._tracked_sensor_names
-        if tracked_sensor and self._tracked_body_state_dirty:
-            self._refresh_tracked_body_state_device_only()
-        if self._authored_sensor_state_dirty:
+        if self._authored_sensor_state_dirty and name in self._kinematic_sensor_names:
             self._refresh_dynamic_sensors_from_committed_state()
         if name in self._body_pair_sensor_plans:
             pair_view = self._bind_body_pair_contact_view(name)
@@ -3611,12 +3722,6 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 require_contiguous=False,
             )
             self._sensor_torch_views[name] = view
-        if device is not None:
-            target = torch.device(device)
-            if target.type != view.device.type or target.index not in (None, view.device.index):
-                raise ValueError(
-                    f"mjwarp sensor {name!r} must live on {view.device}, requested {target}"
-                )
         return view
 
     def _validate_body_pair_contact_device(self, device: Any | None) -> Any:
@@ -4156,12 +4261,12 @@ class MjwarpBackend(RenderProjection, SimBackend):
         body_names: Sequence[str] | None = None,
         device: Any | None = None,
     ) -> TrackedBodyStateViews:
-        """Return four ordered tracked-body blocks from one stable device read.
+        """Return four ordered tracked-body blocks from persistent device buffers.
 
-        The four injected sensor blocks are verified contiguous at bind time,
-        so all four fields are selected with a single advanced-index kernel
-        instead of one kernel per field; every kernel crossing from the Torch
-        caller stream to the physics stream costs a stream-order wait.
+        The full tracked set aliases the backend's fixed-address native
+        extraction buffers directly with zero copy. Subset or reordered
+        requests bind persistent fixed-address buffers kept fresh in place by
+        ``publish_tensor_views`` and refresh barriers.
         """
         import torch
 
@@ -4180,32 +4285,74 @@ class MjwarpBackend(RenderProjection, SimBackend):
                     f"mjwarp tracked-body views must live on {reference.device}, requested {target}"
                 )
         names = self._validate_tracked_body_names(body_names)
-        self._publish_tensor_state_derived_views()
-        sensors = self._stable_tensor_field_view("sensordata")
-        count = len(names)
-        declared_count = len(self._tracked_body_names or ())
-        block = sensors[:, self._tracked_first : self._tracked_stop]
-        if names == tuple(self._tracked_body_names or ()):
-            gathered = block
-            per_field = declared_count
-        else:
-            gathered = block[:, self._tracked_flat_columns(names)]
-            per_field = count
-        blocks: dict[str, Any] = {}
-        start = 0
-        for prefix, _offset, width, dim in self._tracked_field_layout:
-            size = per_field * dim
-            blocks[prefix] = gathered[:, start : start + size].reshape(
-                self._num_envs, per_field, dim
-            )
-            start += size
-        return TrackedBodyStateViews(
-            body_names=names,
-            pos_w=blocks["track_pos_w"],
-            quat_w=blocks["track_quat_w"],
-            lin_vel_w=blocks["track_linvel_w"],
-            ang_vel_w=blocks["track_angvel_w"],
+        self._publish_kinematics_views_only()
+        assert (
+            self._tracked_pos_torch is not None
+            and self._tracked_quat_torch is not None
+            and self._tracked_linvel_torch is not None
+            and self._tracked_angvel_torch is not None
         )
+        if names == tuple(self._tracked_body_names):
+            return TrackedBodyStateViews(
+                body_names=names,
+                pos_w=self._tracked_pos_torch,
+                quat_w=self._tracked_quat_torch,
+                lin_vel_w=self._tracked_linvel_torch,
+                ang_vel_w=self._tracked_angvel_torch,
+            )
+        cached = self._tracked_subset_buffers.get(names)
+        if cached is not None:
+            return cached[5]
+        positions = {name: index for index, name in enumerate(self._tracked_body_names)}
+        count = len(names)
+        warp = self._warp
+        wp_dev = self._device_data.qpos.device
+        col_ids_wp = warp.array(
+            np.asarray([positions[name] for name in names], dtype=np.int32),
+            dtype=int,
+            device=wp_dev,
+        )
+        dst_pos = warp.zeros((self._num_envs, count), dtype=warp.vec3, device=wp_dev)
+        dst_quat = warp.zeros((self._num_envs, count), dtype=warp.quat, device=wp_dev)
+        dst_lin = warp.zeros((self._num_envs, count), dtype=warp.vec3, device=wp_dev)
+        dst_ang = warp.zeros((self._num_envs, count), dtype=warp.vec3, device=wp_dev)
+        views = TrackedBodyStateViews(
+            body_names=names,
+            pos_w=self._torch_view(dst_pos),
+            quat_w=self._torch_view(dst_quat),
+            lin_vel_w=self._torch_view(dst_lin),
+            ang_vel_w=self._torch_view(dst_ang),
+        )
+        from .fast_kernels import launch_gather_tracked_subset
+
+        assert (
+            self._tracked_pos_device is not None
+            and self._tracked_quat_device is not None
+            and self._tracked_linvel_device is not None
+            and self._tracked_angvel_device is not None
+        )
+        launch_gather_tracked_subset(
+            col_ids_wp,
+            src_pos=self._tracked_pos_device,
+            src_quat=self._tracked_quat_device,
+            src_lin=self._tracked_linvel_device,
+            src_ang=self._tracked_angvel_device,
+            dst_pos=dst_pos,
+            dst_quat=dst_quat,
+            dst_lin=dst_lin,
+            dst_ang=dst_ang,
+            mask=None,
+            device=wp_dev,
+        )
+        self._tracked_subset_buffers[names] = (
+            col_ids_wp,
+            dst_pos,
+            dst_quat,
+            dst_lin,
+            dst_ang,
+            views,
+        )
+        return views
 
     def _validate_tracked_body_names(self, body_names: Sequence[str] | None) -> tuple[str, ...]:
         declared = self._tracked_body_names
@@ -4227,28 +4374,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
             )
         return names
 
-    def _tracked_flat_columns(self, names: tuple[str, ...]) -> Any:
-        """One flat column index covering all four fields in requested order.
-
-        Cached per requested-name tuple: the columns tensor is built once and
-        reused across the per-tick refreshes that request the same bodies.
-        """
-        cached = self._tracked_flat_column_cache.get(names)
-        if cached is not None:
-            return cached
-        import torch
-
-        positions = {name: index for index, name in enumerate(self._tracked_body_names or ())}
-        flat: list[int] = []
-        for _prefix, offset, _width, dim in self._tracked_field_layout:
-            for name in names:
-                base = offset + positions[name] * dim
-                flat.extend(range(base, base + dim))
-        value = torch.tensor(
-            flat, dtype=torch.int64, device=self._stable_tensor_field_view("qpos").device
-        )
-        self._tracked_flat_column_cache[names] = value
-        return value
+    def get_body_root_ids(self) -> np.ndarray:
+        """Return kinematic tree root body ID per body for link-velocity recovery."""
+        return np.asarray(self._cpu_model.body_rootid, dtype=np.int32).copy()
 
     def get_root_state_layout(self, root_body_name: str) -> RootStateLayout:
         if self._entity_layout is not None:
@@ -4357,6 +4485,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._execute_device_forward()
         self._refresh_mocap_mirrors()
         self._mocap_tensor_pending = False
+        self._kinematics_state_dirty = False
         self._tracked_body_state_dirty = False
         self._authored_sensor_state_dirty = False
 
@@ -4405,6 +4534,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._upload(self._device_data.mocap_pos, self._mocap_pos)
         self._upload(self._device_data.mocap_quat, self._mocap_quat)
         self._execute_device_forward()
+        self._kinematics_state_dirty = False
         self._tracked_body_state_dirty = False
         self._host_cache_stale = True
 
@@ -4708,7 +4838,6 @@ class MjwarpBackend(RenderProjection, SimBackend):
             self._dr_actuator_biasprm[rows, public_row] = (
                 defaults["actuator_biasprm"][assigned_rows, public_row] * scale32
             )
-        self._mark_reset_scratch_model_rows_nonuniform()
         self._upload(self._device_model.actuator_gainprm, self._dr_actuator_gainprm)
         self._upload(self._device_model.actuator_biasprm, self._dr_actuator_biasprm)
         self._synchronize()
@@ -5055,7 +5184,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
         t0 = time.perf_counter()
         self._refresh_host_cache()
         self._time_cache += np.float32(nsteps * self._sim_dt)
+        self._kinematics_state_dirty = True
         self._tracked_body_state_dirty = bool(self._tracked_body_names)
+        self._tracked_body_host_dirty = bool(self._tracked_body_names)
         self._authored_sensor_state_dirty = False
         self._body_pair_contacts_stale = True
         self._body_pair_contacts_allow_decode = True
@@ -5136,7 +5267,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
                     self._entity_faulted = True
                     raise
                 completed_steps += 1
+                self._kinematics_state_dirty = True
                 self._tracked_body_state_dirty = bool(self._tracked_body_names)
+                self._tracked_body_host_dirty = bool(self._tracked_body_names)
             self._launch_solver_capacity_check()
             self._note_solver_capacity_step()
             self._stage_solver_capacity_overflow()
@@ -5156,7 +5289,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
             t1 = time.perf_counter()
             self._refresh_host_cache()
             self._time_cache += np.float32(completed_steps * self._sim_dt)
+            self._kinematics_state_dirty = True
             self._tracked_body_state_dirty = bool(self._tracked_body_names)
+            self._tracked_body_host_dirty = bool(self._tracked_body_names)
             self._authored_sensor_state_dirty = False
             self._body_pair_contacts_stale = True
             self._body_pair_contacts_allow_decode = True
@@ -5294,6 +5429,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
     def _after_tensor_step_host(self, nsteps: int) -> None:
         """Host bookkeeping of one tensor step (re-applied after graph replay)."""
         self._time_cache += np.float32(nsteps * self._sim_dt)
+        self._kinematics_state_dirty = True
         self._tracked_body_state_dirty = bool(self._tracked_body_names)
         self._authored_sensor_state_dirty = False
         self._body_pair_contacts_stale = True
@@ -5458,9 +5594,12 @@ class MjwarpBackend(RenderProjection, SimBackend):
         # replays; keep the same top-of-reset ordering as the NumPy path.
         model_update_ms = 0.0
         with self._torch_execution_context(qpos_tensor.device):
+            prepared_dr = None
             if device_randomization is not None:
                 t0 = time.perf_counter()
-                self._apply_tensor_reset_randomization(rows, device_randomization, validation)
+                prepared_dr = self._prepare_device_reset_randomization(
+                    rows, device_randomization, validation
+                )
                 model_update_ms = (time.perf_counter() - t0) * 1000.0
             else:
                 self._validate_torch_fused(validation)
@@ -5482,7 +5621,25 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 self._state_torch_views["__reset_mask"] = mask
             mask.zero_()
             mask.index_fill_(0, rows, True)
+            from .fast_kernels import launch_masked_kinematics_refresh, reduce_any_mask
+
+            any_flag = getattr(self, "_any_reset_flag", None)
+            if any_flag is not None:
+                reduce_any_mask(
+                    self._reset_mask_device,
+                    any_flag,
+                    device=self._device_data.qpos.device,
+                )
             reset_ms = (time.perf_counter() - t0) * 1000.0
+
+            if prepared_dr is not None:
+                t0 = time.perf_counter()
+                self._commit_device_reset_randomization(
+                    rows,
+                    prepared_dr,
+                    reset_mask_device=self._reset_mask_device,
+                )
+                model_update_ms += (time.perf_counter() - t0) * 1000.0
 
             t0 = time.perf_counter()
             try:
@@ -5521,19 +5678,33 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 # rows even though they are public persistent control state.
                 self._restore_persistent_generalized_forces()
                 self._device_xfrc_pending = False
-                # Derived kinematics/sensor state is refreshed lazily by the first
-                # tensor sensor view or host-cache publication.  The task runtime
-                # always reads sensors immediately after selected reset, so an
-                # eager forward here would duplicate that work on the hot path.
-                # The bounded scratch replay reads model rows 0..n-1 for scratch
-                # worlds, so it is only valid while model rows stay uniform. Once
-                # any model field is committed, later pure-state resets must also
-                # use the lazy full-model refresh.
-                if not self._reset_scratch_model_rows_uniform or not (
-                    self._publish_selected_tensor_reset_sensors(rows)
+                if (
+                    not getattr(self, "_kinematics_state_dirty", True)
+                    and not self._tracked_body_state_dirty
+                    and getattr(self, "_masked_set_const", None) is not None
                 ):
+                    if (
+                        self._replay_backend_graphs
+                        and getattr(self, "_masked_kinematics_refresh_graph", None) is not None
+                    ):
+                        self._warp.capture_launch(self._masked_kinematics_refresh_graph)
+                    else:
+                        assert self._masked_set_const is not None
+                        launch_masked_kinematics_refresh(
+                            self._masked_set_const.sleep_model,
+                            self._device_data,
+                            self._reset_mask_device,
+                            ntree=int(self._device_model.ntree),
+                            device=self._device_data.qpos.device,
+                        )
+                        self._launch_tracked_body_extract(mask=self._reset_mask_device)
+                    self._refresh_tracked_subset_buffers()
+                else:
+                    self._kinematics_state_dirty = True
                     self._tracked_body_state_dirty = bool(self._tracked_body_names)
-                    self._authored_sensor_state_dirty = True
+                self._authored_sensor_state_dirty = bool(
+                    getattr(self, "_kinematic_sensor_names", ())
+                )
                 self._clear_dynamic_sensor_rows(rows)
                 self._mark_contact_record_rows_reset(rows)
                 self._freeze_contact_record_sensors()
@@ -5567,12 +5738,13 @@ class MjwarpBackend(RenderProjection, SimBackend):
     ) -> dict[str, Any]:
         """Commit full-width tensors selected by a backend-published bool mask.
 
-        The public full-width state payload stays fixed-shape. The backend owns
-        mask validation and reset-graph publication, so the caller never probes
-        private row compaction or CUDA graph state.
+        The public full-width state payload stays fixed-shape. On the hot path
+        one fused Warp kernel resets only masked worlds while preserving
+        persistent generalized forces and untouched contact records. Derived
+        constants (``MaskedSetConstRunner``) and masked kinematic refreshes run
+        only for reset worlds and are skipped entirely on GPU via
+        ``wp.capture_if`` when no world is marked for reset.
         """
-        import torch
-
         self._require_entity_healthy()
         self._reject_floating_root_servo_randomization_capture()
         if randomization is not None:
@@ -5604,106 +5776,62 @@ class MjwarpBackend(RenderProjection, SimBackend):
         qvel_tensor = self._validate_torch_operand(
             "qvel", qvel, shape=(self._num_envs, self._nv), check_finite=False
         )
-        validation: list[tuple[str, str, Any, Any]] = [
-            (
-                "reset_mask",
-                "bool",
-                mask_tensor,
-                self._torch_true_flag_value(mask_tensor.device),
-            ),
-            ("qpos", "finite", qpos_tensor, self._torch_value_flag("finite", qpos_tensor)),
-            ("qvel", "finite", qvel_tensor, self._torch_value_flag("finite", qvel_tensor)),
-        ]
 
         model_update_ms = 0.0
+        prepared_dr: dict[str, Any] | None = None
         with self._torch_execution_context(mask_tensor.device):
-            if randomization is not None:
-                t0 = time.perf_counter()
-                if randomization.geom_size is not None:
-                    if self._external_capture is not None:
-                        raise GraphCaptureError(
-                            "mjwarp geom_size mask reset randomization uses a host fallback "
-                            "and cannot be graph captured"
-                        )
-                    self._apply_masked_device_reset_host_fallback(mask_tensor, randomization)
-                    self._validate_torch_fused(validation)
-                else:
-                    self._apply_tensor_reset_randomization(
-                        None,
-                        randomization,
-                        validation,
-                        reset_mask=mask_tensor,
-                    )
-                model_update_ms = (time.perf_counter() - t0) * 1000.0
-            else:
-                self._validate_torch_fused(validation)
-            self._randomize_floating_root_servos_device(reset_mask=mask_tensor)
-
-            # Publish the caller's fixed-width mask directly into the stable graph
-            # carrier. This is the graph-safe replacement for zero + index_fill.
             mask_started = time.perf_counter()
-            graph_mask = self._state_torch_views.get("__reset_mask")
-            if graph_mask is None:
-                graph_mask = self._torch_view(self._reset_mask_device)
-                self._state_torch_views["__reset_mask"] = graph_mask
-            graph_mask.copy_(mask_tensor)
+            self._stage_reset_mask_and_any_flag(mask_tensor)
             reset_ms = (time.perf_counter() - mask_started) * 1000.0
+
+            t0 = time.perf_counter()
+            if randomization is not None and randomization.geom_size is not None:
+                if self._external_capture is not None:
+                    raise GraphCaptureError(
+                        "mjwarp geom_size mask reset randomization uses a host fallback "
+                        "and cannot be graph captured"
+                    )
+                self._apply_masked_device_reset_host_fallback(mask_tensor, randomization)
+                self._validate_and_prepare_masked_reset(
+                    mask_tensor=mask_tensor,
+                    qpos_tensor=qpos_tensor,
+                    qvel_tensor=qvel_tensor,
+                    randomization=None,
+                )
+            else:
+                prepared_dr = self._validate_and_prepare_masked_reset(
+                    mask_tensor=mask_tensor,
+                    qpos_tensor=qpos_tensor,
+                    qvel_tensor=qvel_tensor,
+                    randomization=randomization,
+                )
+            if randomization is not None:
+                model_update_ms = (time.perf_counter() - t0) * 1000.0
+
+            should_refresh_masked_kin = (
+                (not full_refresh)
+                and (not getattr(self, "_kinematics_state_dirty", True))
+                and (not self._tracked_body_state_dirty)
+                and (getattr(self, "_masked_set_const", None) is not None)
+            )
             forward_started = time.perf_counter()
             try:
-                if self._tensor_reset_defaults is None:
-                    defaults: dict[str, Any] = {}
-                    for name in ("ctrl", "act", "qacc_warmstart"):
-                        defaults[name] = torch.zeros_like(self._stable_tensor_field_view(name))
-                    if self._nmocap:
-                        # Match the host reset's canonical defaults explicitly rather
-                        # than relying on per-world model rows in native reset_data.
-                        for name, host_default in (
-                            ("mocap_pos", self._default_mocap_pos),
-                            ("mocap_quat", self._default_mocap_quat),
-                        ):
-                            field = self._stable_tensor_field_view(name)
-                            value = torch.as_tensor(
-                                host_default, dtype=field.dtype, device=field.device
-                            )
-                            defaults[name] = value.expand(field.shape).clone()
-                    self._tensor_reset_defaults = defaults
-                self._save_persistent_joint_force()
-                self._execute_device_reset()
-                stable_qpos = self._stable_tensor_field_view("qpos")
-                stable_qvel = self._stable_tensor_field_view("qvel")
-                stable_qpos.copy_(torch.where(mask_tensor[:, None], qpos_tensor, stable_qpos))
-                stable_qvel.copy_(torch.where(mask_tensor[:, None], qvel_tensor, stable_qvel))
-                self._stable_tensor_field_view("time").masked_fill_(mask_tensor, 0.0)
-                assert self._tensor_reset_defaults is not None
-                for name, values in self._tensor_reset_defaults.items():
-                    current = self._stable_tensor_field_view(name)
-                    selected = mask_tensor.reshape(-1, *([1] * (current.ndim - 1)))
-                    if name.startswith("mocap_"):
-                        current.copy_(torch.where(selected, values, current))
-                    else:
-                        current.masked_fill_(selected, 0)
-                self._restore_persistent_generalized_forces()
-
-                # The default publication keeps derived tracked-body state lazy while
-                # qpos/qvel/time remain authoritative. It must not materialize rows
-                # or use selected-row scratch graphs. Full refresh eagerly forwards
-                # the complete batch instead.
-                sensor_refresh_started = time.perf_counter()
-                if full_refresh:
-                    self._execute_device_forward()
-                self._clear_dynamic_sensor_rows(mask_tensor)
-                if not full_refresh:
-                    self._mark_contact_record_rows_reset(mask_tensor)
-                if self._body_pair_contact_views:
-                    self._clear_body_pair_contact_rows(mask_tensor, publish_host=False)
-                self._clear_contact_wrench_rows(mask_tensor)
+                sensor_refresh_ms = self._execute_masked_reset_ops(
+                    mask_tensor=mask_tensor,
+                    qpos_tensor=qpos_tensor,
+                    qvel_tensor=qvel_tensor,
+                    prepared_dr=prepared_dr,
+                    full_refresh=bool(full_refresh),
+                    refresh_masked_kin=should_refresh_masked_kin,
+                )
                 self._host_transition(
                     "set_state_tensor_mask",
-                    partial(self._after_mask_reset_host, bool(full_refresh)),
+                    partial(
+                        self._after_mask_reset_host,
+                        bool(full_refresh),
+                        should_refresh_masked_kin,
+                    ),
                 )
-                sensor_refresh_ms = (time.perf_counter() - sensor_refresh_started) * 1000.0
-                for view in self._physics_step_tensor_views:
-                    view._reset_mask(mask_tensor)
             except BaseException:
                 self._entity_faulted = True
                 raise
@@ -5718,18 +5846,614 @@ class MjwarpBackend(RenderProjection, SimBackend):
             },
         }
 
-    def _after_mask_reset_host(self, full_refresh: bool) -> None:
+    def _stage_reset_mask_and_any_flag(self, mask_tensor: Any) -> None:
+        """Copy caller bool mask into ``_reset_mask_device`` and reduce ``any_reset``."""
+        wp_dev = getattr(getattr(self._device_data, "qpos", None), "device", None)
+        if wp_dev is not None and bool(wp_dev.is_cuda) and hasattr(self._warp, "from_torch"):
+            from .fast_kernels import copy_mask_and_any_true
+
+            copy_mask_and_any_true(
+                self._warp.from_torch(mask_tensor),
+                self._reset_mask_device,
+                getattr(self, "_any_reset_flag", None),
+                device=wp_dev,
+            )
+            return
+        graph_mask = self._state_torch_views.get("__reset_mask")
+        if graph_mask is None:
+            graph_mask = self._torch_view(self._reset_mask_device)
+            self._state_torch_views["__reset_mask"] = graph_mask
+        graph_mask.copy_(mask_tensor)
+        any_flag = getattr(self, "_any_reset_flag", None)
+        if any_flag is not None and wp_dev is not None:
+            from .fast_kernels import reduce_any_mask
+
+            reduce_any_mask(self._reset_mask_device, any_flag, device=wp_dev)
+
+    def _validate_and_prepare_masked_reset(
+        self,
+        *,
+        mask_tensor: Any,
+        qpos_tensor: Any,
+        qvel_tensor: Any,
+        randomization: TensorResetRandomizationPayload | None,
+    ) -> dict[str, Any] | None:
+        """Validate masked-reset operands via zero-alloc Warp kernels and stage DR refs."""
+        wp_dev = getattr(getattr(self._device_data, "qpos", None), "device", None)
+        use_warp_validation = (
+            wp_dev is not None and bool(wp_dev.is_cuda) and hasattr(self._warp, "from_torch")
+        )
+        if not use_warp_validation:
+            validation: list[tuple[str, str, Any, Any]] = [
+                (
+                    "reset_mask",
+                    "bool",
+                    mask_tensor,
+                    self._torch_true_flag_value(mask_tensor.device),
+                ),
+                ("qpos", "finite", qpos_tensor, self._torch_value_flag("finite", qpos_tensor)),
+                ("qvel", "finite", qvel_tensor, self._torch_value_flag("finite", qvel_tensor)),
+            ]
+            if randomization is None:
+                self._validate_torch_fused(validation)
+                return None
+            return self._prepare_device_reset_randomization(
+                None, randomization, validation, reset_mask=mask_tensor
+            )
+
+        from .fast_kernels import (
+            launch_validate_actuator_mask,
+            launch_validate_base_delta,
+            launch_validate_qpos_qvel,
+            launch_validate_rule,
+        )
+
+        # Structural validation + zero-alloc staging of DR operands (no temp tensors).
+        staged: dict[str, Any] = {}
+        staged_base_deltas: dict[str, tuple[int, Any, Any]] = {}
+        kp = None
+        kd = None
+        kp_targets = None
+        kd_targets = None
+        kd_velocity_targets = None
+        kp_mask_sel = None
+        kd_mask_sel = None
+        kp_allowed = None
+        kd_allowed = None
+        field_checks: list[tuple[str, str, Any]] = []
+        base_delta_checks: list[tuple[str, str, Any, Any]] = []
+        mask_checks: list[tuple[str, Any, Any]] = []
+
+        if randomization is not None:
+            unsupported = self.get_dr_capabilities().get_unsupported_reset_terms(
+                randomization.requested_terms()
+            )
+            if unsupported:
+                raise NotImplementedError(
+                    f"mjwarp does not support reset terms: {sorted(unsupported)}"
+                )
+            num_rows = self._num_envs
+            ngeom = int(self._cpu_model.ngeom)
+            for name, tail, rule in (
+                ("body_mass", (self._nbody,), "non_negative"),
+                ("body_ipos", (self._nbody, 3), "finite"),
+                ("body_inertia", (self._nbody, 3), "non_negative"),
+                ("body_iquat", (self._nbody, 4), "unit_quat"),
+                ("geom_friction", (ngeom, 3), "non_negative"),
+                ("geom_solref", (ngeom, 2), "solref"),
+                ("geom_solimp", (ngeom, 5), "solimp"),
+                ("dof_armature", (self._nv,), "non_negative"),
+                ("dof_damping", (self._nv,), "non_negative"),
+                ("dof_frictionloss", (self._nv,), "non_negative"),
+                ("gravity", (3,), "finite"),
+            ):
+                value = getattr(randomization, name)
+                if value is None:
+                    continue
+                tensor = self._validate_torch_operand(
+                    name, value, shape=(num_rows, *tail), check_finite=False
+                )
+                staged[name] = tensor
+                field_checks.append((name, rule, tensor))
+
+            if randomization.kp is not None:
+                kp = self._validate_torch_operand(
+                    "kp", randomization.kp, shape=(num_rows, self._nu), check_finite=False
+                )
+                field_checks.append(("kp", "finite", kp))
+            if randomization.kd is not None:
+                kd = self._validate_torch_operand(
+                    "kd", randomization.kd, shape=(num_rows, self._nu), check_finite=False
+                )
+                field_checks.append(("kd", "finite", kd))
+
+            if kp is not None or kd is not None:
+                if kp is not None:
+                    act_device = kp.device
+                else:
+                    assert kd is not None
+                    act_device = kd.device
+                damping, position, velocity = self._reset_servo_actuator_masks_torch(act_device)
+                if kp is not None:
+                    if randomization.kp_mask is None:
+                        kp_targets = position
+                    else:
+                        kp_mask_sel = self._validate_torch_operand(
+                            "kp_mask",
+                            randomization.kp_mask,
+                            shape=(self._nu,),
+                            dtype_name="torch.bool",
+                            check_finite=False,
+                        )
+                        kp_allowed = position
+                        mask_checks.append(("kp_mask", kp_mask_sel, kp_allowed))
+                        kp_targets = kp_mask_sel & position
+                if kd is not None:
+                    if randomization.kd_mask is None:
+                        kd_targets = damping
+                    else:
+                        kd_mask_sel = self._validate_torch_operand(
+                            "kd_mask",
+                            randomization.kd_mask,
+                            shape=(self._nu,),
+                            dtype_name="torch.bool",
+                            check_finite=False,
+                        )
+                        kd_allowed = damping
+                        mask_checks.append(("kd_mask", kd_mask_sel, kd_allowed))
+                        kd_targets = kd_mask_sel & damping
+                    kd_velocity_targets = kd_targets & velocity
+
+            for delta_term, target_name, delta_tail in (
+                (RESET_TERM_BASE_MASS, "body_mass", ()),
+                (RESET_TERM_BASE_COM, "body_ipos", (3,)),
+            ):
+                delta = getattr(randomization, delta_term)
+                if delta is None:
+                    continue
+                base_id = self._require_dr_base_body(delta_term)
+                delta_tensor = self._validate_torch_operand(
+                    delta_term, delta, shape=(num_rows, *delta_tail), check_finite=False
+                )
+                baseline = self._dr_base_default_column_torch(
+                    target_name, base_id, delta_tensor.device
+                )
+                merged_rule = "non_negative" if target_name == "body_mass" else "finite"
+                base_delta_checks.append((delta_term, merged_rule, baseline, delta_tensor))
+                staged_base_deltas[target_name] = (base_id, baseline, delta_tensor)
+
+        # Launch zero-alloc Warp validators directly into persistent verdict flags
+        # (deferred mode) or a single tiny bool array (eager fail-closed mode).
+        dev = mask_tensor.device
+        if self._tensor_validation_deferred:
+            if mask_tensor.numel():
+                self._tensor_verdicts.ensure(
+                    "reset_mask:bool",
+                    device=dev,
+                    message="mjwarp tensor reset_mask is invalid",
+                )
+            launch_validate_qpos_qvel(
+                self._warp.from_torch(qpos_tensor.reshape(-1)),
+                self._warp.from_torch(qvel_tensor.reshape(-1)),
+                self._verdict_flag_wp("qpos", "finite", dev),
+                self._verdict_flag_wp("qvel", "finite", dev),
+                device=wp_dev,
+            )
+            for name, rule, tensor in field_checks:
+                launch_validate_rule(
+                    rule, tensor, self._verdict_flag_wp(name, rule, dev), device=wp_dev
+                )
+            for name, sel, allowed in mask_checks:
+                launch_validate_actuator_mask(
+                    self._warp.from_torch(sel),
+                    self._warp.from_torch(allowed),
+                    self._verdict_flag_wp(name, "actuator_targets", dev),
+                    device=wp_dev,
+                )
+            for delta_term, merged_rule, baseline, delta_tensor in base_delta_checks:
+                delta_flag = self._verdict_flag_wp(delta_term, "finite", dev)
+                merged_flag = (
+                    delta_flag
+                    if merged_rule == "finite"
+                    else self._verdict_flag_wp(delta_term, merged_rule, dev)
+                )
+                launch_validate_base_delta(
+                    self._reset_mask_device,
+                    baseline,
+                    delta_tensor,
+                    require_nonneg=(merged_rule == "non_negative"),
+                    delta_flag=delta_flag,
+                    merged_flag=merged_flag,
+                    device=wp_dev,
+                )
+        else:
+            import torch
+
+            # Eager fail-closed mode: 1 tiny flag vector, 1 D2H sync on the happy path.
+            eager_meta: list[tuple[str, str, Any]] = [
+                ("qpos", "finite", qpos_tensor),
+                ("qvel", "finite", qvel_tensor),
+            ]
+            for name, rule, tensor in field_checks:
+                eager_meta.append((name, rule, tensor))
+            for name, sel, _allowed in mask_checks:
+                eager_meta.append((name, "actuator_targets", sel))
+            delta_flag_indices: list[tuple[int, int]] = []
+            for delta_term, merged_rule, _baseline, delta_tensor in base_delta_checks:
+                d_idx = len(eager_meta)
+                eager_meta.append((delta_term, "finite", delta_tensor))
+                if merged_rule == "non_negative":
+                    m_idx = len(eager_meta)
+                    eager_meta.append((delta_term, merged_rule, delta_tensor))
+                else:
+                    m_idx = d_idx
+                delta_flag_indices.append((d_idx, m_idx))
+
+            flags = torch.ones((len(eager_meta),), dtype=torch.bool, device=dev)
+            launch_validate_qpos_qvel(
+                self._warp.from_torch(qpos_tensor.reshape(-1)),
+                self._warp.from_torch(qvel_tensor.reshape(-1)),
+                self._warp.from_torch(flags[0:1]),
+                self._warp.from_torch(flags[1:2]),
+                device=wp_dev,
+            )
+            cursor = 2
+            for _name, rule, tensor in field_checks:
+                launch_validate_rule(
+                    rule, tensor, self._warp.from_torch(flags[cursor : cursor + 1]), device=wp_dev
+                )
+                cursor += 1
+            for _name, sel, allowed in mask_checks:
+                launch_validate_actuator_mask(
+                    self._warp.from_torch(sel),
+                    self._warp.from_torch(allowed),
+                    self._warp.from_torch(flags[cursor : cursor + 1]),
+                    device=wp_dev,
+                )
+                cursor += 1
+            for (delta_term, merged_rule, baseline, delta_tensor), (d_idx, m_idx) in zip(
+                base_delta_checks, delta_flag_indices, strict=True
+            ):
+                launch_validate_base_delta(
+                    self._reset_mask_device,
+                    baseline,
+                    delta_tensor,
+                    require_nonneg=(merged_rule == "non_negative"),
+                    delta_flag=self._warp.from_torch(flags[d_idx : d_idx + 1]),
+                    merged_flag=self._warp.from_torch(flags[m_idx : m_idx + 1]),
+                    device=wp_dev,
+                )
+
+            if not bool(flags.all()):
+                results = flags.cpu().tolist()
+                for ok, (name, rule, value) in zip(results, eager_meta, strict=True):
+                    if ok:
+                        continue
+                    if (
+                        rule not in ("finite", "rows", "actuator_targets")
+                        and not bool(torch.isfinite(value).all())
+                    ):
+                        raise ValueError(f"mjwarp tensor {name} must contain finite values")
+                    raise ValueError(self._torch_rule_error(name, rule))
+                raise ValueError("mjwarp tensor validation failed")
+
+        if randomization is None:
+            return None
+        touched_fields = set(staged) | set(staged_base_deltas)
+        stale_mirrors = set(touched_fields)
+        if kp is not None or kd is not None:
+            stale_mirrors.update(("actuator_gainprm", "actuator_biasprm"))
+        refresh = (
+            2
+            if {"body_mass", "body_ipos", "body_iquat"} & touched_fields
+            else (1 if {"body_inertia", "dof_armature"} & touched_fields else 0)
+        )
+        return {
+            "staged": staged,
+            "staged_base_columns": {},
+            "staged_base_deltas": staged_base_deltas,
+            "kp": kp,
+            "kd": kd,
+            "kp_targets": kp_targets,
+            "kd_targets": kd_targets,
+            "kd_velocity_targets": kd_velocity_targets,
+            "refresh": refresh,
+            "stale_mirrors": frozenset(stale_mirrors),
+        }
+
+    def _commit_masked_dr_warp(
+        self,
+        prepared: dict[str, Any],
+        reset_mask_device: Any,
+    ) -> None:
+        """Pure zero-alloc Warp commit of masked DR fields + derived constants."""
+        from .fast_kernels import (
+            launch_commit_masked_base_delta,
+            launch_commit_masked_kp_kd,
+            launch_copy_masked_rows_2d,
+        )
+
+        device = self._device_data.qpos.device
+        nworld = self._num_envs
+        staged: dict[str, Any] = prepared["staged"]
+        staged_base_deltas: dict[str, tuple[int, Any, Any]] = prepared.get(
+            "staged_base_deltas", {}
+        )
+        kp = prepared["kp"]
+        kd = prepared["kd"]
+
+        for name, values in staged.items():
+            target = self._model_torch_view(name)
+            launch_copy_masked_rows_2d(
+                reset_mask_device,
+                self._warp.from_torch(values.reshape(nworld, -1)),
+                self._warp.from_torch(target.reshape(nworld, -1)),
+                device=device,
+            )
+
+        for name, (base_id, baseline, delta_tensor) in staged_base_deltas.items():
+            launch_commit_masked_base_delta(
+                reset_mask_device,
+                base_id,
+                baseline,
+                delta_tensor,
+                self._model_torch_view(name),
+                device=device,
+            )
+
+        if kp is not None or kd is not None:
+            launch_commit_masked_kp_kd(
+                reset_mask_device,
+                kp=kp,
+                kd=kd,
+                kp_targets=prepared["kp_targets"],
+                kd_targets=prepared["kd_targets"],
+                kd_velocity_targets=prepared["kd_velocity_targets"],
+                gainprm=self._model_torch_view("actuator_gainprm"),
+                biasprm=self._model_torch_view("actuator_biasprm"),
+                device=device,
+            )
+
+        refresh: int = prepared["refresh"]
+        if refresh > 0:
+            self._refresh_derived_constants(
+                refresh, restore=False, reset_mask_device=reset_mask_device
+            )
+
+    def _execute_masked_reset_ops(
+        self,
+        *,
+        mask_tensor: Any,
+        qpos_tensor: Any,
+        qvel_tensor: Any,
+        prepared_dr: dict[str, Any] | None,
+        full_refresh: bool,
+        refresh_masked_kin: bool,
+    ) -> float:
+        """Run masked DR, world reset, and kinematics refresh (pure Warp under capture_if)."""
+        device = self._device_data.qpos.device
+        use_fast_warp = (
+            hasattr(self._device_model, "eq_active0")
+            and bool(device.is_cuda)
+            and hasattr(self._warp, "from_torch")
+        )
+        dr_refresh = 0 if prepared_dr is None else int(prepared_dr["refresh"])
+        runner = getattr(self, "_masked_set_const", None)
+        dr_masked_ok = (dr_refresh == 0) or (
+            runner is not None and runner.can_run_masked(dr_refresh)
+        )
+        can_capture_if = (
+            self._external_capture is not None
+            and not full_refresh
+            and use_fast_warp
+            and self._any_reset_flag is not None
+            and hasattr(self._warp, "capture_if")
+            and dr_masked_ok
+            and not self._floating_root_servos
+        )
+
+        qpos_wp = self._warp.from_torch(qpos_tensor) if use_fast_warp else None
+        qvel_wp = self._warp.from_torch(qvel_tensor) if use_fast_warp else None
+        sensor_refresh_ms = 0.0
+
+        if prepared_dr is not None:
+            stale_mirrors = prepared_dr.get("stale_mirrors")
+            if stale_mirrors:
+                self._host_transition(
+                    "reset_randomization.mirrors",
+                    partial(self._dr_mirror_stale.update, stale_mirrors),
+                )
+
+        def _masked_body_pure_warp() -> None:
+            nonlocal sensor_refresh_ms
+            from .fast_kernels import (
+                launch_clear_body_pair_contact_batch_masked,
+                launch_clear_body_pair_contact_view_masked,
+                launch_clear_bool_where_mask,
+                launch_clear_contact_wrench_masked,
+                launch_clear_dynamic_sensors_masked,
+                launch_masked_kinematics_refresh,
+                launch_masked_reset,
+                launch_zero_masked_rows_2d,
+            )
+
+            mask_wp = self._reset_mask_device
+            if prepared_dr is not None:
+                self._commit_masked_dr_warp(prepared_dr, mask_wp)
+            assert qpos_wp is not None and qvel_wp is not None
+            launch_masked_reset(
+                self._device_model,
+                self._device_data,
+                mask_wp,
+                qpos_wp,
+                qvel_wp,
+                default_mocap_pos=self._default_mocap_pos_device,
+                default_mocap_quat=self._default_mocap_quat_device,
+                device=device,
+            )
+            if not full_refresh:
+                if self._dynamic_sensor_column_mask_wp is not None:
+                    launch_clear_dynamic_sensors_masked(
+                        mask_wp,
+                        self._dynamic_sensor_column_mask_wp,
+                        self._device_data.sensordata,
+                        device=device,
+                    )
+                if self._contact_record_guard is not None:
+                    launch_clear_bool_where_mask(
+                        mask_wp,
+                        self._warp.from_torch(self._contact_record_guard.preserved),
+                        device=device,
+                    )
+            if self._body_pair_contact_views:
+                for view in self._body_pair_contact_views.values():
+                    if bool(view.active.is_contiguous()):
+                        launch_clear_body_pair_contact_view_masked(mask_wp, view, device=device)
+                for batch in self._body_pair_contact_batches.values():
+                    launch_clear_body_pair_contact_batch_masked(mask_wp, batch, device=device)
+            if self._contact_wrench_views is not None:
+                assert (
+                    self._contact_wrench_wrench is not None
+                    and self._contact_wrench_count is not None
+                    and self._contact_wrench_position is not None
+                )
+                launch_clear_contact_wrench_masked(
+                    mask_wp,
+                    self._contact_wrench_wrench,
+                    self._contact_wrench_count,
+                    self._contact_wrench_position,
+                    device=device,
+                )
+            for step_view in self._physics_step_tensor_views:
+                n = self._num_envs
+                launch_zero_masked_rows_2d(
+                    mask_wp, self._warp.from_torch(step_view._acc_tensor), device=device
+                )
+                launch_zero_masked_rows_2d(
+                    mask_wp,
+                    self._warp.from_torch(step_view._history_tensor.reshape(n, -1)),
+                    device=device,
+                )
+                launch_zero_masked_rows_2d(
+                    mask_wp, self._warp.from_torch(step_view._before_tensor), device=device
+                )
+            if full_refresh:
+                t_sens = time.perf_counter()
+                self._execute_device_forward()
+                if self._dynamic_sensor_column_mask_wp is not None:
+                    launch_clear_dynamic_sensors_masked(
+                        mask_wp,
+                        self._dynamic_sensor_column_mask_wp,
+                        self._device_data.sensordata,
+                        device=device,
+                    )
+                sensor_refresh_ms = (time.perf_counter() - t_sens) * 1000.0
+            elif refresh_masked_kin:
+                if (
+                    self._replay_backend_graphs
+                    and self._masked_kinematics_refresh_graph is not None
+                ):
+                    self._warp.capture_launch(self._masked_kinematics_refresh_graph)
+                else:
+                    assert self._masked_set_const is not None
+                    launch_masked_kinematics_refresh(
+                        self._masked_set_const.sleep_model,
+                        self._device_data,
+                        mask_wp,
+                        ntree=int(self._device_model.ntree),
+                        device=device,
+                    )
+                    self._launch_tracked_body_extract(mask=mask_wp)
+                self._refresh_tracked_subset_buffers(mask_device=mask_wp)
+
+        def _masked_body_fallback() -> None:
+            nonlocal sensor_refresh_ms
+            import torch
+
+            if prepared_dr is not None:
+                self._commit_device_reset_randomization(
+                    None,
+                    prepared_dr,
+                    reset_mask=mask_tensor,
+                    reset_mask_device=self._reset_mask_device,
+                )
+            self._randomize_floating_root_servos_device(reset_mask=mask_tensor)
+            self._save_persistent_joint_force()
+            self._execute_device_reset()
+            stable_qpos = self._stable_tensor_field_view("qpos")
+            stable_qvel = self._stable_tensor_field_view("qvel")
+            torch.where(mask_tensor[:, None], qpos_tensor, stable_qpos, out=stable_qpos)
+            torch.where(mask_tensor[:, None], qvel_tensor, stable_qvel, out=stable_qvel)
+            self._stable_tensor_field_view("time").masked_fill_(mask_tensor, 0.0)
+            self._restore_persistent_generalized_forces()
+            if not full_refresh:
+                self._clear_dynamic_sensor_rows(mask_tensor)
+                self._mark_contact_record_rows_reset(mask_tensor)
+            if self._body_pair_contact_views:
+                self._clear_body_pair_contact_rows(mask_tensor, publish_host=False)
+            self._clear_contact_wrench_rows(mask_tensor)
+            for view in self._physics_step_tensor_views:
+                view._reset_mask(mask_tensor)
+            if full_refresh:
+                t_sens = time.perf_counter()
+                self._execute_device_forward()
+                self._clear_dynamic_sensor_rows(mask_tensor)
+                sensor_refresh_ms = (time.perf_counter() - t_sens) * 1000.0
+            elif refresh_masked_kin:
+                from .fast_kernels import launch_masked_kinematics_refresh
+
+                assert self._masked_set_const is not None
+                launch_masked_kinematics_refresh(
+                    self._masked_set_const.sleep_model,
+                    self._device_data,
+                    self._reset_mask_device,
+                    ntree=int(self._device_model.ntree),
+                    device=device,
+                )
+                self._launch_tracked_body_extract(mask=self._reset_mask_device)
+                self._refresh_tracked_subset_buffers(mask_device=self._reset_mask_device)
+
+        if can_capture_if:
+            self._warp.capture_if(self._any_reset_flag, on_true=_masked_body_pure_warp)
+        elif use_fast_warp:
+            if self._floating_root_servos:
+                self._randomize_floating_root_servos_device(reset_mask=mask_tensor)
+            _masked_body_pure_warp()
+        else:
+            _masked_body_fallback()
+        return sensor_refresh_ms
+
+    def _after_mask_reset_host(
+        self, full_refresh: bool, refreshed_masked_kin: bool = False
+    ) -> None:
         """Host bookkeeping of one mask reset (re-applied after graph replay)."""
         self._device_xfrc_pending = False
-        self._tracked_body_state_dirty = not full_refresh and bool(self._tracked_body_names)
-        self._authored_sensor_state_dirty = not full_refresh
+        self._host_cache_stale = True
+        if full_refresh:
+            self._kinematics_state_dirty = False
+            self._tracked_body_state_dirty = False
+            self._authored_sensor_state_dirty = False
+            self._contact_record_frozen = False
+        elif refreshed_masked_kin:
+            # Masked kinematics and tracked-body views were refreshed for reset
+            # worlds; preserve untouched worlds' kinematics cleanliness. Authored
+            # pos/vel sensors (if any exist) refresh lazily outside capture_if.
+            if not self._kinematics_state_dirty:
+                self._tracked_body_state_dirty = False
+            else:
+                self._tracked_body_state_dirty = bool(self._tracked_body_names)
+            self._authored_sensor_state_dirty = bool(self._kinematic_sensor_names)
+            self._freeze_contact_record_sensors()
+        else:
+            self._kinematics_state_dirty = True
+            self._tracked_body_state_dirty = bool(self._tracked_body_names)
+            self._authored_sensor_state_dirty = bool(self._kinematic_sensor_names)
+            self._freeze_contact_record_sensors()
         if self._body_pair_contact_views:
             self._body_pair_contacts_stale = False
             self._body_pair_contacts_allow_decode = False
-        if full_refresh:
-            self._contact_record_frozen = False
-        else:
-            self._freeze_contact_record_sensors()
+        if self._contact_wrench_views is not None:
+            self._contact_wrench_allow_decode = False
 
     def get_reset_term_default(self, term: str) -> np.ndarray:
         """Return canonical or fixed-variant authoritative reset defaults."""
@@ -5968,32 +6692,14 @@ class MjwarpBackend(RenderProjection, SimBackend):
             cache[key] = column
         return column
 
-    def _apply_tensor_reset_randomization(
+    def _prepare_device_reset_randomization(
         self,
         rows: Any | None,
         payload: TensorResetRandomizationPayload,
         validation: list[tuple[str, str, Any, Any]] | None = None,
         reset_mask: Any | None = None,
-    ) -> None:
-        """Scatter device-resident final values into per-world Model rows.
-
-        Values already live on the declared Torch device, so this path performs
-        no host round-trips; host ``_dr_*`` mirrors are marked stale and
-        refreshed lazily by the next host reader.  The device-scatterable set
-        is ``gravity``, ``body_mass``, ``body_ipos``, ``body_inertia``,
-        ``body_iquat``, ``geom_friction``, ``geom_solref``, ``geom_solimp``,
-        ``dof_armature``, ``dof_damping``, ``dof_frictionloss`` and the
-        actuator ``kp``/``kd`` gains, plus the delta terms
-        ``base_mass_delta``/``base_com_offset`` whose merge with the immutable
-        per-env default column runs in Torch here, with value rules ported
-        from the host ``_validate_extended_randomization`` /
-        ``_prepare_reset_randomization`` checks. Payloads containing
-        ``geom_size`` use the backend-private host fallback before reaching
-        this scatter path. Field validation shares one fused device-side reduction (one D2H
-        sync) with the reset entry operands passed in ``validation``; a failed
-        aggregate re-checks each operand on the cold path so the error still
-        names its field.
-        """
+    ) -> dict[str, Any]:
+        """Validate a device reset-randomization payload without mutating model fields."""
         import torch
 
         unsupported = self.get_dr_capabilities().get_unsupported_reset_terms(
@@ -6005,10 +6711,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
         ngeom = int(self._cpu_model.ngeom)
         checks: list[tuple[str, str, Any, Any]] = list(validation) if validation else []
         staged: dict[str, Any] = {}
+        staged_base_columns: dict[str, tuple[int, Any]] = {}
         for name, tail, rule in (
             ("body_mass", (self._nbody,), "non_negative"),
-            # body_ipos is a COM offset, not a magnitude, so it stays
-            # finite-only, matching the host path's validated set.
             ("body_ipos", (self._nbody, 3), "finite"),
             ("body_inertia", (self._nbody, 3), "non_negative"),
             ("body_iquat", (self._nbody, 4), "unit_quat"),
@@ -6088,10 +6793,9 @@ class MjwarpBackend(RenderProjection, SimBackend):
                     kd_targets = selection & damping
                 kd_velocity_targets = kd_targets & velocity
 
-        # Delta terms merge with the immutable per-env default column in Torch
-        # (``final = baseline + delta``), mirroring the host path's rule that
-        # only the base component falls back to defaults while every other
-        # body keeps its current (possibly already randomized) rows.
+        # Delta terms merge with the immutable per-env default base column.
+        # When the full body table is not also supplied, stage only the base
+        # column instead of cloning all bodies.
         for delta_term, target_name, delta_tail in (
             (RESET_TERM_BASE_MASS, "body_mass", ()),
             (RESET_TERM_BASE_COM, "body_ipos", (3,)),
@@ -6113,17 +6817,18 @@ class MjwarpBackend(RenderProjection, SimBackend):
             )
             baseline = self._dr_base_default_column_torch(target_name, base_id, delta_tensor.device)
             staged_table = staged.get(target_name)
-            if staged_table is None:
-                view = self._model_torch_view(target_name)
-                staged_table = view.clone() if rows is None else view.index_select(0, rows)
-            staged_table = staged_table.clone()
             if rows is None:
                 merged_column = baseline + delta_tensor
                 if reset_mask is not None:
+                    existing_col = (
+                        self._model_torch_view(target_name)[:, base_id]
+                        if staged_table is None
+                        else staged_table[:, base_id]
+                    )
                     merged_column = torch.where(
                         _expand_reset_mask(reset_mask, merged_column.ndim),
                         merged_column,
-                        staged_table[:, base_id],
+                        existing_col,
                     )
             else:
                 merged_column = baseline.index_select(0, rows) + delta_tensor
@@ -6136,25 +6841,82 @@ class MjwarpBackend(RenderProjection, SimBackend):
                     self._torch_value_flag(merged_rule, merged_column),
                 )
             )
-            staged_table[:, base_id] = merged_column
-            staged[target_name] = staged_table
+            if staged_table is not None:
+                updated = staged_table.clone()
+                updated[:, base_id] = merged_column
+                staged[target_name] = updated
+            else:
+                staged_base_columns[target_name] = (base_id, merged_column)
 
         # Fail closed on any invalid field before the first device mutation.
         self._validate_torch_fused(checks)
-        stale_mirrors: set[str] = set()
+        touched_fields = set(staged) | set(staged_base_columns)
+        refresh = (
+            2
+            if {"body_mass", "body_ipos", "body_iquat"} & touched_fields
+            else (1 if {"body_inertia", "dof_armature"} & touched_fields else 0)
+        )
+        return {
+            "staged": staged,
+            "staged_base_columns": staged_base_columns,
+            "kp": kp,
+            "kd": kd,
+            "kp_targets": kp_targets,
+            "kd_targets": kd_targets,
+            "kd_velocity_targets": kd_velocity_targets,
+            "refresh": refresh,
+        }
 
+    def _commit_device_reset_randomization(
+        self,
+        rows: Any | None,
+        prepared: dict[str, Any],
+        *,
+        reset_mask: Any | None = None,
+        reset_mask_device: Any | None = None,
+    ) -> None:
+        """Scatter validated device DR fields in-place and refresh masked derived constants."""
+        import torch
+
+        staged: dict[str, Any] = prepared["staged"]
+        staged_base_columns: dict[str, tuple[int, Any]] = prepared["staged_base_columns"]
+        kp = prepared["kp"]
+        kd = prepared["kd"]
+        kp_targets = prepared["kp_targets"]
+        kd_targets = prepared["kd_targets"]
+        kd_velocity_targets = prepared["kd_velocity_targets"]
+        refresh: int = prepared["refresh"]
+
+        stale_mirrors: set[str] = set()
         for name, values in staged.items():
+            target = self._model_torch_view(name)
             if rows is None:
-                target = self._model_torch_view(name)
                 if reset_mask is not None:
-                    target.copy_(
-                        torch.where(_expand_reset_mask(reset_mask, values.ndim), values, target)
+                    torch.where(
+                        _expand_reset_mask(reset_mask, values.ndim), values, target, out=target
                     )
                 else:
                     target.copy_(values)
             else:
-                self._model_torch_view(name).index_copy_(0, rows, values)
+                target.index_copy_(0, rows, values)
             stale_mirrors.add(name)
+
+        for name, (base_id, merged_column) in staged_base_columns.items():
+            col_view = self._model_torch_view(name)[:, base_id]
+            if rows is None:
+                if reset_mask is not None:
+                    torch.where(
+                        _expand_reset_mask(reset_mask, merged_column.ndim),
+                        merged_column,
+                        col_view,
+                        out=col_view,
+                    )
+                else:
+                    col_view.copy_(merged_column)
+            else:
+                col_view.index_copy_(0, rows, merged_column)
+            stale_mirrors.add(name)
+
         if kp is not None or kd is not None:
             gainprm = self._model_torch_view("actuator_gainprm")
             biasprm = self._model_torch_view("actuator_biasprm")
@@ -6165,8 +6927,8 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 targets = kp_targets.unsqueeze(0)
                 if reset_mask is not None:
                     targets = targets & reset_mask.unsqueeze(1)
-                gain[:, :, 0] = torch.where(targets, kp, gain[:, :, 0])
-                bias[:, :, 1] = torch.where(targets, -kp, bias[:, :, 1])
+                torch.where(targets, kp, gain[:, :, 0], out=gain[:, :, 0])
+                torch.where(targets, -kp, bias[:, :, 1], out=bias[:, :, 1])
             if kd is not None:
                 assert kd_targets is not None and kd_velocity_targets is not None
                 targets = kd_targets.unsqueeze(0)
@@ -6174,50 +6936,22 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 if reset_mask is not None:
                     targets = targets & reset_mask.unsqueeze(1)
                     velocity_targets = velocity_targets & reset_mask.unsqueeze(1)
-                gain[:, :, 0] = torch.where(velocity_targets, kd, gain[:, :, 0])
-                bias[:, :, 2] = torch.where(targets, -kd, bias[:, :, 2])
-            if rows is None:
-                gainprm.copy_(gain)
-                biasprm.copy_(bias)
-            else:
+                torch.where(velocity_targets, kd, gain[:, :, 0], out=gain[:, :, 0])
+                torch.where(targets, -kd, bias[:, :, 2], out=bias[:, :, 2])
+            if rows is not None:
                 gainprm.index_copy_(0, rows, gain)
                 biasprm.index_copy_(0, rows, bias)
             stale_mirrors.update(("actuator_gainprm", "actuator_biasprm"))
-        self._host_transition(
-            "reset_randomization.model_rows",
-            self._mark_reset_scratch_model_rows_nonuniform,
-        )
-        # The caller's execution context orders these Torch writes ahead of
-        # the Warp derived-constant refresh and reset replay.
+
         self._host_transition(
             "reset_randomization.mirrors",
             partial(self._dr_mirror_stale.update, frozenset(stale_mirrors)),
         )
-        # Refresh levels mirror the host ModelUpdates contract: 2 for
-        # mass/COM/inertial-orientation rows (every set_const group), 1 for
-        # inertia or armature rows (the qpos0-dependent groups only), 0
-        # otherwise.
-        refresh = (
-            2
-            if {"body_mass", "body_ipos", "body_iquat"} & staged.keys()
-            else (1 if {"body_inertia", "dof_armature"} & staged.keys() else 0)
-        )
         if refresh == 0:
             return
-        # restore=False skips the nine full-model smooth passes that rebuild
-        # Data derived state (xpos, crb, factorized M, actuator_moment, ...)
-        # at the current qpos.  set_const always restores d.qpos itself
-        # afterwards; only derived fields transiently hold qpos0-computed
-        # values.  No consumer can observe them: every post-reset read goes
-        # through _refresh_tracked_body_state_device_only (full-width
-        # kinematics/com_pos/com_vel/sensors) or the next step's forward, and
-        # both recompute those fields for every world from qpos/qvel and the
-        # live model — for reset and non-reset rows alike.  Row-scoped
-        # derived-constant refresh is not available either: mujoco_warp
-        # 4.2.0's set_const accepts no world mask and launches every kernel
-        # with dim=(d.nworld, ...), so full-model recompute is the narrowest
-        # correct option upstream exposes.
-        self._refresh_derived_constants(refresh, restore=False)
+        self._refresh_derived_constants(
+            refresh, restore=False, reset_mask_device=reset_mask_device
+        )
 
     def _apply_device_reset_host_fallback(
         self,
@@ -6680,6 +7414,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 values = tensor_math.quat_apply_inverse(quat, values)
             qvel[:, columns] += values
             self._execute_device_forward()
+        self._kinematics_state_dirty = False
         self._tracked_body_state_dirty = False
         self._host_cache_stale = True
 
@@ -6758,6 +7493,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             deltas, device=qvel_view.device
         )
         self._execute_device_forward()
+        self._kinematics_state_dirty = False
         self._tracked_body_state_dirty = False
         self._host_cache_stale = True
 
@@ -6817,6 +7553,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             local_delta, dtype=torch.float32, device=qvel.device
         )
         self._execute_device_forward()
+        self._kinematics_state_dirty = False
         self._tracked_body_state_dirty = False
         self._host_cache_stale = True
 
@@ -7092,23 +7829,58 @@ class MjwarpBackend(RenderProjection, SimBackend):
 
     def _host_read_sensor(self, name: str) -> np.ndarray:
         self._require_entity_healthy()
+        virtual = getattr(self, "_tracked_sensor_virtual_slots", {}).get(name)
+        if virtual is not None:
+            self._sync_tracked_body_state()
+            field, slot, _width, _category = virtual
+            buffer = {
+                "pos_w": self._tracked_pos_w_all,
+                "quat_w": self._tracked_quat_w_all,
+                "lin_vel_w": self._tracked_linvel_w_all,
+                "ang_vel_w": self._tracked_angvel_w_all,
+            }[field]
+            return buffer[:, slot, :]
         self._sync_host_cache()
         try:
             address, dimension = self._sensor_slots[name]
         except KeyError as exc:
-            available = ", ".join(sorted(self._sensor_slots))
+            available = ", ".join(self.get_sensor_names())
             raise ValueError(f"Sensor {name!r} not found; available: {available}") from exc
         return self._sensor_cache[:, address : address + dimension]
 
     def _bind_sensor_data_reader(self, names: tuple[str, ...]) -> Callable[[], np.ndarray]:
         """Capture numeric host-cache slots for a zero-metadata hot-path view."""
-        slots = tuple(self._sensor_slots[name] for name in names)
+        virtual_slots = getattr(self, "_tracked_sensor_virtual_slots", {})
+        specs: list[tuple[str, Any]] = []
+        has_virtual = False
+        has_authored = False
+        for name in names:
+            virtual = virtual_slots.get(name)
+            if virtual is not None:
+                field, slot, _width, _category = virtual
+                specs.append(("virtual", (field, slot)))
+                has_virtual = True
+            else:
+                specs.append(("authored", self._sensor_slots[name]))
+                has_authored = True
 
         def read() -> np.ndarray:
             self._require_entity_healthy()
-            self._sync_host_cache()
+            if has_virtual:
+                self._sync_tracked_body_state()
+            elif has_authored:
+                self._sync_host_cache()
+            host_tables = {
+                "pos_w": self._tracked_pos_w_all,
+                "quat_w": self._tracked_quat_w_all,
+                "lin_vel_w": self._tracked_linvel_w_all,
+                "ang_vel_w": self._tracked_angvel_w_all,
+            }
             values = [
-                self._sensor_cache[:, address : address + dimension] for address, dimension in slots
+                host_tables[payload[0]][:, payload[1], :]
+                if kind == "virtual"
+                else self._sensor_cache[:, payload[0] : payload[0] + payload[1]]
+                for kind, payload in specs
             ]
             return np.concatenate(values, axis=1)
 

@@ -851,6 +851,7 @@ class MotrixHostBridgeTransferPlan(HostBridgeTransferPlan):
         self._last_reset_qpos_host: np.ndarray | None = None
         self._last_reset_qvel_host: np.ndarray | None = None
         self._closed = False
+        self._cached_views: dict[str, Any] = self._build_views()
         self._validate_layout()
         # Selected reads publish only reset rows into the full-width packet.
         # Initialize every destination row from authoritative CPU state on this
@@ -923,24 +924,28 @@ class MotrixHostBridgeTransferPlan(HostBridgeTransferPlan):
     def _body_namespace(self) -> tuple[str, ...]:
         return self._backend._pose_body_names()
 
-    def _read_packet_body_poses(self, rows: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+    def _read_packet_body_poses(self, rows: np.ndarray | None) -> tuple[np.ndarray, ...]:
         if self._body_block is None:
             raise RuntimeError("MotrixSim packed tensor I/O plan did not request body poses")
+        needs_vel = bool({"lin_vel_w", "ang_vel_w"} & set(self._body_block.body_fields))
         if not self._packet_body_ids.size:
             # Every requested body is a constant row; the native read is empty.
             count = self._backend.num_envs if rows is None else int(np.asarray(rows).shape[0])
-            return np.empty((count, 0, 3), dtype=np.float32), np.empty(
-                (count, 0, 4), dtype=np.float32
-            )
+            empty_pos = np.empty((count, 0, 3), dtype=np.float32)
+            empty_quat = np.empty((count, 0, 4), dtype=np.float32)
+            if needs_vel:
+                return empty_pos, empty_quat, empty_pos.copy(), empty_pos.copy()
+            return empty_pos, empty_quat
         if rows is None:
-            return self._backend._host_get_body_state_w(self._packet_body_ids)[:2]
+            state = self._backend._host_get_body_state_w(self._packet_body_ids)
+            return state if needs_vel else state[:2]
         body_count = len(self._body_block.body_names)
         count = int(np.asarray(rows).shape[0])
         positions = np.empty((count, body_count, 3), dtype=np.float32)
         quaternions = np.empty((count, body_count, 4), dtype=np.float32)
+        velocities = np.empty_like(positions)
+        angular_velocities = np.empty_like(positions)
         if count:
-            velocities = np.empty_like(positions)
-            angular_velocities = np.empty_like(positions)
             self._backend.copy_body_state_w_rows(
                 np.asarray(rows, dtype=np.intp),
                 self._packet_body_ids,
@@ -949,6 +954,8 @@ class MotrixHostBridgeTransferPlan(HostBridgeTransferPlan):
                 velocities,
                 angular_velocities,
             )
+        if needs_vel:
+            return positions, quaternions, velocities, angular_velocities
         return positions, quaternions
 
     def _record(
@@ -999,7 +1006,7 @@ class MotrixHostBridgeTransferPlan(HostBridgeTransferPlan):
             )
         return packet
 
-    def _views(self) -> dict[str, Any]:
+    def _build_views(self) -> dict[str, Any]:
         packet = self._buffers().device_packet
         views: dict[str, Any] = {}
         names = (*self._spec.state_fields, *self._spec.sensor_names)
@@ -1019,6 +1026,9 @@ class MotrixHostBridgeTransferPlan(HostBridgeTransferPlan):
                 raise RuntimeError(f"MotrixSim packed tensor view {name!r} has no compiled width")
             views[name] = packet[:, start : start + width]
         return views
+
+    def _views(self) -> dict[str, Any]:
+        return dict(self._cached_views)
 
     def get_body_pose_views(self) -> HostBodyPoseViews:
         self._require_open()
@@ -1167,14 +1177,18 @@ class MotrixHostBridgeTransferPlan(HostBridgeTransferPlan):
         _validate_reset_rows(rows, self._backend.num_envs, "MotrixSim packed")
         elapsed = (time.perf_counter() - started) * 1000.0
         # MotrixSim's native selected-row API materializes a sorted data slice.
-        # Preserve the caller's row/value association by applying rows in sorted
-        # order while retaining the original device rows for the later scatter.
-        order = np.argsort(rows, kind="stable")
-        rows = rows[order]
-        host_qpos = np.ascontiguousarray(host_qpos[order])
-        host_qvel = np.ascontiguousarray(host_qvel[order])
-        rows_device = env_indices.detach().clone()
-        rows_device = rows_device[torch.argsort(rows_device)]
+        # Avoid both host and device sorts when caller rows are already ordered;
+        # otherwise sort once on host and reuse the sorted row IDs on device.
+        if count > 1 and bool(np.any(rows[1:] < rows[:-1])):
+            order = np.argsort(rows, kind="stable")
+            rows = rows[order]
+            host_qpos = np.ascontiguousarray(host_qpos[order])
+            host_qvel = np.ascontiguousarray(host_qvel[order])
+            rows_device = torch.as_tensor(rows, dtype=torch.int64, device=self.device)
+        else:
+            host_qpos = np.ascontiguousarray(host_qpos)
+            host_qvel = np.ascontiguousarray(host_qvel)
+            rows_device = env_indices.detach()
 
         self._backend._host_set_state(
             rows,
@@ -1258,6 +1272,7 @@ class MotrixHostBridgeTransferPlan(HostBridgeTransferPlan):
         if self._closed:
             return
         self._control_ready = False
+        self._cached_views = {}
         self._last_reset_rows_host = None
         self._last_reset_rows_device = None
         self._last_reset_qpos_host = None

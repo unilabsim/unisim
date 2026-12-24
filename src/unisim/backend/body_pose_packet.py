@@ -21,8 +21,13 @@ from unisim.backend.body_pose import BodyPoseRows
 from unisim.perception.descriptors import PoseTensorView
 from unisim.perception.providers import BodyPoseSource, PoseTransfer
 
-_BODY_FIELD_WIDTHS = {"pos_w": 3, "quat_w": 4}
-_BODY_FIELD_PACKET_NAMES = {"pos_w": "body_pos_w", "quat_w": "body_quat_w"}
+_BODY_FIELD_WIDTHS = {"pos_w": 3, "quat_w": 4, "lin_vel_w": 3, "ang_vel_w": 3}
+_BODY_FIELD_PACKET_NAMES = {
+    "pos_w": "body_pos_w",
+    "quat_w": "body_quat_w",
+    "lin_vel_w": "body_lin_vel_w",
+    "ang_vel_w": "body_ang_vel_w",
+}
 _STATIC_FIELDS = {"body_pos_w": "pos", "body_quat_w": "quat"}
 
 
@@ -88,12 +93,17 @@ def compile_body_pose_packet_block(
         )
     if num_envs is None:
         raise ValueError(f"{owner} constant body pose rows require the environment count")
-    static_rows = {
-        _BODY_FIELD_PACKET_NAMES[field]: rows.static_rows(
-            _STATIC_FIELDS[_BODY_FIELD_PACKET_NAMES[field]], num_envs
-        )
-        for field in spec.body_fields
-    }
+    static_rows = {}
+    num_static = int(rows.static_slots.size)
+    for field in spec.body_fields:
+        packet_name = _BODY_FIELD_PACKET_NAMES[field]
+        static_key = _STATIC_FIELDS.get(packet_name)
+        if static_key is not None:
+            static_rows[packet_name] = rows.static_rows(static_key, num_envs)
+        else:
+            static_rows[packet_name] = np.zeros(
+                (num_envs, num_static, _BODY_FIELD_WIDTHS[field]), dtype=np.float32
+            )
     return BodyPosePacketBlock(
         body_names=tuple(spec.body_names),
         body_fields=tuple(spec.body_fields),
@@ -144,25 +154,43 @@ def body_pose_packet_views(
         body_names=block.body_names,
         pos_w=values.get("pos_w"),
         quat_w=values.get("quat_w"),
+        lin_vel_w=values.get("lin_vel_w"),
+        ang_vel_w=values.get("ang_vel_w"),
     )
 
 
 def pack_body_pose_packet_block(
     destination: np.ndarray,
     block: BodyPosePacketBlock,
-    read_poses: Callable[[np.ndarray | None], tuple[np.ndarray, np.ndarray]],
+    read_poses: Callable[[np.ndarray | None], tuple[np.ndarray, ...]],
     rows: np.ndarray | None,
     *,
     offsets: Mapping[str, int] | None = None,
 ) -> None:
-    """Pack selected rows from an authoritative adapter pose read.
+    """Pack selected rows from an authoritative adapter pose or kinematics read.
 
-    ``read_poses`` returns the runtime rows of the block, every body when the
-    block has no constant rows and only the runtime slots otherwise. Constant
-    rows are copied from the compiled tables, for the selected rows or for
-    the whole batch.
+    ``read_poses`` returns either ``(pos, quat)`` or
+    ``(pos, quat, lin_vel, ang_vel)`` for the runtime rows of the block (every
+    body when the block has no constant rows and only the runtime slots
+    otherwise). Constant rows are copied from the compiled tables, for the
+    selected rows or for the whole batch.
     """
-    positions, quaternions = read_poses(rows)
+    raw = read_poses(rows)
+    if len(raw) == 2:
+        positions, quaternions = raw
+        sources: dict[str, np.ndarray] = {"pos_w": positions, "quat_w": quaternions}
+    elif len(raw) == 4:
+        positions, quaternions, lin_vels, ang_vels = raw
+        sources = {
+            "pos_w": positions,
+            "quat_w": quaternions,
+            "lin_vel_w": lin_vels,
+            "ang_vel_w": ang_vels,
+        }
+    else:
+        raise RuntimeError(
+            f"authoritative body read must return 2 or 4 arrays, got {len(raw)}"
+        )
     count = len(block.body_names)
     runtime_slots = block.runtime_slots
     static_slots = block.static_slots
@@ -170,8 +198,9 @@ def pack_body_pose_packet_block(
     if runtime_slots is not None:
         count = int(runtime_slots.size)
     resolved_offsets = block.offsets if offsets is None else offsets
-    sources = {"pos_w": positions, "quat_w": quaternions}
     for field, name in zip(block.body_fields, block.packet_names, strict=True):
+        if field not in sources:
+            raise RuntimeError(f"authoritative body read did not provide required field {field!r}")
         source = np.asarray(sources[field], dtype=np.float32)
         expected = (
             (-1, count, _BODY_FIELD_WIDTHS[field])
@@ -222,10 +251,10 @@ class PacketBodyPoseSource(BodyPoseSource):
         reads_packet: bool,
     ) -> None:
         super().__init__(body_names, num_envs=num_envs)
-        if set(plan.spec.body_fields) != set(_BODY_FIELD_WIDTHS):
+        if not {"pos_w", "quat_w"}.issubset(plan.spec.body_fields):
             raise NotImplementedError(
                 "a body-pose plane needs both pos_w and quat_w in the packed packet; request "
-                f"body_fields=('pos_w', 'quat_w'), got {plan.spec.body_fields}"
+                f"body_fields containing ('pos_w', 'quat_w'), got {plan.spec.body_fields}"
             )
         self._plan = plan
         self._device = device

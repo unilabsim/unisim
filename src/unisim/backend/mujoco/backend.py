@@ -720,6 +720,7 @@ class MuJoCoBackend(RenderProjection, SimBackend):
         np_dtype=None,
         add_body_sensors: bool = False,
         tracked_body_names: Sequence[str] | None = None,
+        active_sensor_names: Sequence[str] | None = None,
         refresh_pre_step_body_state: bool = True,
         position_actuator_gains: dict | None = None,
         iterations: int | None = None,
@@ -769,6 +770,7 @@ class MuJoCoBackend(RenderProjection, SimBackend):
                 np_dtype,
                 add_body_sensors,
                 tracked_body_names,
+                active_sensor_names,
                 refresh_pre_step_body_state,
                 position_actuator_gains,
                 iterations,
@@ -791,6 +793,7 @@ class MuJoCoBackend(RenderProjection, SimBackend):
         np_dtype=None,
         add_body_sensors: bool = False,
         tracked_body_names: Sequence[str] | None = None,
+        active_sensor_names: Sequence[str] | None = None,
         refresh_pre_step_body_state: bool = True,
         position_actuator_gains: dict | None = None,
         iterations: int | None = None,
@@ -819,6 +822,26 @@ class MuJoCoBackend(RenderProjection, SimBackend):
         if tracked_body_names is not None:
             if not add_body_sensors:
                 raise ValueError("tracked_body_names requires add_body_sensors=True")
+        if active_sensor_names is not None:
+            if isinstance(active_sensor_names, (str, bytes)) or not isinstance(
+                active_sensor_names, Sequence
+            ):
+                raise TypeError(
+                    "MuJoCoBackend active_sensor_names must be a sequence of sensor names or None"
+                )
+            active_tuple = tuple(active_sensor_names)
+            if any(not isinstance(name, str) or not name for name in active_tuple):
+                raise ValueError(
+                    "MuJoCoBackend active_sensor_names must contain non-empty sensor names"
+                )
+            if len(set(active_tuple)) != len(active_tuple):
+                raise ValueError(
+                    f"MuJoCoBackend active_sensor_names must be unique: {active_tuple}"
+                )
+            active_sensors: tuple[str, ...] | None = active_tuple
+        else:
+            active_sensors = None
+        self._active_sensor_names = active_sensors
         scene_context = _build_mujoco_scene_context(scene)
         self.scene_model_file = scene_context.model_file
         self.scene_visual_model_file = scene_context.visual_model_file
@@ -1952,10 +1975,14 @@ class MuJoCoBackend(RenderProjection, SimBackend):
         from unisim.backend.mujoco.xml import (
             bind_tracking_sensors,
             create_discardvisual_xml,
+            prune_unused_sensors,
         )
 
         model_path = create_discardvisual_xml(str(self._model_file))
         tmp_paths = [model_path]
+        if self._active_sensor_names is not None:
+            model_path = prune_unused_sensors(model_path, self._active_sensor_names)
+            tmp_paths.append(model_path)
         if self.add_body_sensors:
             model_path, tracked_body_ids, valid_bnames = bind_tracking_sensors(
                 model_path,
@@ -2028,6 +2055,12 @@ class MuJoCoBackend(RenderProjection, SimBackend):
             bind_tracking_sensors,
             create_discardvisual_xml,
         )
+
+        if self._active_sensor_names is not None:
+            raise NotImplementedError(
+                "mujoco backend does not yet support active_sensor_names combined with "
+                "fixed_variant_plan."
+            )
 
         report_fields: list[ConfigurationField] = []
         temp_paths: list[str] = []
@@ -2525,7 +2558,9 @@ class MuJoCoBackend(RenderProjection, SimBackend):
                 if self._entity_layout is not None
                 else np.zeros((self._num_envs, self._model.nu), dtype=self._np_dtype)
             )
-        unknown = set(requested) - {"qpos", "qvel", "ctrl"}
+        if "time" in requested:
+            result["time"] = self._time_view.copy()
+        unknown = set(requested) - {"qpos", "qvel", "ctrl", "time"}
         if unknown:
             raise KeyError(f"unknown {self.backend_type} state field(s): {sorted(unknown)}")
         return result
@@ -2541,7 +2576,7 @@ class MuJoCoBackend(RenderProjection, SimBackend):
         return TensorLifecycleCapabilities(
             execution=TensorExecution.HOST_BRIDGE,
             state_views=True,
-            state_fields=frozenset({"qpos", "qvel", "ctrl"}),
+            state_fields=frozenset({"qpos", "qvel", "ctrl", "time"}),
             sensor_views=True,
             stepping=True,
             generalized_force_injection=True,
@@ -2946,6 +2981,10 @@ class MuJoCoBackend(RenderProjection, SimBackend):
                 raise ValueError(f"Body '{name}' not found in MuJoCo model") from exc
             ids.append(bid)
         return np.array(ids, dtype=np.int32)
+
+    def get_body_root_ids(self) -> np.ndarray:
+        """Return kinematic tree root body ID per body for link-velocity recovery."""
+        return np.asarray(self._model.body_rootid, dtype=np.int32).copy()
 
     def get_geom_id(self, name: str) -> int:
         geom_id = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_GEOM, name)
@@ -3714,9 +3753,24 @@ class MuJoCoBackend(RenderProjection, SimBackend):
             "set_state_tensor_model_update_ms": 0.0,
         }
         if rows.size:
-            positions = qpos.index_select(0, selected_rows_tensor).detach().cpu().numpy()
-            velocities = qvel.index_select(0, selected_rows_tensor).detach().cpu().numpy()
+            packed = (
+                torch.cat(
+                    (
+                        qpos.index_select(0, selected_rows_tensor),
+                        qvel.index_select(0, selected_rows_tensor),
+                    ),
+                    dim=1,
+                )
+                .detach()
+                .cpu()
+                .numpy()
+            )
+            positions = np.ascontiguousarray(packed[:, : self.nq])
+            velocities = np.ascontiguousarray(packed[:, self.nq :])
             result = self._host_set_state(rows, positions, velocities, selected_randomization)
+            for plan in tuple(self._host_bridge_plans):
+                if not getattr(plan, "_closed", True):
+                    plan._publish_mask_reset_rows(selected_rows_tensor, rows)
             if result is None:
                 result = {}
             timing.update(result.get("timing", {}))
