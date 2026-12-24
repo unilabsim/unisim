@@ -2741,10 +2741,10 @@ class MjwarpBackend(RenderProjection, SimBackend):
         try:
             # Warm masked set_const and masked kinematics kernels before graph
             # capture so Warp compiles every specialized kernel outside capture.
-            from .fast_kernels import launch_masked_kinematics_refresh
-
             runner = self._masked_set_const
             if runner is not None and self._any_reset_flag is not None:
+                from .fast_kernels import launch_masked_kinematics_refresh
+
                 for level in (2, 1):
                     if runner.can_run_masked(level):
                         runner.run_masked(
@@ -2812,6 +2812,8 @@ class MjwarpBackend(RenderProjection, SimBackend):
                         masked_set_const_graphs[level] = sc_capture.graph
 
                     def _run_masked_kin() -> None:
+                        from .fast_kernels import launch_masked_kinematics_refresh
+
                         launch_masked_kinematics_refresh(
                             runner.sleep_model,
                             self._device_data,
@@ -6229,17 +6231,6 @@ class MjwarpBackend(RenderProjection, SimBackend):
         refresh_masked_kin: bool,
     ) -> float:
         """Run masked DR, world reset, and kinematics refresh (pure Warp under capture_if)."""
-        from .fast_kernels import (
-            launch_clear_body_pair_contact_batch_masked,
-            launch_clear_body_pair_contact_view_masked,
-            launch_clear_bool_where_mask,
-            launch_clear_contact_wrench_masked,
-            launch_clear_dynamic_sensors_masked,
-            launch_masked_kinematics_refresh,
-            launch_masked_reset,
-            launch_zero_masked_rows_2d,
-        )
-
         device = self._device_data.qpos.device
         use_fast_warp = (
             hasattr(self._device_model, "eq_active0")
@@ -6275,6 +6266,17 @@ class MjwarpBackend(RenderProjection, SimBackend):
 
         def _masked_body_pure_warp() -> None:
             nonlocal sensor_refresh_ms
+            from .fast_kernels import (
+                launch_clear_body_pair_contact_batch_masked,
+                launch_clear_body_pair_contact_view_masked,
+                launch_clear_bool_where_mask,
+                launch_clear_contact_wrench_masked,
+                launch_clear_dynamic_sensors_masked,
+                launch_masked_kinematics_refresh,
+                launch_masked_reset,
+                launch_zero_masked_rows_2d,
+            )
+
             mask_wp = self._reset_mask_device
             if prepared_dr is not None:
                 self._commit_masked_dr_warp(prepared_dr, mask_wp)
@@ -6398,6 +6400,8 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 self._clear_dynamic_sensor_rows(mask_tensor)
                 sensor_refresh_ms = (time.perf_counter() - t_sens) * 1000.0
             elif refresh_masked_kin:
+                from .fast_kernels import launch_masked_kinematics_refresh
+
                 assert self._masked_set_const is not None
                 launch_masked_kinematics_refresh(
                     self._masked_set_const.sleep_model,
