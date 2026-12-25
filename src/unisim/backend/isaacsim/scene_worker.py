@@ -2015,6 +2015,7 @@ class SceneWorkerContext:
 
             carb.settings.get_settings().set_bool("/persistent/physics/enableDeformableBeta", True)
         enable_extension("isaacsim.asset.importer.mjcf")
+        import isaacsim.asset.importer.mjcf  # noqa: F401
         self.gravity = np.asarray(payload["gravity"], dtype=np.float64)
         if self.gravity.shape != (3,) or not np.isfinite(self.gravity).all():
             raise ValueError("invalid gravity")

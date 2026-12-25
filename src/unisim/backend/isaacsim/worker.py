@@ -266,6 +266,7 @@ class _WorkerContext:
         # The extension is enabled explicitly because IsaacSim 5.1 does not
         # guarantee the MJCF importer is active in a bare headless AppLauncher.
         enable_extension("isaacsim.asset.importer.mjcf")
+        import isaacsim.asset.importer.mjcf  # noqa: F401
 
         model_file = os.fspath(payload["model_file"])
         converter = MjcfConverter(
