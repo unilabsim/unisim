@@ -154,7 +154,13 @@ def require_scene_composition_support(scene: SceneCfg | None, backend: str) -> N
         # before consuming a scene. Only typed scene declarations are gated here.
         return
     scene.validate_composition()
-    if scene.deformable_meshes and backend not in {"newton", "isaacsim", "libuipc"}:
+    if scene.deformable_meshes and backend not in {
+        "enjade",
+        "genesis",
+        "newton",
+        "isaacsim",
+        "libuipc",
+    }:
         raise NotImplementedError(f"{backend} does not support coupled SceneCfg deformable meshes")
     if scene.entity_assets:
         from unisim.capabilities import SupportLevel

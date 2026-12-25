@@ -45,6 +45,7 @@ from unisim.backend.base import (
     normalize_play_render_mode,
     unsupported_debug_overlay_error,
 )
+from unisim.backend.genesis.deformable import add_declared_fem_entity
 from unisim.dr.types import (
     INTERVAL_TERM_BODY_ANGULAR_VELOCITY_DELTA,
     INTERVAL_TERM_BODY_FORCE,
@@ -65,6 +66,7 @@ from unisim.dr.types import (
     validate_tensor_reset_payload,
 )
 from unisim.scene import SceneCfg, require_scene_composition_support
+from unisim.scene.deformables import DeformableMesh
 from unisim.scene.entity_state import entity_state_snapshot, prepare_scene_reset
 from unisim.scene.layout import CompiledSceneLayout
 from unisim.utils import math as np_math
@@ -802,6 +804,21 @@ class GenesisBackend(SimBackend):
         self._render_camera: Any | None = None
         self._camera_cfg: CameraCfg = CameraCfg()
         self._camera_tracking_env_idx: int | None = None
+        # Portable FEM meshes are registered before the lazy ``materialize()``
+        # builds the scene, exactly like the articulated entities above.
+        self._deformable_meshes: tuple[DeformableMesh, ...] = tuple(scene.deformable_meshes)
+        self._deformable_entities: dict[str, Any] = {}
+        self._deformable_pos: dict[str, Any] = {}
+        self._deformable_vel: dict[str, Any] = {}
+        self._deformable_active: dict[str, Any] = {}
+        for mesh in self._deformable_meshes:
+            self._deformable_entities[mesh.name] = add_declared_fem_entity(
+                self._gs,
+                self._scene,
+                mesh,
+                entity_index=self._scene.sim.n_entities,
+                name=mesh.name,
+            )
 
     # ------------------------------------------------------------------ #
     # Materialization-time binding                                        #
@@ -824,6 +841,33 @@ class GenesisBackend(SimBackend):
         self._scene.build(n_envs=self._num_envs)
         self._materialized = True
         self._bind_materialized_metadata()
+        self._bind_deformable_caches()
+
+    def _bind_deformable_caches(self) -> None:
+        """Allocate one pinned nodal cache per mesh and publish the built rest state."""
+        if not self._deformable_meshes:
+            return
+        torch = self._torch
+        for mesh in self._deformable_meshes:
+            shape = (self._num_envs, len(mesh.vertices), 3)
+            device = self._device if torch.cuda.is_available() else torch.device("cpu")
+            self._deformable_pos[mesh.name] = torch.zeros(shape, dtype=torch.float32, device=device)
+            self._deformable_vel[mesh.name] = torch.zeros(shape, dtype=torch.float32, device=device)
+            self._deformable_active[mesh.name] = torch.zeros(
+                (self._num_envs, len(mesh.elements)), dtype=torch.int32, device=device
+            )
+        self._publish_deformables()
+
+    def _publish_deformables(self) -> None:
+        """Copy every FEM entity's nodal frame into its persistent device cache."""
+        for name, entity in self._deformable_entities.items():
+            entity.get_frame(
+                entity._sim.cur_substep_local,
+                self._deformable_pos[name],
+                self._deformable_vel[name],
+                self._deformable_active[name],
+            )
+        self._mark_derived_deformable_sensors_stale()
 
     def _bind_materialized_metadata(self) -> None:
         metadata = self._metadata
@@ -1783,6 +1827,8 @@ class GenesisBackend(SimBackend):
         for name, sensor in self._imu_sensors.items():
             self._imu_caches[name][0].copy_(sensor.read().lin_acc)
         self._refresh_sensor_cache()
+        if self._deformable_meshes:
+            self._publish_deformables()
         self._tensor_time = None
         self._tensor_state_stale = True
         self._tensor_generalized_state_stale = True
@@ -2412,13 +2458,101 @@ class GenesisBackend(SimBackend):
         )
 
     def get_sensor_names(self) -> tuple[str, ...]:
-        return tuple(sorted(self._sensor_slots))
+        return (*sorted(self._sensor_slots), *self._derived_deformable_sensor_names())
 
     def get_sensor_inventory(self) -> tuple[SensorDescriptor, ...]:
-        return tuple(
+        descriptors = tuple(
             SensorDescriptor(name=name, width=width)
             for name, (_, width) in sorted(self._sensor_slots.items())
         )
+        return (
+            *descriptors,
+            *(
+                SensorDescriptor(name=name, width=3 if name.startswith("vertex:") else 12)
+                for name in self._derived_deformable_sensor_names()
+            ),
+        )
+
+    # ------------------------------------------------------------------ #
+    # Portable FEM meshes                                                 #
+    # ------------------------------------------------------------------ #
+
+    def get_deformable_names(self) -> tuple[str, ...]:
+        return tuple(mesh.name for mesh in self._deformable_meshes)
+
+    def get_deformable_views(self, name: str, device: Any | None = None) -> Mapping[str, Any]:
+        self._require_state("deformable state views")
+        self._tensor_device(device)
+        if name not in self._deformable_pos:
+            raise KeyError(f"unknown genesis deformable {name!r}")
+        return {"positions": self._deformable_pos[name], "velocities": self._deformable_vel[name]}
+
+    def _deformable_rows(self, env_indices: Any) -> Any:
+        torch = self._torch
+        if env_indices is None:
+            return torch.arange(self._num_envs, device=self._device)
+        if isinstance(env_indices, torch.Tensor) and env_indices.dtype == torch.bool:
+            return torch.flatnonzero(env_indices)
+        return torch.as_tensor(env_indices, dtype=torch.int64, device=self._device)
+
+    def _validate_deformable_write(
+        self, name: str, tensor: Any, label: str, count: int
+    ) -> None:
+        torch = self._torch
+        shape = (count, *self._deformable_pos[name].shape[1:])
+        if (
+            not isinstance(tensor, torch.Tensor)
+            or tensor.dtype != torch.float32
+            or tuple(tensor.shape) != shape
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError(
+                f"genesis deformable {name!r} {label} must be a contiguous float32 "
+                f"tensor of shape {shape}"
+            )
+        if not bool(torch.isfinite(tensor).all()):
+            raise ValueError(f"genesis deformable {name!r} {label} must be finite")
+
+    def set_deformable_state_tensor(
+        self, name: str, env_indices: Any, positions: Any, velocities: Any
+    ) -> None:
+        """Commit selected nodal rows through the Genesis per-vertex state kernels.
+
+        Genesis writes whole-environment frames, so a selected commit stages the
+        current frame, scatters the selected rows and writes the full frame back.
+        """
+        self._require_state("deformable tensor state commit")
+        if name not in self._deformable_entities:
+            raise KeyError(f"unknown genesis deformable {name!r}")
+        rows = self._deformable_rows(env_indices)
+        count = int(rows.shape[0])
+        self._validate_deformable_write(name, positions, "positions", count)
+        self._validate_deformable_write(name, velocities, "velocities", count)
+        if count == 0:
+            return
+        self._publish_deformables()
+        staged_pos = self._deformable_pos[name].clone()
+        staged_vel = self._deformable_vel[name].clone()
+        staged_pos[rows] = positions.to(self._device)
+        staged_vel[rows] = velocities.to(self._device)
+        entity = self._deformable_entities[name]
+        frame = entity._sim.cur_substep_local
+        entity.set_pos(frame, staged_pos.contiguous())
+        entity.set_vel(frame, staged_vel.contiguous())
+        self._publish_deformables()
+
+    def reset_deformables_tensor(self, env_indices: Any | None = None) -> None:
+        """Restore declared rest positions and zero nodal velocities for selected rows."""
+        for mesh in self._deformable_meshes:
+            rows = self._deformable_rows(env_indices)
+            count = int(rows.shape[0])
+            rest = self._torch.tensor(
+                np.asarray(mesh.vertices), dtype=self._torch.float32, device=self._device
+            )
+            positions = rest.unsqueeze(0).expand(count, *rest.shape).contiguous()
+            self.set_deformable_state_tensor(
+                mesh.name, rows, positions, self._torch.zeros_like(positions)
+            )
 
     def _tensor_device(self, requested: Any | None = None) -> Any:
         torch = self._torch
@@ -2839,6 +2973,9 @@ class GenesisBackend(SimBackend):
         """Return one stable supported device-resident sensor view."""
 
         self._tensor_device(device)
+        derived = self._derived_deformable_sensor(name)
+        if derived is not None:
+            return derived
         self._require_state("tensor sensor views")
         self._tensor_refresh_body_state()
         resolved_device = self._tensor_device(device)

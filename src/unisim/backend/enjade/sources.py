@@ -6,7 +6,10 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from unisim.scene.config import SceneCfg
+from unisim.scene.deformables import DeformableMesh
 
 
 def simulation_config(
@@ -23,6 +26,43 @@ def simulation_config(
         sweeps=cfg.sweeps if sweeps is None else int(sweeps),
         solver=solver,
     )
+
+
+def portable_cloth(sdk: Any, meshes: tuple[DeformableMesh, ...], existing: Any) -> dict[str, Any]:
+    """Map portable shell meshes onto native ``enjade.ClothCfg`` entries.
+
+    Triangle meshes become ``TriangleMeshCfg`` shells carrying the declared
+    SI material. Tetrahedral meshes are refused here: EnJade only authors
+    volumes through ``Model.mesh(tets=...)``, which the ``SceneCfg`` compile
+    path cannot merge with a URDF articulation, so they need a native
+    ``.npz`` model instead. ``existing`` native cloth entries keep their names;
+    a portable mesh with a clashing name is an error rather than a silent
+    override.
+    """
+    cloth: dict[str, Any] = dict(existing or {})
+    for mesh in meshes:
+        if mesh.name in cloth:
+            raise ValueError(f"deformable mesh {mesh.name!r} collides with native enjade_cloth")
+        elements = np.asarray(mesh.elements)
+        if elements.shape[1] == 4:
+            raise NotImplementedError(
+                f"deformable mesh {mesh.name!r} is tetrahedral; EnJade accepts volumes only "
+                "through a native .npz model, not through SceneCfg.deformable_meshes"
+            )
+        if mesh.thickness is None:
+            raise ValueError(
+                f"shell mesh {mesh.name!r} declares no thickness; EnJade shells need one"
+            )
+        cloth[mesh.name] = sdk.ClothCfg(
+            geometry=sdk.TriangleMeshCfg(vertices=np.asarray(mesh.vertices), faces=elements),
+            material=sdk.ShellMaterial(
+                young=float(mesh.youngs_modulus),
+                poisson=float(mesh.poisson_ratio),
+                thickness=float(mesh.thickness),
+                density=float(mesh.density),
+            ),
+        )
+    return cloth
 
 
 def model_root(model: Any) -> int | None:
@@ -72,10 +112,16 @@ def resolve_source(
     if isinstance(scene, SceneCfg):
         path = str(Path(scene.model_file).resolve(strict=True))
         if Path(path).suffix.lower() == ".npz":
+            if scene.deformable_meshes:
+                raise ValueError(
+                    "a native .npz model already carries its deformables; "
+                    "SceneCfg.deformable_meshes would duplicate them"
+                )
             model, _, root = resolve_source(
                 sdk, sdk.Model.load(path), fixed, position, quaternion, cloth, planes
             )
             return model, path, root
+        cloth = portable_cloth(sdk, scene.deformable_meshes, cloth)
         robot = sdk.URDFCfg(
             path=path,
             fixed_base=True if fixed is None else fixed,

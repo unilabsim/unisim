@@ -341,6 +341,7 @@ class LibuipcBackend(SimBackend):
                 self._stats["d2d_count"] += 2
                 self._stats["d2d_bytes"] += self._fem.accessor.vertex_count() * 24 * 2
                 self._stats["synchronization_count"] += 2
+        self._mark_derived_deformable_sensors_stale()
 
     def _stage_control(self, ctrl: Any) -> None:
         self._require_open()
@@ -835,10 +836,20 @@ class LibuipcBackend(SimBackend):
         )
 
     def get_sensor_names(self) -> tuple[str, ...]:
-        return ()
+        """The derived deformable sensor namespace; libuipc maps no authored MJCF sensors."""
+        return self._derived_deformable_sensor_names()
 
     def get_sensor_view(self, name: str, device: Any | None = None) -> Any:
-        raise KeyError(name)
+        """Return one derived deformable sensor view on the declared device."""
+        self._require_open()
+        self._require_device(device)
+        derived = self._derived_deformable_sensor(name)
+        if derived is None:
+            raise KeyError(
+                f"unknown libuipc tensor sensor {name!r}; available sensors: "
+                f"{', '.join(self.get_sensor_names()) or '<none>'}"
+            )
+        return derived
 
     def materialize(self) -> None:
         self._require_open()

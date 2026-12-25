@@ -17,7 +17,7 @@
 | IsaacGym | `unisim.IsaacGymBackend` | `uv sync --extra isaacgym` (empty extra) plus a dedicated Python 3.8 worker | available |
 | IsaacSim | `unisim.IsaacSimBackend` | `uv sync --extra isaacsim` (empty extra) plus a dedicated IsaacSim or IsaacLab worker | available |
 
-Standalone finite-element profiles for Newton VBD, Isaac Sim PhysX and libuipc, and the rigid/deformable training profiles for Newton, Isaac Sim and libuipc, are described in [deformable simulation](deformable-simulation.md).
+Standalone finite-element profiles for Newton VBD, Isaac Sim PhysX, libuipc and SuperDex, and the rigid/deformable training profiles for Newton, Isaac Sim, libuipc, Genesis and EnJade, are described in [deformable simulation](deformable-simulation.md). Every coupled adapter serves the backend-neutral `deformable:<mesh>` and `vertex:<mesh>:<i>` derived named sensors.
 
 Motrix GPU (`motrix_gpu`) supports whole MJCF scenes and task fragments for single-articulation training. It exposes CUDA Torch state, named sensors, tracked links, selected and packed reset, and external Torch CUDA graph capture with fixed-width reset masks. Eager stepping uses an engine-owned Warp stream ordered by CUDA events. Selected reset republishes kinematics, while acceleration and contact readings describe the last solved substep. Authored geom-pair `data="found"` contact sensors return scalar flags. Model-specific reset support includes joint actuator gains, link mass/COM and geom friction. Portable entities, fixed variants, generated terrain and host control callbacks are unsupported. The `motrix-gpu` extra pins `warp-lang==1.17.0` and therefore cannot share an environment with the `mjwarp` extra (`warp-lang>=1.20`).
 

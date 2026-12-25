@@ -532,6 +532,10 @@ class EnJadeBackend(SimBackend):
         if self._art is not None and name in self._art.sensors.views:
             self.get_state_views((), device)
             return self._art.sensors.views[name]
+        derived = self._derived_deformable_sensor(name)
+        if derived is not None:
+            self.get_state_views((), device)
+            return derived
         for prefix, field in (
             ("track_pos_w_", "pos_w"),
             ("track_quat_w_", "quat_w"),
@@ -543,6 +547,11 @@ class EnJadeBackend(SimBackend):
                     :, 0
                 ]
         raise KeyError(f"Unknown EnJade sensor {name}")
+
+    def get_sensor_names(self) -> tuple[str, ...]:
+        """Configured EnJade sensors followed by the derived deformable sensor namespace."""
+        authored = tuple(self._art.sensors.views) if self._art is not None else ()
+        return (*authored, *self._derived_deformable_sensor_names())
 
     def _bind_sensor_data_reader(self, names: tuple[str, ...]) -> SensorReadFn:
         # SensorView validates host snapshots. Tensor consumers read the live views directly.
@@ -654,6 +663,7 @@ class EnJadeBackend(SimBackend):
         self._io.refresh()
         if self._art is not None:
             self._art.refresh()
+        self._mark_derived_deformable_sensors_stale()
         return None
 
     def set_pre_step_control(self, fn: PreStepControlFn | None) -> None:

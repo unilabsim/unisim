@@ -58,6 +58,7 @@ DEFORMABLE_BACKEND_SPECS: tuple[AdapterSpec, ...] = (
     adapter_spec("newton"),
     adapter_spec("isaacsim"),
     adapter_spec("libuipc"),
+    adapter_spec("superdex"),
 )
 
 

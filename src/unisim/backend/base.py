@@ -4,11 +4,16 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from os import PathLike
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal, TypeAlias, cast
 
 import numpy as np
 
 from unisim.backend.body_pose import BodyPoseRows, TrackedBodyPoseSource
+from unisim.backend.deformable import (
+    DerivedDeformableSensors,
+    derived_deformable_sensor_names,
+    parse_derived_deformable_sensor,
+)
 from unisim.backend.floating_root_servo import (
     FloatingRootServoConfig,
     FloatingRootServoGainBatch,
@@ -1630,6 +1635,51 @@ class SimBackend(abc.ABC):
         """Declare the coupled mesh lifecycle of this simulation instance."""
         return CapabilityReport(CapabilityScope(self.backend_type, "coupled"))
 
+    _derived_deformable_sensors: DerivedDeformableSensors | None = None
+
+    def _derived_deformable_sensor(self, name: str) -> Any | None:
+        """Resolve ``deformable:<mesh>`` / ``vertex:<mesh>:<i>`` from the unified views.
+
+        Every backend that implements ``get_deformable_views`` serves the derived
+        deformable sensor namespace through this helper, so downstream named-sensor
+        consumers see the same 12-value summary and per-node positions on every
+        coupled adapter. The outputs are built lazily from the first mesh view and
+        refreshed on demand; adapters with a CUDA-graph publish refresh them in
+        their own step boundary instead. Returns ``None`` when the name is not a
+        derived deformable sensor or this backend has no deformables.
+        """
+        parsed = parse_derived_deformable_sensor(name)
+        if parsed is None:
+            return None
+        if self._derived_deformable_sensors is None:
+            meshes = self.get_deformable_names()
+            if not meshes:
+                return None
+            first = self.get_deformable_views(meshes[0])
+            positions = first["positions"]
+            self._derived_deformable_sensors = DerivedDeformableSensors(
+                {mesh: self.get_deformable_views(mesh) for mesh in meshes},
+                device=positions.device,
+            )
+        sensor = self._derived_deformable_sensors.resolve(name)
+        return sensor
+
+    def _mark_derived_deformable_sensors_stale(self) -> None:
+        """Call after a step or state commit so derived summaries republish on read."""
+        if self._derived_deformable_sensors is not None:
+            self._derived_deformable_sensors.mark_stale()
+
+    def _derived_deformable_sensor_names(self) -> tuple[str, ...]:
+        """Derived sensor names for ``get_sensor_names`` when deformables are bound."""
+        if self._derived_deformable_sensors is not None:
+            return self._derived_deformable_sensors.names
+        meshes = self.get_deformable_names()
+        if not meshes:
+            return ()
+        return derived_deformable_sensor_names(
+            meshes, {mesh: self.get_deformable_views(mesh)["positions"].shape[1] for mesh in meshes}
+        )
+
     def get_deformable_views(
         self, name: str, device: Any | None = None
     ) -> Mapping[str, Any]:
@@ -2105,7 +2155,14 @@ class SimBackend(abc.ABC):
         documented on that type. Tracked-body and authored-sensor step-boundary
         freshness follows the same ``state.final_refresh`` contract as
         :class:`SensorView`.
+
+        Every backend with ``get_deformable_views`` serves the derived
+        ``deformable:<mesh>`` and ``vertex:<mesh>:<i>`` namespace here before
+        the per-adapter fail-closed default, so the contract holds uniformly.
         """
+        derived = self._derived_deformable_sensor(name)
+        if derived is not None:
+            return derived
         raise NotImplementedError(
             f"{self.backend_type} does not support sensor views: {self.get_tensor_execution()}"
         )
@@ -3293,6 +3350,14 @@ class SimBackend(abc.ABC):
 
     def get_sensor_names(self) -> tuple[str, ...]:
         """Return the complete public named-sensor namespace."""
+        # Duck-typed callers may not inherit this class, so probe the helper
+        # rather than assume it; the fail-closed default stays for rigid backends.
+        derived: tuple[str, ...] = ()
+        helper = getattr(self, "_derived_deformable_sensor_names", None)
+        if callable(helper):
+            derived = tuple(str(name) for name in cast("Callable[[], tuple[str, ...]]", helper)())
+        if derived:
+            return derived
         raise NotImplementedError(
             f"Backend '{self.backend_type}' does not expose its named sensor namespace"
         )

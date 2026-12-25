@@ -21,14 +21,42 @@ def get_deformable_capabilities(
         raise ValueError(f"unknown deformable profile {profile!r}")
     if backend_type not in {spec.name for spec in DEFORMABLE_BACKEND_SPECS}:
         raise ValueError(f"unknown UniSim deformable backend: {backend_type!r}")
+    shell_only_volume = backend_type == "superdex"
     features = (
-        ("deformable.volume", SupportLevel.EXACT, "Authored tetrahedral simulation mesh"),
-        ("deformable.surface", SupportLevel.EXACT, "Authored triangle shell simulation mesh"),
-        ("deformable.state.host", SupportLevel.EXACT, "Ordered float32 host nodal snapshots"),
+        (
+            "deformable.volume",
+            SupportLevel.EXACT,
+            "Authored tetrahedral simulation mesh"
+            if not shell_only_volume
+            else "Authored tetrahedral simulation mesh on one CPU Scene per environment",
+        ),
+        (
+            "deformable.surface",
+            SupportLevel.UNSUPPORTED
+            if shell_only_volume
+            else SupportLevel.EXACT,
+            "SuperDex 1.3.0 publishes no shell actor binding"
+            if shell_only_volume
+            else "Authored triangle shell simulation mesh",
+        ),
+        (
+            "deformable.state.host",
+            SupportLevel.APPROXIMATE if shell_only_volume else SupportLevel.EXACT,
+            "Root-transformed nodal positions; velocities are a backward finite difference"
+            if shell_only_volume
+            else "Ordered float32 host nodal snapshots",
+        ),
         ("deformable.reset.selected", SupportLevel.EXACT, "Selected-environment nodal commits"),
         ("deformable.material", SupportLevel.APPROXIMATE, "Native constitutive law and solver"),
         ("deformable.state.tensor", SupportLevel.UNSUPPORTED, "Only explicit host state I/O"),
         ("deformable.articulation", SupportLevel.UNSUPPORTED, "Standalone finite-element scene"),
+        (
+            "deformable.state.velocity",
+            SupportLevel.APPROXIMATE if shell_only_volume else SupportLevel.EXACT,
+            "SuperDex exposes no nodal velocity query; published velocities are finite differences"
+            if shell_only_volume
+            else "Native nodal velocities",
+        ),
         (
             "deformable.state.tensor_snapshot",
             SupportLevel.EXACT if backend_type == "libuipc" else SupportLevel.UNSUPPORTED,

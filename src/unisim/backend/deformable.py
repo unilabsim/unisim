@@ -14,6 +14,145 @@ from unisim.capabilities.declarations import CapabilityReport
 from unisim.capabilities.deformables import get_deformable_capabilities
 from unisim.scene.deformables import DeformableSceneCfg, _positive
 
+DEFORMABLE_SENSOR_PREFIX = "deformable:"
+VERTEX_SENSOR_PREFIX = "vertex:"
+DEFORMABLE_SENSOR_WIDTH = 12
+"""Width of the ``deformable:<mesh>`` sensor: centroid, mean velocity, min, max."""
+
+
+def derived_deformable_sensor_names(
+    mesh_names: Sequence[str], num_vertices: Mapping[str, int]
+) -> tuple[str, ...]:
+    """Return every derived deformable sensor name a backend with these meshes exposes.
+
+    ``deformable:<mesh>`` publishes the 12-value summary and ``vertex:<mesh>:<i>``
+    publishes one node position. The order is meshes in declaration order, each
+    followed by its vertices, so inventories are deterministic.
+    """
+    names: list[str] = []
+    for mesh in mesh_names:
+        names.append(f"{DEFORMABLE_SENSOR_PREFIX}{mesh}")
+        count = num_vertices[mesh]
+        names.extend(f"{VERTEX_SENSOR_PREFIX}{mesh}:{index}" for index in range(count))
+    return tuple(names)
+
+
+def parse_derived_deformable_sensor(name: str) -> tuple[str, str, int | None] | None:
+    """Split a derived sensor name into ``(kind, mesh, vertex)`` or ``None``.
+
+    ``kind`` is ``"deformable"`` or ``"vertex"``. A malformed name returns ``None``
+    so the caller falls through to its own sensor namespace instead of raising.
+    """
+    if name.startswith(DEFORMABLE_SENSOR_PREFIX):
+        mesh = name[len(DEFORMABLE_SENSOR_PREFIX) :]
+        return ("deformable", mesh, None) if mesh and ":" not in mesh else None
+    if name.startswith(VERTEX_SENSOR_PREFIX):
+        remainder = name[len(VERTEX_SENSOR_PREFIX) :]
+        mesh, separator, index = remainder.rpartition(":")
+        if not separator or not mesh or not index.isdigit():
+            return None
+        return ("vertex", mesh, int(index))
+    return None
+
+
+def summarize_deformable_views(views: Mapping[str, Any]) -> Any:
+    """Stack the 12-value summary of one nodal view in EnJade ``deformable`` order.
+
+    ``positions`` and ``velocities`` are ``(N, V, 3)`` tensors on the backend
+    device. The result is a fresh ``(N, 12)`` tensor; callers that publish it on a
+    hot path own the persistence.
+    """
+    import torch
+
+    positions, velocities = views["positions"], views["velocities"]
+    return torch.cat(
+        (
+            positions.mean(dim=1),
+            velocities.mean(dim=1),
+            positions.amin(dim=1),
+            positions.amax(dim=1),
+        ),
+        dim=1,
+    )
+
+
+class DerivedDeformableSensors:
+    """Persistent ``deformable:<mesh>`` / ``vertex:<mesh>:<i>`` sensor outputs.
+
+    Adapters that expose ``get_deformable_views`` adopt one of these to serve the
+    derived sensor namespace from the unified contract instead of a private one.
+    Outputs are fixed-address device tensors because downstream read plans cache
+    their ``data_ptr()``; ``refresh`` republishes in place and the ``vertex`` views
+    alias the nodal buffer directly, so they need no copy.
+    """
+
+    def __init__(self, views: Mapping[str, Mapping[str, Any]], device: Any) -> None:
+        import torch
+
+        self._summaries: dict[str, Any] = {}
+        self._vertices: dict[str, Any] = {}
+        self._sources: dict[str, Mapping[str, Any]] = {}
+        self._names: tuple[str, ...] = ()
+        self._fresh = False
+        names: list[str] = []
+        for mesh, fields in views.items():
+            positions = fields["positions"]
+            if not isinstance(positions, torch.Tensor):
+                raise TypeError(
+                    f"deformable {mesh!r} positions must be a Torch tensor, "
+                    f"not {type(positions).__name__}; the derived sensor namespace "
+                    "requires device-resident nodal views"
+                )
+            if positions.device != device:
+                raise ValueError(
+                    f"deformable {mesh!r} views live on {positions.device}, not {device}"
+                )
+            self._sources[mesh] = fields
+            self._summaries[mesh] = torch.empty(
+                (positions.shape[0], DEFORMABLE_SENSOR_WIDTH),
+                dtype=torch.float32,
+                device=device,
+            )
+            names.append(f"{DEFORMABLE_SENSOR_PREFIX}{mesh}")
+            for index in range(positions.shape[1]):
+                self._vertices[f"{mesh}:{index}"] = positions[:, index]
+                names.append(f"{VERTEX_SENSOR_PREFIX}{mesh}:{index}")
+        self._names = tuple(names)
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return self._names
+
+    def resolve(self, name: str) -> Any | None:
+        """Return the persistent output for a derived name, or ``None``.
+
+        ``None`` means the name is not a derived deformable sensor or does not
+        belong to this backend; the caller then resolves its own namespace. A
+        summary requested while stale is republished first, so a step boundary
+        that only marks stale still serves current values; the refresh happens
+        once per step, not once per reader.
+        """
+        parsed = parse_derived_deformable_sensor(name)
+        if parsed is None:
+            return None
+        kind, mesh, vertex = parsed
+        if kind == "deformable":
+            if not self._fresh:
+                self.refresh()
+            return self._summaries.get(mesh)
+        assert vertex is not None
+        return self._vertices.get(f"{mesh}:{vertex}")
+
+    def mark_stale(self) -> None:
+        """Declare that the nodal views advanced; the next summary read republishes."""
+        self._fresh = False
+
+    def refresh(self) -> None:
+        """Republish every summary from the current nodal views in place."""
+        for mesh, fields in self._sources.items():
+            self._summaries[mesh].copy_(summarize_deformable_views(fields))
+        self._fresh = True
+
 
 @dataclass(frozen=True)
 class DeformableState:

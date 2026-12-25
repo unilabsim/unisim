@@ -992,6 +992,7 @@ class NewtonBackend(SimBackend):
         self._tensor_qvel.copy_(public_qvel)
         self._tensor_state_stale = False
         self._tensor_body_state_stale = False
+        self._mark_derived_deformable_sensors_stale()
 
     def _tensor_refresh_body_state(self) -> None:
         """Project public Newton link arrays into persistent Torch body state."""
@@ -2248,9 +2249,18 @@ class NewtonBackend(SimBackend):
             result["ctrl"] = self._tensor_ctrl
         return result
 
+    def get_sensor_names(self) -> tuple[str, ...]:
+        """Authored sensor plans followed by the derived deformable sensor namespace."""
+        authored = tuple(plan.name for plan in self._metadata.sensor_plans)
+        return (*authored, *self._derived_deformable_sensor_names())
+
     def get_sensor_view(self, name: str, device: Any | None = None) -> Any:
         """Return a live device view for the negotiated G1 sensor subset."""
 
+        derived = self._derived_deformable_sensor(name)
+        if derived is not None:
+            self._tensor_device(device)
+            return derived
         resolved_device = self._tensor_device(device)
         self._resolve_tensor_sensor_request(name)
         self._tensor_ensure_state()

@@ -22,8 +22,11 @@ class Sensors:
         model = art.sim.worlds[0].model
         widths = {"position": 3, "quaternion": 4, "gyro": 3, "upvector": 3, "velocimeter": 3}
         for name, spec in specs.items():
-            if not name or name.startswith("track_"):
-                raise ValueError(f"Invalid or reserved EnJade sensor name {name!r}")
+            if not name or name.startswith(("track_", "deformable:", "vertex:")):
+                raise ValueError(
+                    f"Invalid or reserved EnJade sensor name {name!r}; the "
+                    "'track_', 'deformable:' and 'vertex:' prefixes are reserved"
+                )
             kind = spec["kind"]
             if kind == "vertex_position":
                 if set(spec) != {"kind", "object", "vertex"} or spec["object"] not in art.io.cloth:

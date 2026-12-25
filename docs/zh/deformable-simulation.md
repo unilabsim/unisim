@@ -2,7 +2,7 @@
 
 [English](../en/deformable-simulation.md) | [中文](deformable-simulation.md)
 
-UniSim 为 Newton VBD、Isaac Sim PhysX 和 libuipc 提供有限元网格场景契约。通过 `create_deformable_backend()` 创建独立软体场景，或将 `DeformableSceneCfg` 传入标准 `create_backend()` 工厂。两者均返回 `DeformableBackend` 契约。使用 `SceneCfg.deformable_meshes` 和现有 `SimBackend` 生命周期，在支持的刚柔耦合配置中同时仿真软体网格和关节机器人。
+UniSim 为 Newton VBD、Isaac Sim PhysX、libuipc、Genesis FEM、SuperDex 和 EnJade 提供有限元网格场景契约。通过 `create_deformable_backend()` 创建独立软体场景，或将 `DeformableSceneCfg` 传入标准 `create_backend()` 工厂。两者均返回 `DeformableBackend` 契约。使用 `SceneCfg.deformable_meshes` 和现有 `SimBackend` 生命周期，在支持的刚柔耦合配置中同时仿真软体网格和关节机器人。
 
 ## 构建和推进场景
 
@@ -69,8 +69,22 @@ sim.close()
 | Newton 1.5.1 | SolverMuJoCo 与 SolverVBD 原生实验性滞后冲量 proxy；已验证体积软体冲量及薄壳持续载荷反馈 | 原生耦合父模型数组的 Torch 别名 | 支持 |
 | Isaac Sim 5.1 | PhysX beta mapped entity 场景；已验证体积软体反作用和薄壳接触，平板测试中未观察到薄壳反作用 | 地址稳定的 CUDA IPC 张量，通过 PhysX 设备到设备复制发布 | 已安装的软体 Tensor API 不提供 |
 | libuipc 1.0.1 | 原生固定基座 affine-body 转动/滑动关节与 FEM 在隔离子场景中耦合 | 稳定 D2D 刚体和网格快照，投影为 Torch 状态 | 默认 CUDA 张量输入经显式主机入口，扩展 SDK 支持原生 D2D 入口 |
+| Genesis 1.3.3 | 声明拓扑的四面体和三角薄壳与 MJCF 关节体处于同一场景；原生 FEM/刚体耦合 | 每步后从求解器帧重新发布的持久设备缓存；选定提交会暂存完整帧 | 不支持；求解器仅提供均匀体力 |
+| EnJade | 三角薄壳以原生方式写入 `SceneCfg`；四面体需要原生 `.npz` 模型 | CUDA graph 发布的实时视图 | 不支持；原生张量 I/O 对软体只读 |
 
 Newton 复用现有适配器的刚体导入、驱动控制、packed reset 和刚体状态视图。proxy 求解器使用原生滞后反馈，且子求解器内部具有独立状态；瞬时冲击和薄壳可能需要更小的时间步或适当的接触参数。刚柔耦合 Newton 接受 `deformable_iterations`、`deformable_contact_radius` 和 `deformable_contact_margin`。Isaac 要求 `entity_assets`，并通过工厂设置 `isaacsim_tensor_cuda_ipc=True`，使用 5.1 worker。`get_deformable_capabilities(engine, profile="coupled")` 声明可移植配置，`sim.get_deformable_capabilities()` 报告实例能力。任务需要时协商 `deformable.state.alias`、`deformable.force.tensor`，以及分别声明的 `deformable.articulation.volume_feedback` 和 `deformable.articulation.surface_feedback`。
+
+### Genesis 声明拓扑 FEM
+
+Genesis 1.3.3 构建每个原生 `FEMEntity` 时都会用 TetGen 对其 morph 重新四面体化并拆分表面四面体，因此仿真顶点永远不会与调用方声明的网格一致。UniSim 适配器改为注册声明拓扑实体：`sample()` 用声明的顶点和单元调用 `instantiate`，并从声明边界蒙皮一个可视几何体，因此顶点顺序、单元连接以及发布的 `(num_envs, V, 3)` 节点帧都严格遵循 `DeformableMesh`。缺少该实体接口的 Genesis 版本以 `DeclaredTopologyUnsupportedError` 失败关闭。Genesis 除逐帧的 `get_frame` 外没有节点速度查询，适配器在每步后将其复制到持久设备缓存；节点视图是发布的快照，不是别名。选定状态提交会暂存当前帧、散射请求行，并通过原生逐顶点 kernel 写回完整帧。
+
+### EnJade 可移植薄壳
+
+EnJade 在 `SceneCfg.deformable_meshes` 中接受与 URDF 并列的可移植三角薄壳，并将它们连同声明的 SI 材料映射为原生 `ClothCfg` 条目；它们通过原生 `SceneCfg` 编译路径与关节体合并。四面体网格会被拒绝并提示使用原生 `.npz` 模型，因为 EnJade 的 `SceneCfg` 编译路径只能编写薄壳。同时提供 `.npz` 模型和 `deformable_meshes` 会报错，而不是静默重复。
+
+### SuperDex 独立 FEM
+
+`create_deformable_backend("superdex", scene, num_envs, sim_dt)` 在每个环境一个 CPU `Scene` 上仿真四面体网格。SuperDex 的 `SceneBatchExecutor` 拒绝包含 soft actor 的场景，因此该配置不复用刚体适配器的批量执行器，也不与关节机器人耦合。SuperDex 没有节点速度查询；发布的速度是对上一次推进的后向有限差分，声明为 `APPROXIMATE`。节点力被拒绝，因为 `set_external_forces_on_dofs` 拒绝体积 soft actor。薄壳不可用，因为 1.3.0 wheel 未发布 shell actor 绑定。`material_model` 选择 `neo_hookean`（默认）或 `st_venant_kirchhoff`。
 
 ### libuipc 刚柔耦合关节体
 
@@ -85,8 +99,14 @@ Newton 复用现有适配器的刚体导入、驱动控制、packed reset 和刚
 | Newton 1.5.1 | `uv sync --extra newton`；显式指定 `device="cuda:0"` 或绑定进程设备 | 一个 VBD 模型，使用原生世界分组；显式 Warp 到主机的节点快照 |
 | Isaac Sim 5.1 | 独立 Python 3.11 Isaac Sim/IsaacLab 运行时，通过 `UNISIM_ISAACSIM_PYTHON` 或 `UNISIM_ISAACSIM_HOME` 发现 | 实验性 PhysX beta 体积及表面软体；单个外置 Kit worker，主机共享内存打包状态 |
 | libuipc | 在主机环境安装支持 CUDA 的 `pyuipc` Python 发行包（导入 `uipc`）；`libuipc` 是 UniSim 空 extra | 原生稳定 Neo-Hookean 四面体、Neo-Hookean 薄壳及离散薄壳弯曲；一个 CUDA 世界中的原生碰撞隔离子场景，有限元状态访问器 |
+| Genesis 1.3.3 | `uv sync --extra genesis`；使用刚体适配器精确的 CUDA 或 AMDGPU 零拷贝配置 | 声明拓扑 FEM 实体与 MJCF 关节体同步推进；从求解器帧重新发布的持久设备节点缓存 |
+| SuperDex 1.3.0 | `uv sync --extra superdex`（CPython 3.12 或 3.13，`superdex-uni` wheel） | 每环境一个 CPU `Scene`，原生 Neo-Hookean 或 StVK 四面体；主机 NumPy 状态 |
 
 Newton 的软体工厂支持 `iterations`、`contact_radius` 和 `contact_margin`。默认接触半径为 0.001 米，碰撞搜索余量为 0.05 米。应根据每步预期位移选择余量，且余量至少是半径的两倍。接触响应使用原生刚度和阻尼默认值。libuipc 支持 `device_id` 和 `workspace`，会在指定目录或 `~/.cache/unisim/libuipc` 下创建独占工作目录，在关闭时清理。Isaac Sim 支持 `device_id`、`python` 和 `worker_timeout_s`。
+
+### 派生软体命名传感器
+
+每个实现了 `get_deformable_views` 的刚柔耦合适配器都通过 `get_sensor_view` 提供相同的派生命名传感器命名空间，下游命名传感器消费者因此无需后端私有传感器类型即可读取软体状态。`deformable:<mesh>` 按 EnJade `deformable` 顺序发布地址固定的 `(num_envs, 12)` 摘要：质心、平均速度、逐元素 `amin` 和 `amax`。`vertex:<mesh>:<i>` 以节点缓冲区别名的形式发布一个节点位置，形状为 `(num_envs, 3)`。`get_sensor_names()` 和 `get_sensor_inventory()` 包含这两类名称。摘要在每步或状态提交后的首次读取时原地重新发布，因此只标记 stale 的步进边界仍能提供当前值，且摘要地址在刷新之间保持不变。EnJade 自身的 CUDA graph `deformable` 和 `vertex_position` 传感器类型保留其 graph 发布路径；它们的名称保留 `deformable:` 和 `vertex:` 前缀，私有传感器不会遮蔽派生命名空间。
 
 `DEFORMABLE_BACKEND_SPECS` 列出无需 SDK 的后端标识。`get_deformable_capabilities(name)` 返回体积、薄壳、主机状态、选定环境重置和原生材料模型的能力声明。两个工厂均可传入 `SemanticRequirements(profile="deformable", features=(...))` 进行无需 SDK 的能力预检查。不同的本构模型、求解器容差和接触模型即使使用相同的材料参数，也可能产生不同的轨迹。材料语义声明为近似支持。独立 libuipc CUDA FEM accessor 还提供 `get_deformable_state_tensor(name)` 设备到设备快照，以及 `set_deformable_nodal_force(name, forces, env_ids)` 持久主机节点力写入。这些能力分别独立于刚柔耦合实时张量视图与设备端力控制。暂不提供可移植软体渲染投影。
 

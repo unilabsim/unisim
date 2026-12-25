@@ -80,6 +80,10 @@ def create_deformable_backend(
         from .backend.libuipc.deformable import LibuipcDeformableBackend
 
         return LibuipcDeformableBackend(scene, num_envs, sim_dt, **kwargs)
+    if backend_type == "superdex":
+        from .backend.superdex.deformable import SuperdexDeformableBackend
+
+        return SuperdexDeformableBackend(scene, num_envs, sim_dt, **kwargs)
     raise BackendError(f"deformable backend {backend_type!r} has no adapter implementation")
 
 

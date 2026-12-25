@@ -117,6 +117,7 @@ def test_capability_manifest(tet):
         "newton": "NewtonDeformableBackend",
         "isaacsim": "IsaacSimDeformableBackend",
         "libuipc": "LibuipcDeformableBackend",
+        "superdex": "SuperdexDeformableBackend",
     }
     for spec in DEFORMABLE_BACKEND_SPECS:
         assert issubclass(getattr(unisim, classes[spec.name]), DeformableBackend)

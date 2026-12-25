@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Added the backend-neutral derived deformable sensor namespace: every coupled adapter with `get_deformable_views` (EnJade, Newton, Isaac Sim, libuipc, Genesis) serves `deformable:<mesh>` as a fixed-address `(N, 12)` nodal summary and `vertex:<mesh>:<i>` as a one-node position alias through `get_sensor_view`, `get_sensor_names` and `get_sensor_inventory`, so downstream named-sensor consumers no longer depend on a backend-private deformable sensor kind. Summaries republish in place once per step or state commit, and EnJade reserves those prefixes for its own CUDA-graph sensors.
+
+- Added the Genesis 1.3.3 coupled FEM profile: `SceneCfg.deformable_meshes` registers declared-topology `FEMEntity` subclasses whose `sample()` keeps the declared vertices and elements instead of TetGen refinement, skins one visual geom from the declared boundary, publishes persistent device nodal caches after every step, and commits selected rows through the native per-vertex kernels. Tetrahedra and triangle shells couple with the MJCF articulation in the same scene; nodal forces stay unsupported.
+
+- Added the SuperDex 1.3.0 standalone FEM profile (`unisim.SuperdexDeformableBackend`): one CPU `Scene` per environment with Neo-Hookean or StVK tetrahedra, because the rigid adapter's `SceneBatchExecutor` rejects soft actors. Positions compose actor-frame node positions with the root transform; velocities are a declared-`APPROXIMATE` backward finite difference; shells and nodal forces fail closed.
+
+- EnJade now accepts portable triangle shells in `SceneCfg.deformable_meshes` alongside a URDF, mapped onto native `ClothCfg` entries with the declared SI material; tetrahedral portable meshes and `.npz` plus `deformable_meshes` fail closed with the native-model reason.
+
 - EnJade supports recording and stepping bound native trajectory controllers on selected worlds.
 
 - EnJade supports opt-in per-world numerical failure recovery with error codes and rejected frame numbers. Compiled fixed-base models can use native affine state snapshots, full joint commands, per-world initialization and selective stepping.

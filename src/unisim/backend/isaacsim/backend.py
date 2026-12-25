@@ -1419,6 +1419,13 @@ class IsaacSimBackend(MjcfSubprocessBackend):
             SensorDescriptor(name=name, width=spec.dim)
             for name, (spec, _body_id) in sorted(self._cuda_derived_sensor_specs().items())
         )
+        for mesh in self.get_deformable_names():
+            vertices = self._deformable_slices[mesh]
+            descriptors += (SensorDescriptor(name=f"deformable:{mesh}", width=12),)
+            descriptors += tuple(
+                SensorDescriptor(name=f"vertex:{mesh}:{index}", width=3)
+                for index in range(vertices.stop - vertices.start)
+            )
         return descriptors
 
     def get_sensor_inventory(self) -> tuple[SensorDescriptor, ...]:
@@ -1454,6 +1461,18 @@ class IsaacSimBackend(MjcfSubprocessBackend):
     def get_sensor_view(self, name: str, device: Any | None = None) -> Any:
         if not isinstance(name, str) or not name:
             raise KeyError("IsaacSim CUDA IPC tensor sensor name must be a non-empty string")
+        derived = self._derived_deformable_sensor(name)
+        if derived is not None:
+            arena = self._ensure_cuda_ipc_arena()
+            if device is not None:
+                validate_torch_device(
+                    (str(arena.qpos.device),),
+                    device,
+                    current_device=arena.device_index,
+                    label="IsaacSim CUDA IPC deformable sensor views",
+                )
+            arena.wait_state()
+            return derived
         prefix: str | None = None
         for candidate in (
             "track_pos_w_",
@@ -1713,6 +1732,7 @@ class IsaacSimBackend(MjcfSubprocessBackend):
             expect=protocol.CMD_READY,
         )
         arena.wait_state()
+        self._mark_derived_deformable_sensors_stale()
         timing = dict(payload.get("timing", {})) if isinstance(payload, dict) else {}
         timing["cuda_ipc"] = True
         return {"timing": timing}
