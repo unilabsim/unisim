@@ -111,5 +111,5 @@ def test_composition_guard_accepts_enjade_for_portable_meshes():
     )
     with pytest.raises(NotImplementedError, match="does not support coupled"):
         require_scene_composition_support(
-            SceneCfg(model_file="robot.urdf", deformable_meshes=(_square_shell(),)), "mujoco"
+            SceneCfg(model_file="robot.urdf", deformable_meshes=(_square_shell(),)), "drake"
         )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from os import PathLike
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,13 @@ import numpy as np
 
 from unisim.scene.config import SceneCfg
 from unisim.scene.deformables import DeformableMesh
+
+from .mjcf import (
+    MjcfTranslationError,
+    collect_site_sensors,
+    translate_spec_to_urdf,
+    write_urdf,
+)
 
 
 def simulation_config(
@@ -99,6 +107,72 @@ def model_root(model: Any) -> int | None:
     return root if model.bodies[root].mode == "dynamic" else None
 
 
+def mjcf_site_sensors(path: str, sensors: Any) -> dict[str, dict[str, Any]]:
+    """Translate the MJCF scene's sites into EnJade ``position`` link sensors.
+
+    A site at ``pos`` on body ``B`` becomes ``{kind: position, link: B, offset:
+    pos}`` so the fingertip sensors of the UniLab MJCF task pattern work on
+    EnJade without a hand-written ``enjade_sensors`` block. User-declared
+    sensors win a name clash, and a site without a name is skipped.
+    """
+    import mujoco
+
+    spec = mujoco.MjSpec.from_file(path)
+    sites = collect_site_sensors(spec)
+    merged: dict[str, dict[str, Any]] = {
+        name: dict(value) for name, value in (sensors or {}).items()
+    }
+    for site in sites:
+        if site.name and site.name not in merged:
+            merged[site.name] = {"kind": "position", "link": site.body, "offset": list(site.offset)}
+    return merged
+
+
+def mjcf_robot_urdf(path: str, workspace: str | PathLike[str]) -> str:
+    """Translate the MJCF articulation at ``path`` into a URDF under ``workspace``.
+
+    EnJade loads robots only through URDF. The MJCF scene is compiled with
+    ``MjSpec`` so ``<include>`` and ``<default>`` are already expanded, then
+    exported link by link; capsule collision geoms become trimesh meshes next
+    to the URDF. The returned path is what ``sdk.URDFCfg`` consumes.
+    """
+    import mujoco
+
+    source = Path(path).resolve(strict=True)
+    workspace = Path(workspace)
+    workspace.mkdir(parents=True, exist_ok=True)
+    spec = mujoco.MjSpec.from_file(str(source))
+    tree, _ = translate_spec_to_urdf(spec, asset_dir=workspace)
+    urdf = write_urdf(tree, workspace / f"{source.stem}.urdf")
+    return str(urdf)
+
+
+def mjcf_keyframe_joint_positions(path: str, keyframe: str) -> dict[str, float]:
+    """Return ``{joint_name: qpos}`` for one named MJCF keyframe.
+
+    Scalar hinge/slide joints map one value each; any other joint type in the
+    keyframe fails closed because the URDF bridge cannot carry it.
+    """
+    import mujoco
+
+    model = mujoco.MjSpec.from_file(path).compile()
+    key_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, keyframe)
+    if key_id < 0:
+        raise ValueError(f"MJCF scene has no keyframe {keyframe!r}")
+    qpos = np.asarray(model.key_qpos[key_id], dtype=np.float64)
+    positions: dict[str, float] = {}
+    for joint_id in range(model.njnt):
+        kind = mujoco.mjtJoint(int(model.jnt_type[joint_id]))
+        if kind not in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE):
+            raise MjcfTranslationError(
+                f"keyframe {keyframe!r} spans a {kind.name} joint; the URDF bridge "
+                "carries only hinge and slide joints"
+            )
+        name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, joint_id)
+        positions[name] = float(qpos[model.jnt_qposadr[joint_id]])
+    return positions
+
+
 def resolve_source(
     sdk: Any,
     scene: Any,
@@ -107,10 +181,15 @@ def resolve_source(
     quaternion: Any,
     cloth: Any,
     planes: Any,
+    workspace: str | PathLike[str] | None = None,
 ) -> tuple[Any, str | None, int | None]:
     path: str | None
     if isinstance(scene, SceneCfg):
         path = str(Path(scene.model_file).resolve(strict=True))
+        if Path(path).suffix.lower() == ".xml":
+            return _resolve_mjcf_scene(
+                sdk, scene, fixed, position, quaternion, cloth, planes, workspace
+            )
         if Path(path).suffix.lower() == ".npz":
             if scene.deformable_meshes:
                 raise ValueError(
@@ -146,3 +225,37 @@ def resolve_source(
     if fixed is not None and fixed != (root is None):
         raise ValueError("enjade_fixed_base conflicts with the native EnJade scene or model")
     return scene, path, root
+
+
+def _resolve_mjcf_scene(
+    sdk: Any,
+    scene: SceneCfg,
+    fixed: bool | None,
+    position: Any,
+    quaternion: Any,
+    cloth: Any,
+    planes: Any,
+    workspace: str | PathLike[str] | None,
+) -> tuple[Any, str | None, int | None]:
+    """Bridge a UniLab-style MJCF scene fragment onto the native EnJade SceneCfg."""
+    if scene.fragment_files:
+        raise NotImplementedError(
+            "enjade consumes one merged MJCF model_file; expand fragment_files upstream first"
+        )
+    path = str(Path(scene.model_file).resolve(strict=True))
+    if fixed is False:
+        raise NotImplementedError("EnJade MJCF bridging supports fixed-base articulations only")
+    robot_path = mjcf_robot_urdf(path, workspace or Path(path).parent / ".enjade_urdf")
+    joint_positions = None
+    if scene.default_keyframe_name is not None:
+        joint_positions = mjcf_keyframe_joint_positions(path, scene.default_keyframe_name)
+    cloth = portable_cloth(sdk, scene.deformable_meshes, cloth)
+    robot = sdk.URDFCfg(
+        path=robot_path,
+        fixed_base=True,
+        position=(0, 0, 0) if position is None else position,
+        quaternion=(1, 0, 0, 0) if quaternion is None else quaternion,
+        joint_positions=joint_positions,
+    )
+    source = sdk.SceneCfg(robot=robot, cloth=dict(cloth or {}), planes=dict(planes or {}))
+    return source, path, None

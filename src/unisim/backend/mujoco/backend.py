@@ -77,6 +77,7 @@ from unisim.perception.ray_query import (
     RaySceneDescription,
 )
 from unisim.scene import SceneCfg, require_scene_composition_support
+from unisim.scene.deformables import DeformableMesh
 from unisim.scene.entities import SceneEntitySpec, SceneResetRequest
 from unisim.scene.entity_state import (
     entity_state_snapshot,
@@ -735,6 +736,11 @@ class MuJoCoBackend(RenderProjection, SimBackend):
         self._entity_layout: CompiledSceneLayout | None = None
         self._entity_faulted = False
         self._entity_closed = False
+        # Portable FEM meshes become MuJoCo flex objects at model compile time.
+        self._deformable_meshes: tuple[DeformableMesh, ...] = tuple(scene.deformable_meshes)
+        self._deformable_vertex_bodies: dict[str, list[int]] = {}
+        self._deformable_qpos_adr: dict[str, np.ndarray] = {}
+        self._deformable_qvel_adr: dict[str, np.ndarray] = {}
         original_scene = scene
         physical_entities = {
             entity.name: entity for entity in scene.entity_assets if entity.mirror_of is None
@@ -1923,9 +1929,59 @@ class MuJoCoBackend(RenderProjection, SimBackend):
         )
         if self._tracked_sensor_slices:
             self._kinematics_scratch_data = mujoco.MjData(self._model)
+        if self._deformable_meshes:
+            self._bind_deformable_pool(batch)
         batch.forward()
         self._sync_sensor_mirror()
         self._tracked_body_state_dirty.fill(False)
+
+    def _bind_deformable_pool(self, batch: Any) -> None:
+        """Bind persistent flex vertex views and the derived sensor outputs.
+
+        mjbatch binds ``flexvert_xpos`` but exposes no ``flexvert_xvel`` (MuJoCo
+        4.2 has no such MjData field); every vertex is a free joint, so the
+        world-frame linear velocity is the first three ``qvel`` columns of
+        that joint. Velocities are therefore a column selection of the bound
+        ``qvel`` view, not a separate transfer.
+        """
+        import torch
+
+        dtype = self._np_dtype
+        self._deformable_pos_view = batch.bind("flexvert_xpos", dtype)
+        offsets = np.cumsum([0, *(len(mesh.vertices) for mesh in self._deformable_meshes)])
+        self._deformable_slices = {
+            mesh.name: slice(int(start), int(stop))
+            for mesh, start, stop in zip(
+                self._deformable_meshes, offsets[:-1], offsets[1:], strict=True
+            )
+        }
+        self._deformable_vel_index = {
+            name: self._deformable_qvel_adr[name][:, None] + np.arange(3)
+            for name in self._deformable_slices
+        }
+        self._deformable_pos_cache = {
+            name: torch.empty(
+                (self._num_envs, part.stop - part.start, 3), dtype=torch.float32
+            )
+            for name, part in self._deformable_slices.items()
+        }
+        self._deformable_vel_cache = {
+            name: torch.empty_like(value) for name, value in self._deformable_pos_cache.items()
+        }
+        self._publish_deformables()
+
+    def _publish_deformables(self) -> None:
+        """Copy the bound flex views into the persistent Torch caches in place."""
+        if not self._deformable_meshes:
+            return
+        import torch
+        for name, part in self._deformable_slices.items():
+            self._deformable_pos_cache[name].copy_(
+                torch.from_numpy(np.ascontiguousarray(self._deformable_pos_view[:, part]))
+            )
+            velocity = self._qvel_view[:, self._deformable_vel_index[name]]
+            self._deformable_vel_cache[name].copy_(torch.from_numpy(np.ascontiguousarray(velocity)))
+        self._mark_derived_deformable_sensors_stale()
 
     def _load_base_model(self) -> mujoco.MjModel:
         if isinstance(self._model_file, mujoco.MjModel):
@@ -1939,7 +1995,37 @@ class MuJoCoBackend(RenderProjection, SimBackend):
 
         model_path, tmp_paths, tracked_body_ids, valid_bnames = self._prepare_model_xml()
         try:
-            model = mujoco.MjModel.from_xml_path(model_path)
+            if self._deformable_meshes:
+                spec = mujoco.MjSpec.from_file(model_path)
+                from unisim.backend.mujoco.deformable import inject_deformables
+
+                vertex_bodies = inject_deformables(spec, self._deformable_meshes)
+                model = spec.compile()
+                self._deformable_vertex_bodies = {
+                    name: [
+                        mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, body)
+                        for body in bodies
+                    ]
+                    for name, bodies in vertex_bodies.items()
+                }
+                for name, body_ids in self._deformable_vertex_bodies.items():
+                    joint_ids = [
+                        mujoco.mj_name2id(
+                            model, mujoco.mjtObj.mjOBJ_JOINT, f"{name}__v{index}"
+                        )
+                        for index in range(len(body_ids))
+                    ]
+                    missing = [jid for jid in joint_ids if jid < 0]
+                    if missing:
+                        raise ValueError(f"flex mesh {name!r} lost vertex joints at compile")
+                    self._deformable_qpos_adr[name] = np.array(
+                        [model.jnt_qposadr[jid] for jid in joint_ids], dtype=np.int64
+                    )
+                    self._deformable_qvel_adr[name] = np.array(
+                        [model.jnt_dofadr[jid] for jid in joint_ids], dtype=np.int64
+                    )
+            else:
+                model = mujoco.MjModel.from_xml_path(model_path)
         finally:
             for tmp_path in reversed(tmp_paths):
                 os.remove(tmp_path)
@@ -2709,6 +2795,9 @@ class MuJoCoBackend(RenderProjection, SimBackend):
 
         self._require_entity_healthy()
         target = torch.device(device) if device is not None else torch.device("cpu")
+        derived = self._derived_deformable_sensor(name)
+        if derived is not None:
+            return derived.to(target)
         value = np.array(self._host_read_sensor(name), dtype=self._np_dtype, order="C", copy=True)
         result = torch.from_numpy(value).to(target, non_blocking=bool(target.type == "cuda"))
         if target.type == "cuda":
@@ -3399,6 +3488,7 @@ class MuJoCoBackend(RenderProjection, SimBackend):
 
         t0 = time.perf_counter()
         self._pool.step(nstep=nsteps)  # type: ignore[union-attr]
+        self._publish_deformables()
         self._sync_sensor_mirror()
         self._sync_floating_root_servo_wrenches()
         physics_ms = (time.perf_counter() - t0) * 1000.0
@@ -4474,9 +4564,136 @@ class MuJoCoBackend(RenderProjection, SimBackend):
             self._entity_faulted = True
             raise
 
+    # ------------------------------------------------------------------ #
+    # Portable FEM meshes (MuJoCo flex)                                  #
+    # ------------------------------------------------------------------ #
+
+    def get_deformable_names(self) -> tuple[str, ...]:
+        return tuple(mesh.name for mesh in self._deformable_meshes)
+
+    def get_deformable_views(self, name: str, device: Any | None = None) -> Mapping[str, Any]:
+        """Return persistent Torch views of the flex vertex state on ``device``.
+
+        MuJoCo is a host-bridge adapter: the views are pinned host caches that
+        ``step`` republishes in place, copied to a CUDA device on request.
+        """
+        import torch
+
+        self._require_entity_healthy()
+        if name not in self._deformable_slices:
+            raise KeyError(f"unknown MuJoCo deformable {name!r}")
+        target = torch.device(device) if device is not None else torch.device("cpu")
+        positions = self._deformable_pos_cache[name].to(target)
+        velocities = self._deformable_vel_cache[name].to(target)
+        if target.type == "cuda":
+            torch.cuda.current_stream(target).synchronize()
+        return {"positions": positions, "velocities": velocities}
+
+    def set_deformable_state_tensor(
+        self, name: str, env_indices: Any, positions: Any, velocities: Any
+    ) -> None:
+        """Commit selected nodal rows by writing the free-joint ``qpos``/``qvel``.
+
+        Vertex poses are free joints, so a position commit also resets each
+        vertex's orientation to identity and keeps the written rows' other
+        joints untouched. One ``forward`` after the write republishes
+        ``flexvert_xpos`` and the derived sensors.
+        """
+        import torch
+
+        self._require_entity_healthy()
+        if name not in self._deformable_slices:
+            raise KeyError(f"unknown MuJoCo deformable {name!r}")
+        rows = self._deformable_rows(env_indices)
+        count = int(len(rows))
+        part = self._deformable_slices[name]
+        expected = (count, part.stop - part.start, 3)
+        for tensor, label in ((positions, "positions"), (velocities, "velocities")):
+            if (
+                not isinstance(tensor, torch.Tensor)
+                or tuple(tensor.shape) != expected
+                or not tensor.is_contiguous()
+            ):
+                raise ValueError(
+                    f"MuJoCo deformable {name!r} {label} must be a contiguous tensor "
+                    f"of shape {expected}"
+                )
+        if count == 0:
+            return
+        if self._pool is None:
+            raise RuntimeError("deformable commits require a materialized MuJoCo backend")
+        qpos_rows = torch.as_tensor(positions, dtype=self._np_dtype).cpu().numpy()
+        qvel_rows = torch.as_tensor(velocities, dtype=self._np_dtype).cpu().numpy()
+        qadr = self._deformable_qpos_adr[name]
+        dadr = self._deformable_qvel_adr[name]
+        try:
+            for index, row in enumerate(rows):
+                for vertex in range(len(qadr)):
+                    self._qpos_view[row, qadr[vertex] : qadr[vertex] + 3] = qpos_rows[index, vertex]
+                    self._qpos_view[row, qadr[vertex] + 3 : qadr[vertex] + 7] = (1, 0, 0, 0)
+                    self._qvel_view[row, dadr[vertex] : dadr[vertex] + 3] = qvel_rows[index, vertex]
+                    self._qvel_view[row, dadr[vertex] + 3 : dadr[vertex] + 6] = 0.0
+            self._pool.forward()
+            self._publish_deformables()
+        except BaseException:
+            self._entity_faulted = True
+            raise
+
+    def set_deformable_force_tensor(self, name: str, forces: Any) -> None:
+        """Set persistent world-frame nodal forces as ``xfrc_applied`` on the vertex bodies.
+
+        MuJoCo applies ``xfrc_applied`` at the body frame origin, which is the
+        vertex, so no torque term is needed. Writes persist across steps and
+        resets until overwritten; a zero tensor clears them.
+        """
+        import torch
+
+        self._require_entity_healthy()
+        if name not in self._deformable_vertex_bodies:
+            raise KeyError(f"unknown MuJoCo deformable {name!r}")
+        expected = (self._num_envs, len(self._deformable_vertex_bodies[name]), 3)
+        if (
+            not isinstance(forces, torch.Tensor)
+            or tuple(forces.shape) != expected
+            or not forces.is_contiguous()
+        ):
+            raise ValueError(
+                f"MuJoCo deformable {name!r} forces must be a contiguous tensor of shape {expected}"
+            )
+        values = torch.as_tensor(forces, dtype=self._np_dtype).cpu().numpy()
+        xfrc = self._xfrc_view.reshape(self._num_envs, self._model.nbody, 6)
+        for index, body_id in enumerate(self._deformable_vertex_bodies[name]):
+            xfrc[:, body_id, :3] = values[:, index]
+            xfrc[:, body_id, 3:] = 0.0
+        self._pending_xfrc_applied[:] = xfrc.reshape(self._num_envs, -1)
+
+    def reset_deformables_tensor(self, env_indices: Any | None = None) -> None:
+        """Restore rest positions and zero nodal velocities for selected rows."""
+        import torch
+
+        rows = self._deformable_rows(env_indices)
+        for mesh in self._deformable_meshes:
+            count = int(len(rows))
+            rest = torch.tensor(np.asarray(mesh.vertices), dtype=torch.float32)
+            positions = rest.unsqueeze(0).expand(count, *rest.shape).contiguous()
+            self.set_deformable_state_tensor(
+                mesh.name, rows, positions, torch.zeros_like(positions)
+            )
+
+    def _deformable_rows(self, env_indices: Any) -> np.ndarray:
+        import torch
+
+        if env_indices is None:
+            return np.arange(self._num_envs, dtype=np.int64)
+        if isinstance(env_indices, torch.Tensor):
+            if env_indices.dtype == torch.bool:
+                return torch.flatnonzero(env_indices).cpu().numpy().astype(np.int64)
+            return env_indices.cpu().numpy().astype(np.int64)
+        return np.asarray(env_indices, dtype=np.int64)
+
     def get_sensor_names(self) -> tuple[str, ...]:
         """Return every public named sensor in lexicographic order, matching MJWarp."""
-        return tuple(sorted(self._sensor_views))
+        return (*sorted(self._sensor_views), *self._derived_deformable_sensor_names())
 
     def _get_sensor_category(self, name: str) -> SensorCategory:
         sensor_id = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_SENSOR, name)

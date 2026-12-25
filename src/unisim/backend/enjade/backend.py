@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from os import PathLike
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -39,7 +40,7 @@ from unisim.scene.config import SceneCfg, require_scene_composition_support
 
 from . import dependencies
 from .articulation import Articulation
-from .sources import model_root, resolve_source, simulation_config
+from .sources import mjcf_site_sensors, model_root, resolve_source, simulation_config
 from .tensor_io import TensorIO
 
 if TYPE_CHECKING:
@@ -101,20 +102,31 @@ class EnJadeBackend(SimBackend):
             raise ValueError("EnJade sensors require enjade_joint_io=True")
         if isinstance(scene, SceneCfg):
             require_scene_composition_support(scene, self.backend_type)
-            if Path(scene.model_file).suffix.lower() not in {".urdf", ".npz"}:
+            suffix = Path(scene.model_file).suffix.lower()
+            if suffix not in {".urdf", ".xml", ".npz"}:
                 raise ValueError(
-                    "enjade requires SceneCfg(model_file=...) with a .urdf or .npz file"
+                    "enjade requires SceneCfg(model_file=...) with a .urdf, .xml or .npz file"
                 )
             if (
                 scene.fragment_files
                 or scene.terrain is not None
-                or scene.entities
                 or scene.visual_model_file is not None
-                or scene.default_keyframe_name is not None
                 or scene.fixed_variant_plan is not None
             ):
                 raise NotImplementedError(
-                    "enjade supports one URDF or native model without scene overrides"
+                    "enjade supports one URDF, MJCF or native model without scene overrides"
+                )
+            # An MJCF keyframe is the task's initial pose; the bridge maps it
+            # onto URDFCfg.joint_positions. URDF-only scenes have no keyframes.
+            if scene.default_keyframe_name is not None and suffix != ".xml":
+                raise NotImplementedError(
+                    "enjade keyframes are only available through MJCF scene bridging"
+                )
+            # The MJCF bridge is fixed-base only; ``scene.entities`` is a UniLab
+            # joint/actuator declaration that EnJade reads from the URDF itself.
+            if suffix == ".xml" and enjade_fixed_base is False:
+                raise NotImplementedError(
+                    "EnJade MJCF bridging supports fixed-base articulations only"
                 )
         if enjade_device not in ("cuda", "cuda:0"):
             raise ValueError("EnJade uses cuda:0; select the GPU with CUDA_VISIBLE_DEVICES")
@@ -144,6 +156,14 @@ class EnJadeBackend(SimBackend):
         self._art: Articulation | None = None
         sdk, self._torch = dependencies.load_runtime(joint_io=enjade_joint_io)
         self._file: str | None
+        self._keyframe_name: str | None = (
+            scene.default_keyframe_name if isinstance(scene, SceneCfg) else None
+        )
+        # MJCF scenes are exported to URDF in an owned scratch directory that
+        # lives as long as the backend; closed with the backend.
+        self._urdf_workspace: TemporaryDirectory[str] | None = None
+        if isinstance(scene, SceneCfg) and Path(scene.model_file).suffix.lower() == ".xml":
+            self._urdf_workspace = TemporaryDirectory(prefix="unisim-enjade-urdf-")
         self._closed = False
         # Long-lived buffers must remain writable when rollout and reset
         # alternate between inference mode and normal Torch execution.
@@ -151,6 +171,9 @@ class EnJadeBackend(SimBackend):
             cfg = simulation_config(
                 sdk, enjade_simulation_cfg, sim_dt, enjade_sweeps, enjade_solver_inner
             )
+            if isinstance(scene, SceneCfg) and Path(scene.model_file).suffix.lower() == ".xml":
+                # Sites become EnJade link sensors before the articulation binds them.
+                enjade_sensors = mjcf_site_sensors(scene.model_file, enjade_sensors)
             source, self._file, root = resolve_source(
                 sdk,
                 scene,
@@ -159,6 +182,7 @@ class EnJadeBackend(SimBackend):
                 enjade_base_quaternion,
                 enjade_cloth,
                 enjade_planes,
+                self._urdf_workspace.name if self._urdf_workspace else None,
             )
             self._floating = root is not None
             if self._floating and not enjade_joint_io:
@@ -252,7 +276,13 @@ class EnJadeBackend(SimBackend):
                         "Update EnJade to the articulation reset build"
                     )
                 self._art = Articulation(
-                    self._torch, self._sim, self._run, self._io, root, enjade_sensors
+                    self._torch,
+                    self._sim,
+                    self._run,
+                    self._io,
+                    root,
+                    enjade_sensors,
+                    static_root=self._static_root_name(scene),
                 )
                 self._default = self._art.home
                 if body_state_required or tracked_body_names is not None:
@@ -333,6 +363,9 @@ class EnJadeBackend(SimBackend):
                 self._sim.close_viewer()
             self._art = None
             del self._io, self._run, self._sim
+        if self._urdf_workspace is not None:
+            self._urdf_workspace.cleanup()
+            self._urdf_workspace = None
 
     @property
     def model(self) -> Any:
@@ -431,10 +464,40 @@ class EnJadeBackend(SimBackend):
         return None
 
     def get_body_ids(self, names: Sequence[str]) -> np.ndarray:
-        return np.asarray([self.model.body_id(name) for name in names], dtype=np.int32)
+        # The fixed-base root link has no EnJade body; it resolves to a stable
+        # sentinel that tracked views serve as a constant pose row.
+        static_root = self._art.static_root if self._art is not None else None
+        nbody = len(self.model.body_names)
+        return np.asarray(
+            [
+                # A positive sentinel past the real body range: UniLab rejects
+                # negative ids, and no real body can collide with it.
+                nbody if name == static_root else self.model.body_id(name)
+                for name in names
+            ],
+            dtype=np.int32,
+        )
+
+    def get_site_ids(self, names: Sequence[str]) -> np.ndarray:
+        # EnJade has no native site object: MJCF sites were bound as ``position``
+        # link sensors, so a site resolves to a stable id drawn from the sensor
+        # namespace. UniLab only validates the id; the data path is the sensor.
+        sensors = self._art.sensors.views if self._art is not None else {}
+        resolved = []
+        for name in names:
+            if name not in sensors:
+                raise KeyError(f"Unknown EnJade site {name!r}; bound sites: {sorted(sensors)}")
+            resolved.append(sorted(sensors).index(name))
+        return np.asarray(resolved, dtype=np.int32)
 
     def get_keyframe_qpos(self, name: str) -> np.ndarray:
-        raise NotImplementedError("URDF has no named keyframes")
+        # A bridged MJCF keyframe became the URDF initial joint positions, so
+        # the scene's declared keyframe is exactly the default state.
+        if self._keyframe_name == name:
+            return self._default.copy()
+        if self._keyframe_name is None:
+            raise NotImplementedError("URDF has no named keyframes")
+        raise KeyError(f"EnJade bridged only keyframe {self._keyframe_name!r}, not {name!r}")
 
     def get_scene_model_file(self) -> str | None:
         return self._file
@@ -764,6 +827,19 @@ class EnJadeBackend(SimBackend):
             self._finish()
             if self._art is not None:
                 self._art.restore(mask)
+
+    def _static_root_name(self, scene: SceneCfg) -> str | None:
+        """The fixed-base root link that EnJade's URDF loader merges away, if any."""
+        if self._floating or not isinstance(scene, SceneCfg):
+            return None
+        path = str(scene.model_file)
+        if not path.lower().endswith(".xml"):
+            return None
+        import mujoco
+
+        spec = mujoco.MjSpec.from_file(path)
+        bodies = spec.worldbody.bodies
+        return bodies[0].name if bodies else None
 
     def _host_reset_default(self, env_ids: np.ndarray | None = None) -> None:
         self.reset_default(env_ids)

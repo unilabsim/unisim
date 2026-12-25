@@ -67,7 +67,10 @@ def test_invalid_setup(options):
 
 def test_unsupported_scene():
     with pytest.raises(ValueError, match="urdf"):
-        create_backend("enjade", SceneCfg(model_file="robot.xml"))
+        create_backend("enjade", SceneCfg(model_file="robot.stl"))
+    # MJCF scenes are bridged through URDF export, but only for fixed bases.
+    with pytest.raises(NotImplementedError, match="fixed-base"):
+        create_backend("enjade", SceneCfg(model_file="robot.xml"), enjade_fixed_base=False)
     with pytest.raises(NotImplementedError):
         create_backend(
             "enjade",
@@ -675,8 +678,7 @@ def test_bound_trajectory_owns_commands(arm, cuda):
     from enjade.model.trajectory import IndependentJointTrajectories, RecordedJointTrajectory
 
     tracks = [
-        RecordedJointTrajectory(np.array([[0], [x], [x]], dtype=np.float32))
-        for x in (0.1, -0.1)
+        RecordedJointTrajectory(np.array([[0], [x], [x]], dtype=np.float32)) for x in (0.1, -0.1)
     ]
     b = create_backend(
         "enjade",

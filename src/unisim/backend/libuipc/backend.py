@@ -40,6 +40,30 @@ from .device_io import DeviceIO, require_device_features
 from .fem import FemBatch
 
 
+def classify_site_sensors(mj: Any, model: Any) -> dict[str, tuple[int, Any]]:
+    """Return ``{name: (body_id, site_pos)}`` for every ``framepos`` site sensor.
+
+    libuipc publishes affine body transforms for its joint state, so a
+    ``framepos`` site sensor is a cheap projection of that state. Every other
+    authored MJCF sensor kind fails closed with its name and kind.
+    """
+    sites: dict[str, tuple[int, Any]] = {}
+    for sensor_id in range(model.nsensor):
+        kind = mj.mjtSensor(int(model.sensor_type[sensor_id]))
+        name = mj.mj_id2name(model, mj.mjtObj.mjOBJ_SENSOR, sensor_id) or f"#{sensor_id}"
+        if kind != mj.mjtSensor.mjSENS_FRAMEPOS:
+            raise NotImplementedError(
+                f"libuipc does not map MJCF sensor {name!r} of kind {kind.name}; "
+                "only framepos site sensors are projected from body transforms"
+            )
+        site_id = int(model.sensor_objid[sensor_id])
+        sites[name] = (
+            int(model.site_bodyid[site_id]),
+            np.asarray(model.site_pos[site_id], dtype=np.float32),
+        )
+    return sites
+
+
 class LibuipcBackend(SimBackend):
     """Native CUDA ABD/FEM with an explicit host-mediated effort/reset boundary.
 
@@ -157,8 +181,7 @@ class LibuipcBackend(SimBackend):
 
     def _build_metadata(self, mj: Any, scene: SceneCfg) -> None:
         model = self._model
-        if model.nsensor:
-            raise NotImplementedError("libuipc does not yet map authored MJCF sensors")
+        self._site_sensors = classify_site_sensors(mj, model)
         if not model.nu:
             raise ValueError("libuipc articulated training requires position actuators")
 
@@ -836,13 +859,24 @@ class LibuipcBackend(SimBackend):
         )
 
     def get_sensor_names(self) -> tuple[str, ...]:
-        """The derived deformable sensor namespace; libuipc maps no authored MJCF sensors."""
-        return self._derived_deformable_sensor_names()
+        """Authored ``framepos`` sites followed by the derived deformable namespace."""
+        return (*self._site_sensors, *self._derived_deformable_sensor_names())
 
     def get_sensor_view(self, name: str, device: Any | None = None) -> Any:
-        """Return one derived deformable sensor view on the declared device."""
+        """Return one ``framepos`` site or derived deformable sensor on the device.
+
+        Site sensors are projected from the affine body transforms libuipc
+        already publishes for joint state: ``world = R_body @ site_pos + p_body``.
+        """
         self._require_open()
         self._require_device(device)
+        site = self._site_sensors.get(name)
+        if site is not None:
+            body_id, offset = site
+            transforms, _ = self._articulation.get_body_state_tensor(self._device)
+            rotation = transforms[:, body_id, :3, :3].to(self._torch.float32)
+            position = transforms[:, body_id, :3, 3].to(self._torch.float32)
+            return rotation @ offset.to(rotation.device) + position
         derived = self._derived_deformable_sensor(name)
         if derived is None:
             raise KeyError(

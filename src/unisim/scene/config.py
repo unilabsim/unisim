@@ -157,9 +157,11 @@ def require_scene_composition_support(scene: SceneCfg | None, backend: str) -> N
     if scene.deformable_meshes and backend not in {
         "enjade",
         "genesis",
+        "libuipc",
+        "mjwarp",
+        "mujoco",
         "newton",
         "isaacsim",
-        "libuipc",
     }:
         raise NotImplementedError(f"{backend} does not support coupled SceneCfg deformable meshes")
     if scene.entity_assets:

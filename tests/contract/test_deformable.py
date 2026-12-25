@@ -136,7 +136,9 @@ def test_coupled_scene_contract_and_preflight(tet):
     with pytest.raises(ValueError, match="unique"):
         SceneCfg(model_file="robot.xml", deformable_meshes=(tet, tet))
     scene = SceneCfg(model_file="robot.xml", deformable_meshes=(tet,))
-    for name in ("fake", "mujoco"):
+    # Drake has no finite-element solver, so the composition guard refuses it
+    # before any runtime loads; fake never supports deformables.
+    for name in ("fake", "drake"):
         with pytest.raises(NotImplementedError, match="coupled SceneCfg"):
             create_backend(name, scene)
     newton = get_deformable_capabilities("newton", profile="coupled")
