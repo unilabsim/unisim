@@ -170,9 +170,10 @@ def require_scene_composition_support(scene: SceneCfg | None, backend: str) -> N
         # loader; it does not support a multi-entity/mirror composition.
         if (
             backend == "enjade"
-            and len(scene.entity_assets) == 1
-            and scene.entity_assets[0].mirror_of is None
-            and scene.entity_assets[0].root_mode == "prismatic"
+            and len(scene.entity_assets) == 2
+            and all(asset.mirror_of is None for asset in scene.entity_assets)
+            and scene.entity_assets[0].root_mode in {"fixed", "prismatic"}
+            and scene.entity_assets[1].kind == "rigid"
         ):
             return
         from unisim.capabilities import SupportLevel

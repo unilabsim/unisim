@@ -1550,6 +1550,16 @@ class IsaacSimBackend(MjcfSubprocessBackend):
         alias = self._require_cuda_sensor_aliases()[name]
         return arena.sensor_state[:, alias["slot"]]
 
+    def get_site_ids(self, names: Sequence[str]) -> np.ndarray:
+        """Resolve mapped site names through the worker's authored sensor namespace."""
+        available = set(self.get_sensor_names())
+        result: list[int] = []
+        for index, name in enumerate(names):
+            if name not in available:
+                raise KeyError(f"unknown IsaacSim site {name!r}")
+            result.append(index)
+        return np.asarray(result, dtype=np.int32)
+
     def get_tracked_body_views(
         self,
         body_names: Sequence[str] | None = None,

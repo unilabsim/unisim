@@ -77,6 +77,12 @@ def extract_mjcf_joint_layout(model_file: str) -> tuple[MjcfJointLayoutEntry, ..
     """
     model_path = Path(model_file).resolve()
     root = ET.parse(model_path).getroot()
+    default_joint_types: dict[str, str] = {}
+    for element in root.iter("default"):
+        classname = element.get("class")
+        joint = next((child for child in element if child.tag == "joint"), None)
+        if classname and joint is not None and joint.get("type"):
+            default_joint_types[classname] = joint.get("type") or "hinge"
     # MuJoCo merges every <worldbody> section — including those inlined from
     # <include> files — into one tree, so joints from all of them participate
     # in document order; stopping at the first section would drop included
@@ -108,7 +114,15 @@ def extract_mjcf_joint_layout(model_file: str) -> tuple[MjcfJointLayoutEntry, ..
             for joint, _, _ in _iter_mjcf_children(body, body_dir, body_stack):
                 if joint.tag not in ("joint", "freejoint"):
                     continue
-                kind = "free" if joint.tag == "freejoint" else (joint.get("type") or "hinge")
+                if joint.tag == "freejoint":
+                    kind = "free"
+                else:
+                    explicit_kind = joint.get("type")
+                    if explicit_kind is None:
+                        classname = joint.get("class") or body.get("childclass") or ""
+                        kind = default_joint_types.get(classname, "hinge")
+                    else:
+                        kind = explicit_kind
                 if kind not in _MJCF_JOINT_DOF_WIDTHS:
                     raise NotImplementedError(
                         f"MJCF playback joint-order validation does not support MJCF "

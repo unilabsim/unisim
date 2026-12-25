@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -25,12 +25,14 @@ class Articulation:
         root: int | None,
         sensors: Mapping[str, Mapping[str, Any]] | None = None,
         static_root: str | None = None,
+        static_names: Sequence[str] = (),
     ):
         self.t = torch
         # A fixed-base articulation's root link is merged away by EnJade's URDF
         # loader, yet UniLab tracks it as the entity root. Its world pose is the
         # constant base pose, so it is served as a static row instead of a body.
         self.static_root = static_root
+        self.static_names = frozenset(static_names)
         self.device = io.device
         self.sim = sim
         self.run = run
@@ -166,11 +168,14 @@ class Articulation:
         if (
             not names
             or len(set(names)) != len(names)
-            or any(k not in self.links and k != self.static_root for k in names)
+            or any(
+                k not in self.links and k not in self.static_names and k != self.static_root
+                for k in names
+            )
         ):
             raise ValueError(f"Expected unique URDF body names from {self.links}")
         self._bind_bodies()
-        if self.static_root in names:
+        if self.static_root in names or any(name in self.static_names for name in names):
             return self._tracked_with_static_root(names)
         if names == self.links:
             return TrackedBodyStateViews(names, self.pos, self.quat, self.lin, self.ang)
@@ -190,7 +195,7 @@ class Articulation:
 
     def _tracked_with_static_root(self, names: tuple[str, ...]) -> TrackedBodyStateViews:
         """Serve the fixed-base root as a constant identity row next to live bodies."""
-        live = tuple(k for k in names if k != self.static_root)
+        live = tuple(k for k in names if k not in self.static_names and k != self.static_root)
         key = names
         if key not in self._static_bindings:
             if live:
@@ -216,7 +221,7 @@ class Articulation:
             def publish() -> None:
                 row = 0
                 for index, name in enumerate(names):
-                    if name == self.static_root:
+                    if name in self.static_names or name == self.static_root:
                         dest.pos_w[:, index] = identity
                         dest.quat_w[:, index] = rest_quat
                         dest.lin_vel_w[:, index] = 0.0

@@ -291,6 +291,7 @@ class EnJadeBackend(SimBackend):
                     root,
                     enjade_sensors,
                     static_root=self._static_root_name(scene),
+                    static_names=self._static_composed_body_names(),
                 )
                 self._default = self._art.home
                 if body_state_required or tracked_body_names is not None:
@@ -518,17 +519,25 @@ class EnJadeBackend(SimBackend):
     def get_body_ids(self, names: Sequence[str]) -> np.ndarray:
         # The fixed-base root link has no EnJade body; it resolves to a stable
         # sentinel that tracked views serve as a constant pose row.
-        static_root = self._art.static_root if self._art is not None else None
         nbody = len(self.model.body_names)
-        return np.asarray(
-            [
-                # A positive sentinel past the real body range: UniLab rejects
-                # negative ids, and no real body can collide with it.
-                nbody if name == static_root else self.model.body_id(name)
-                for name in names
-            ],
-            dtype=np.int32,
-        )
+        static_names = tuple(self._static_composed_body_names())
+        static_ids = {name: nbody + index for index, name in enumerate(static_names)}
+        next_static = nbody + len(static_ids)
+        exact_native = set(self.model.body_names)
+        result = []
+        for name in names:
+            if name in static_ids:
+                result.append(static_ids[name])
+            elif name not in exact_native:
+                result.append(next_static)
+                next_static += 1
+            else:
+                native_id = self.model.body_id(name)
+                if native_id in result:
+                    native_id = next_static
+                    next_static += 1
+                result.append(native_id)
+        return np.asarray(result, dtype=np.int32)
 
     def get_site_ids(self, names: Sequence[str]) -> np.ndarray:
         # EnJade has no native site object: MJCF sites were bound as ``position``
@@ -906,6 +915,18 @@ class EnJadeBackend(SimBackend):
         spec = mujoco.MjSpec.from_file(path)
         bodies = spec.worldbody.bodies
         return bodies[0].name if bodies else None
+
+    def _static_composed_body_names(self) -> tuple[str, ...]:
+        if self._composed_scene is None:
+            return ()
+        native = set(self._sim.worlds[0].model.body_names) if self._sim is not None else set()
+        # Layout body names are local; UniLab's mapped selectors are qualified.
+        return tuple(
+            f"{entity.name}/{name}"
+            for entity in self._composed_scene.layout.entities
+            for name in entity.body_names
+            if f"{entity.name}/{name}" not in native
+        )
 
     def _host_reset_default(self, env_ids: np.ndarray | None = None) -> None:
         self.reset_default(env_ids)
