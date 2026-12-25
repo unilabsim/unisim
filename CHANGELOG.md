@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Validated the existing Newton FEM adapter with the pinned local runtime (`newton==1.5.1`, `warp-lang==1.17.0`, `mujoco==3.11.0`, `mujoco-warp==3.11.0`): coupled deformable state/force/reset tests pass. Added mapped-scene tracked/site sensor aliases and derived-sensor binding for UniLab task consumers. The libuipc adapter now accepts device-resident derived and framepos site sensors through its cold-path host reader and projects site offsets as tensors.
 - Added MuJoCo 4.2 flex injection for portable `SceneCfg.deformable_meshes` on both the CPU `mujoco` host bridge and MJWarp device-resident path. Flex vertex positions alias `flexvert_xpos`, velocities project from the vertex free-joint `qvel` columns, selected state commits write vertex `qpos`/`qvel`, and persistent nodal forces map to `xfrc_applied` / the MJWarp persistent body-force channel. The UniSim scene layout now records injected flex columns as externally owned rather than attaching them to an articulated entity.
 
 - EnJade now consumes UniLab-style MJCF scenes: the cold path composes `entity_assets`, exports the expanded MjSpec articulation to URDF (including fixed children, normalized MJCF quaternions, compiled inertia, capsule collision meshes and prismatic rail roots), maps sites to position sensors, maps MJCF keyframes to URDF initial joint positions, serves fixed-base roots as static tracked rows, and builds portable tetrahedra through native `Model.mesh` while shells continue through `ClothCfg`.

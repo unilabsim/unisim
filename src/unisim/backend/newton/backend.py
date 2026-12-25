@@ -2252,11 +2252,48 @@ class NewtonBackend(SimBackend):
     def get_sensor_names(self) -> tuple[str, ...]:
         """Authored sensor plans followed by the derived deformable sensor namespace."""
         authored = tuple(plan.name for plan in self._metadata.sensor_plans)
-        return (*authored, *self._derived_deformable_sensor_names())
+        aliases = tuple(
+            f"{self._composed_scene.layout.entities[0].name}/{name}"
+            for name in authored
+        ) if self._composed_scene is not None and self._composed_scene.layout.entities else ()
+        derived = self._derived_deformable_sensor_names()
+        if self._coupled_deformables is not None and not derived:
+            from unisim.backend.deformable import derived_deformable_sensor_names
+
+            mesh_names = tuple(mesh.name for mesh in self._coupled_deformables.meshes)
+            mesh_counts = {
+                mesh.name: len(mesh.vertices) for mesh in self._coupled_deformables.meshes
+            }
+            derived = derived_deformable_sensor_names(mesh_names, mesh_counts)
+        tracked = tuple(
+            f"track_{field}_{name}"
+            for name in self._body_ids
+            for field in ("pos_w_", "quat_w_", "linvel_w_", "angvel_w_")
+        )
+        return (*authored, *aliases, *tracked, *derived)
+
+    def get_site_ids(self, names: Sequence[str]) -> np.ndarray:
+        """Resolve authored frame sensors used as UniLab site selectors."""
+        available = set(self.get_sensor_names())
+        result: list[int] = []
+        for index, name in enumerate(names):
+            local = str(name).split("/", 1)[-1]
+            if local not in available:
+                raise KeyError(f"unknown Newton site sensor {name!r}")
+            result.append(index)
+        return np.asarray(result, dtype=np.int32)
 
     def get_sensor_view(self, name: str, device: Any | None = None) -> Any:
         """Return a live device view for the negotiated G1 sensor subset."""
 
+        local_name = str(name).split("/", 1)[-1]
+        if local_name in {plan.name for plan in self._metadata.sensor_plans}:
+            name = local_name
+        elif str(name).startswith("track_"):
+            prefix, body_name = self._tensor_tracked_body_request(str(name))
+            if prefix is not None:
+                candidate = local_name if local_name in self._body_ids else body_name
+                name = prefix + candidate
         derived = self._derived_deformable_sensor(name)
         if derived is not None:
             self._tensor_device(device)
@@ -4627,6 +4664,19 @@ class NewtonBackend(SimBackend):
         return self._sensor_cache[:, address : address + dim]
 
     def _bind_sensor_data_reader(self, names: tuple[str, ...]) -> SensorReadFn:
+        if any(name.startswith(("deformable:", "vertex:", "track_")) for name in names):
+            def read_derived() -> np.ndarray:
+                import torch
+                values = [self.get_sensor_view(name) for name in names]
+                return (
+                    torch.cat(
+                        [value.reshape(self._num_envs, -1) for value in values], dim=1
+                    )
+                    .detach()
+                    .cpu()
+                    .numpy()
+                )
+            return read_derived
         try:
             slots = [self._sensor_slots[name] for name in names]
         except KeyError as exc:

@@ -876,7 +876,10 @@ class LibuipcBackend(SimBackend):
             transforms, _ = self._articulation.get_body_state_tensor(self._device)
             rotation = transforms[:, body_id, :3, :3].to(self._torch.float32)
             position = transforms[:, body_id, :3, 3].to(self._torch.float32)
-            return rotation @ offset.to(rotation.device) + position
+            import torch
+
+            offset_tensor = torch.as_tensor(offset, dtype=rotation.dtype, device=rotation.device)
+            return rotation @ offset_tensor + position
         derived = self._derived_deformable_sensor(name)
         if derived is None:
             raise KeyError(
@@ -884,6 +887,26 @@ class LibuipcBackend(SimBackend):
                 f"{', '.join(self.get_sensor_names()) or '<none>'}"
             )
         return derived
+
+    def _bind_sensor_data_reader(self, names: tuple[str, ...]) -> Any:
+        if any(
+            name.startswith(("deformable:", "vertex:", "track_"))
+            or name in self._site_sensors
+            for name in names
+        ):
+            def read() -> np.ndarray:
+                import torch
+
+                values = [self.get_sensor_view(name) for name in names]
+                return (
+                    torch.cat([value.reshape(self.num_envs, -1) for value in values], dim=1)
+                    .detach()
+                    .cpu()
+                    .numpy()
+                )
+
+            return read
+        return super()._bind_sensor_data_reader(names)
 
     def materialize(self) -> None:
         self._require_open()
