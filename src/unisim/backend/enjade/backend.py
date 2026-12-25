@@ -6,7 +6,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from os import PathLike
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -100,7 +99,6 @@ class EnJadeBackend(SimBackend):
             _positive(enjade_cache_capacity, "enjade_cache_capacity")
         if enjade_sensors and not enjade_joint_io:
             raise ValueError("EnJade sensors require enjade_joint_io=True")
-        self._urdf_workspace: TemporaryDirectory[str] | None = None
         self._composed_scene: Any | None = None
         self._public_actuator_names: tuple[str, ...] | None = None
         if isinstance(scene, SceneCfg) and not scene.model_file and scene.entity_assets:
@@ -113,8 +111,6 @@ class EnJadeBackend(SimBackend):
                     f"{owner.name}/{name}" for name in owner.actuator_names
                 )
             scene = replace(scene, model_file=self._composed_scene.model_file, entity_assets=())
-        if isinstance(scene, SceneCfg) and Path(scene.model_file).suffix.lower() == ".xml":
-            self._urdf_workspace = TemporaryDirectory(prefix="unisim-enjade-urdf-")
         if isinstance(scene, SceneCfg):
             require_scene_composition_support(scene, self.backend_type)
             suffix = Path(scene.model_file).suffix.lower()
@@ -194,7 +190,7 @@ class EnJadeBackend(SimBackend):
                 enjade_base_quaternion,
                 enjade_cloth,
                 enjade_planes,
-                self._urdf_workspace.name if self._urdf_workspace else None,
+                None,
             )
             self._floating = root is not None
             if self._floating and not enjade_joint_io:
@@ -375,9 +371,6 @@ class EnJadeBackend(SimBackend):
                 self._sim.close_viewer()
             self._art = None
             del self._io, self._run, self._sim
-        if self._urdf_workspace is not None:
-            self._urdf_workspace.cleanup()
-            self._urdf_workspace = None
         if self._composed_scene is not None:
             self._composed_scene.close()
             self._composed_scene = None
@@ -550,8 +543,8 @@ class EnJadeBackend(SimBackend):
         return np.asarray(resolved, dtype=np.int32)
 
     def get_keyframe_qpos(self, name: str) -> np.ndarray:
-        # A bridged MJCF keyframe became the URDF initial joint positions, so
-        # the scene's declared keyframe is exactly the default state.
+        # A native MJCF keyframe became the initial joint positions, so the
+        # scene's declared keyframe is exactly the default state.
         if self._keyframe_name == name:
             return self._default.copy()
         if self._keyframe_name is None:

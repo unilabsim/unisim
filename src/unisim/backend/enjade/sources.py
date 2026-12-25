@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from os import PathLike
 from pathlib import Path
 from typing import Any
@@ -12,12 +12,39 @@ import numpy as np
 from unisim.scene.config import SceneCfg
 from unisim.scene.deformables import DeformableMesh
 
-from .mjcf import (
-    MjcfTranslationError,
-    collect_site_sensors,
-    translate_spec_to_urdf,
-    write_urdf,
-)
+
+@dataclass(frozen=True)
+class MjcfSiteSensor:
+    name: str
+    body: str
+    offset: tuple[float, float, float]
+
+
+def collect_mjcf_site_sensors(path: str) -> list[MjcfSiteSensor]:
+    """Collect named MJCF sites for EnJade link-position sensor binding."""
+    import mujoco
+
+    spec = mujoco.MjSpec.from_file(path)
+    if not spec.worldbody.bodies:
+        return []
+    sites: list[MjcfSiteSensor] = []
+
+    def walk(body: Any) -> None:
+        for site in body.sites:
+            if site.name:
+                sites.append(
+                    MjcfSiteSensor(
+                        site.name,
+                        body.name,
+                        (float(site.pos[0]), float(site.pos[1]), float(site.pos[2])),
+                    )
+                )
+        for child in body.bodies:
+            walk(child)
+
+    for body in spec.worldbody.bodies:
+        walk(body)
+    return sites
 
 
 def simulation_config(
@@ -108,51 +135,106 @@ def model_root(model: Any) -> int | None:
 
 
 def mjcf_site_sensors(path: str, sensors: Any) -> dict[str, dict[str, Any]]:
-    """Translate the MJCF scene's sites into EnJade ``position`` link sensors.
-
-    A site at ``pos`` on body ``B`` becomes ``{kind: position, link: B, offset:
-    pos}`` so the fingertip sensors of the UniLab MJCF task pattern work on
-    EnJade without a hand-written ``enjade_sensors`` block. User-declared
-    sensors win a name clash, and a site without a name is skipped.
-    """
-    import mujoco
-
-    spec = mujoco.MjSpec.from_file(path)
-    sites = collect_site_sensors(spec)
+    """Translate named MJCF sites into EnJade position link sensors."""
     merged: dict[str, dict[str, Any]] = {
         name: dict(value) for name, value in (sensors or {}).items()
     }
-    for site in sites:
-        if site.name and site.name not in merged:
-            merged[site.name] = {"kind": "position", "link": site.body, "offset": list(site.offset)}
+    for site in collect_mjcf_site_sensors(path):
+        if site.name not in merged:
+            merged[site.name] = {
+                "kind": "position",
+                "link": site.body,
+                "offset": list(site.offset),
+            }
     return merged
 
 
-def mjcf_robot_urdf(path: str, workspace: str | PathLike[str]) -> str:
-    """Translate the MJCF articulation at ``path`` into a URDF under ``workspace``.
+def _tetrahedral_model(sdk: Any, mesh: DeformableMesh) -> Any:
+    """Build one native EnJade Model.mesh from the portable tet declaration."""
+    vertices = np.asarray(mesh.vertices, dtype=np.float32)
+    elements = np.asarray(mesh.elements, dtype=np.int32)
+    corners = vertices[elements]
+    volumes = np.abs(np.linalg.det(corners[:, 1:] - corners[:, :1]) / 6.0)
+    masses = np.zeros(len(vertices), dtype=np.float32)
+    for element, volume in zip(elements, volumes, strict=True):
+        masses[element] += float(mesh.density * volume / 4.0)
+    if not np.isfinite(masses).all() or (masses <= 0).any():
+        raise ValueError(f"tetrahedral mesh {mesh.name!r} has invalid lumped vertex mass")
+    model = sdk.Model.mesh(
+        vertices,
+        tets=elements,
+        mass=masses,
+        solid=(float(mesh.youngs_modulus), float(mesh.poisson_ratio), 0.0),
+        planes=[(0.0, 0.0, 1.0, 0.0)],
+        name=mesh.name,
+    )
+    model._object_ranges = {mesh.name: (0, len(vertices))}
+    return model
 
-    EnJade loads robots only through URDF. The MJCF scene is compiled with
-    ``MjSpec`` so ``<include>`` and ``<default>`` are already expanded, then
-    exported link by link; capsule collision geoms become trimesh meshes next
-    to the URDF. The returned path is what ``sdk.URDFCfg`` consumes.
-    """
-    import mujoco
 
-    source = Path(path).resolve(strict=True)
-    workspace = Path(workspace)
-    workspace.mkdir(parents=True, exist_ok=True)
-    spec = mujoco.MjSpec.from_file(str(source))
-    tree, _ = translate_spec_to_urdf(spec, asset_dir=workspace)
-    urdf = write_urdf(tree, workspace / f"{source.stem}.urdf")
-    return str(urdf)
+def _shell_model(sdk: Any, mesh: DeformableMesh) -> Any:
+    """Build a native EnJade shell model without an intermediate URDF."""
+    from enjade.model.materials import ShellMaterial
+
+    if mesh.thickness is None:
+        raise ValueError(f"shell mesh {mesh.name!r} declares no thickness")
+    material = ShellMaterial(
+        young=float(mesh.youngs_modulus),
+        poisson=float(mesh.poisson_ratio),
+        thickness=float(mesh.thickness),
+        density=float(mesh.density),
+    )
+    model = material.create_model(
+        np.asarray(mesh.vertices, dtype=np.float32),
+        np.asarray(mesh.elements, dtype=np.int32),
+        name=mesh.name,
+    )
+    model._object_ranges = {mesh.name: (0, len(mesh.vertices))}
+    return model
+
+
+def _resolve_mjcf_scene(
+    sdk: Any,
+    scene: SceneCfg,
+    fixed: bool | None,
+    position: Any,
+    quaternion: Any,
+    cloth: Any,
+    planes: Any,
+    workspace: str | PathLike[str] | None,
+) -> tuple[Any, str | None, int | None]:
+    """Bridge a UniLab-style MJCF scene fragment onto the native EnJade SceneCfg."""
+    if scene.fragment_files:
+        raise NotImplementedError(
+            "enjade consumes one merged MJCF model_file; expand fragment_files upstream first"
+        )
+    path = str(Path(scene.model_file).resolve(strict=True))
+    if fixed is False:
+        raise NotImplementedError("EnJade MJCF bridging supports fixed-base articulations only")
+    from enjade.model.robot import load_mjcf
+
+    keyframes = None
+    if scene.default_keyframe_name is not None:
+        keyframes = mjcf_keyframe_joint_positions(path, scene.default_keyframe_name)
+    robot_model = load_mjcf(
+        path,
+        fixed_base=True,
+        position=(0, 0, 0) if position is None else position,
+        quaternion=(1, 0, 0, 0) if quaternion is None else quaternion,
+        joint_positions=keyframes,
+        analytic=True,
+        self_collision=False,
+    )
+    if len(scene.deformable_meshes) > 1:
+        raise NotImplementedError("EnJade native MJCF bridge currently accepts one deformable mesh")
+    if scene.deformable_meshes:
+        mesh = scene.deformable_meshes[0]
+        soft_model = _tetrahedral_model(sdk, mesh) if mesh.is_volume else _shell_model(sdk, mesh)
+        return robot_model.to_model(soft_model), path, None
+    return robot_model.to_model(), path, None
 
 
 def mjcf_keyframe_joint_positions(path: str, keyframe: str) -> dict[str, float]:
-    """Return ``{joint_name: qpos}`` for one named MJCF keyframe.
-
-    Scalar hinge/slide joints map one value each; any other joint type in the
-    keyframe fails closed because the URDF bridge cannot carry it.
-    """
     import mujoco
 
     model = mujoco.MjSpec.from_file(path).compile()
@@ -160,17 +242,14 @@ def mjcf_keyframe_joint_positions(path: str, keyframe: str) -> dict[str, float]:
     if key_id < 0:
         raise ValueError(f"MJCF scene has no keyframe {keyframe!r}")
     qpos = np.asarray(model.key_qpos[key_id], dtype=np.float64)
-    positions: dict[str, float] = {}
+    result: dict[str, float] = {}
     for joint_id in range(model.njnt):
         kind = mujoco.mjtJoint(int(model.jnt_type[joint_id]))
         if kind not in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE):
-            raise MjcfTranslationError(
-                f"keyframe {keyframe!r} spans a {kind.name} joint; the URDF bridge "
-                "carries only hinge and slide joints"
-            )
+            raise ValueError(f"keyframe {keyframe!r} contains unsupported joint {kind.name}")
         name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, joint_id)
-        positions[name] = float(qpos[model.jnt_qposadr[joint_id]])
-    return positions
+        result[name] = float(qpos[model.jnt_qposadr[joint_id]])
+    return result
 
 
 def resolve_source(
@@ -197,107 +276,31 @@ def resolve_source(
                     "SceneCfg.deformable_meshes would duplicate them"
                 )
             model, _, root = resolve_source(
-                sdk, sdk.Model.load(path), fixed, position, quaternion, cloth, planes
+                sdk, sdk.Model.load(path), fixed, position, quaternion, cloth, planes, workspace
             )
             return model, path, root
-        cloth = portable_cloth(sdk, scene.deformable_meshes, cloth)
+        if scene.entity_assets:
+            raise ValueError("EnJade entity_assets scenes must have a composed model_file")
         robot = sdk.URDFCfg(
             path=path,
             fixed_base=True if fixed is None else fixed,
             position=(0, 0, 0) if position is None else position,
             quaternion=(1, 0, 0, 0) if quaternion is None else quaternion,
         )
+        cloth = portable_cloth(sdk, scene.deformable_meshes, cloth)
         source = sdk.SceneCfg(robot=robot, cloth=dict(cloth or {}), planes=dict(planes or {}))
         return source, path, None if robot.fixed_base else 0
-
     if not isinstance(scene, (sdk.SceneCfg, sdk.Model)):
         raise TypeError("Expected unisim.SceneCfg, enjade.SceneCfg or enjade.Model")
     if any(value is not None for value in (position, quaternion, cloth, planes)):
         raise ValueError("Set base pose, cloth and planes on the native EnJade scene or model")
     if isinstance(scene, sdk.Model):
         root = model_root(scene)
-        path = None
-    else:
-        if scene.robot is None:
-            raise ValueError("UniSim requires an articulated robot in enjade.SceneCfg")
-        path = str(Path(scene.robot.path).resolve(strict=True))
-        root = None if scene.robot.fixed_base else 0
+        return scene, None, root
+    if scene.robot is None:
+        raise ValueError("UniSim requires an articulated robot in enjade.SceneCfg")
+    native_path = str(Path(scene.robot.path).resolve(strict=True))
+    root = None if scene.robot.fixed_base else 0
     if fixed is not None and fixed != (root is None):
         raise ValueError("enjade_fixed_base conflicts with the native EnJade scene or model")
-    return scene, path, root
-
-
-def _tetrahedral_model(sdk: Any, mesh: DeformableMesh) -> Any:
-    """Build one native EnJade Model.mesh from the portable tet declaration."""
-    vertices = np.asarray(mesh.vertices, dtype=np.float32)
-    elements = np.asarray(mesh.elements, dtype=np.int32)
-    corners = vertices[elements]
-    volumes = np.abs(np.linalg.det(corners[:, 1:] - corners[:, :1]) / 6.0)
-    masses = np.zeros(len(vertices), dtype=np.float32)
-    for element, volume in zip(elements, volumes, strict=True):
-        masses[element] += float(mesh.density * volume / 4.0)
-    if not np.isfinite(masses).all() or (masses <= 0).any():
-        raise ValueError(f"tetrahedral mesh {mesh.name!r} has invalid lumped vertex mass")
-    return sdk.Model.mesh(
-        vertices,
-        tets=elements,
-        mass=masses,
-        solid=(float(mesh.youngs_modulus), float(mesh.poisson_ratio), 0.0),
-        planes=[(0.0, 0.0, 1.0, 0.0)],
-        name=mesh.name,
-    )
-
-
-def _resolve_mjcf_scene(
-    sdk: Any,
-    scene: SceneCfg,
-    fixed: bool | None,
-    position: Any,
-    quaternion: Any,
-    cloth: Any,
-    planes: Any,
-    workspace: str | PathLike[str] | None,
-) -> tuple[Any, str | None, int | None]:
-    """Bridge a UniLab-style MJCF scene fragment onto the native EnJade SceneCfg."""
-    if scene.fragment_files:
-        raise NotImplementedError(
-            "enjade consumes one merged MJCF model_file; expand fragment_files upstream first"
-        )
-    path = str(Path(scene.model_file).resolve(strict=True))
-    if fixed is False:
-        raise NotImplementedError("EnJade MJCF bridging supports fixed-base articulations only")
-    robot_path = mjcf_robot_urdf(path, workspace or Path(path).parent / ".enjade_urdf")
-    joint_positions = None
-    if scene.default_keyframe_name is not None:
-        joint_positions = mjcf_keyframe_joint_positions(path, scene.default_keyframe_name)
-    robot = sdk.URDFCfg(
-        path=robot_path,
-        fixed_base=True,
-        position=(0, 0, 0) if position is None else position,
-        quaternion=(1, 0, 0, 0) if quaternion is None else quaternion,
-        joint_positions=joint_positions,
-    )
-    if any(mesh.is_volume for mesh in scene.deformable_meshes):
-        # EnJade's SceneCfg compiler authors shells only. Volumetric portable
-        # meshes use the same native Model.mesh primitive as the prepared .npz
-        # path, then merge the loaded MJCF/URDF articulation into that model.
-        from enjade.model.robot import load_urdf
-
-        if any(not mesh.is_volume for mesh in scene.deformable_meshes):
-            raise NotImplementedError(
-                "EnJade MJCF bridging cannot mix portable tet and shell meshes in one model"
-            )
-        robot_model = load_urdf(
-            robot_path,
-            fixed_base=True,
-            position=robot.position,
-            quaternion=robot.quaternion,
-            joint_positions=robot.joint_positions,
-            analytic=True,
-            self_collision=False,
-        )
-        soft_model = _tetrahedral_model(sdk, scene.deformable_meshes[0])
-        return robot_model.to_model(soft_model), path, None
-    cloth = portable_cloth(sdk, scene.deformable_meshes, cloth)
-    source = sdk.SceneCfg(robot=robot, cloth=dict(cloth or {}), planes=dict(planes or {}))
-    return source, path, None
+    return scene, native_path, root
