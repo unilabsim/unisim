@@ -708,6 +708,18 @@ class MuJoCoBackend(RenderProjection, SimBackend):
        hardcoded FULLPHYSICS offsets exist anywhere in the adapter.
     """
 
+    # Portable FEM state. Class-level defaults keep ``object.__new__``
+    # constructions (contract tests) valid without a rigid-only scene path.
+    _deformable_meshes: tuple[DeformableMesh, ...] = ()
+    _deformable_vertex_bodies: dict[str, list[int]] = {}
+    _deformable_qpos_adr: dict[str, np.ndarray] = {}
+    _deformable_qvel_adr: dict[str, np.ndarray] = {}
+    _deformable_slices: dict[str, slice] = {}
+    _deformable_pos_cache: dict[str, Any] = {}
+    _deformable_vel_cache: dict[str, Any] = {}
+    _deformable_vel_index: dict[str, np.ndarray] = {}
+    _deformable_pos_view: Any = None
+
     _fixed_variant_build: _FixedVariantBuild | None = None
     _floating_root_servos: dict[str, FloatingRootServo] = {}
     _native_floating_root_servos: dict[str, mjbatch.FloatingRootServo] = {}
@@ -737,10 +749,10 @@ class MuJoCoBackend(RenderProjection, SimBackend):
         self._entity_faulted = False
         self._entity_closed = False
         # Portable FEM meshes become MuJoCo flex objects at model compile time.
-        self._deformable_meshes: tuple[DeformableMesh, ...] = tuple(scene.deformable_meshes)
-        self._deformable_vertex_bodies: dict[str, list[int]] = {}
-        self._deformable_qpos_adr: dict[str, np.ndarray] = {}
-        self._deformable_qvel_adr: dict[str, np.ndarray] = {}
+        self._deformable_meshes = tuple(scene.deformable_meshes)
+        self._deformable_vertex_bodies = {}
+        self._deformable_qpos_adr = {}
+        self._deformable_qvel_adr = {}
         original_scene = scene
         physical_entities = {
             entity.name: entity for entity in scene.entity_assets if entity.mirror_of is None
