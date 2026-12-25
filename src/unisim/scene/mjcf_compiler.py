@@ -218,9 +218,7 @@ _COMPOSITE_BASE_RULE = (
 _IDENTITY_QUAT = (1.0, 0.0, 0.0, 0.0)
 
 
-def composite_floating_base_joints(
-    model: mujoco.MjModel, root_body: int
-) -> tuple[int, ...] | str:
+def composite_floating_base_joints(model: mujoco.MjModel, root_body: int) -> tuple[int, ...] | str:
     """Return the ordered composite-base joint ids below ``root_body``.
 
     A composite floating base is a single chain of exactly three slide joints
@@ -249,8 +247,7 @@ def composite_floating_base_joints(
         if len(joint_ids) < 3:
             if len(joints) != 1 or int(model.jnt_type[joints[0]]) != slide:
                 return (
-                    f"{_COMPOSITE_BASE_RULE}; chain body {name!r} must own exactly one "
-                    "slide joint"
+                    f"{_COMPOSITE_BASE_RULE}; chain body {name!r} must own exactly one slide joint"
                 )
             axis = tuple(float(value) for value in model.jnt_axis[joints[0]])
             if axis != _COMPOSITE_BASE_AXES[len(joint_ids)]:
@@ -271,10 +268,7 @@ def composite_floating_base_joints(
             index for index in range(1, int(model.nbody)) if int(model.body_parentid[index]) == body
         )
         if len(children) != 1:
-            return (
-                f"{_COMPOSITE_BASE_RULE}; chain body {name!r} must have exactly one "
-                "child body"
-            )
+            return f"{_COMPOSITE_BASE_RULE}; chain body {name!r} must have exactly one child body"
         body = children[0]
 
 
@@ -393,6 +387,14 @@ def load_entity_source(
                 )
         if entity.root_mode == "fixed" and (free or list(root.joints) or root.mocap):
             raise ValueError(f"fixed entity {entity.name!r} requires a fixed root body")
+        if entity.root_mode == "prismatic" and (free or list(root.joints) or root.mocap):
+            # A tool on a rail: the compiler mounts the clean-rooted asset on a
+            # slide body it creates, so the rail is an ordinary joint the task
+            # drives by name. The asset root itself must stay joint-less.
+            raise ValueError(
+                f"prismatic entity {entity.name!r} requires a fixed root body; the "
+                "compiler adds the rail"
+            )
         if entity.root_mode == "kinematic" and other:
             raise NotImplementedError("kinematic articulation joints are not implemented")
     # Compile before changing root/actuation topology. This resolves source
@@ -701,6 +703,7 @@ def validate_uniform_entity_variant_layout_summaries(
 
 _CONTENT_TYPE_ATTRIBUTE = re.compile(r' content_type="[^"]*"')
 
+
 def _serialize_spec_xml(spec: mujoco.MjSpec) -> str:
     """Serialize a spec without the cache-state-dependent content_type hint.
 
@@ -718,9 +721,7 @@ def _serialize_spec_xml(spec: mujoco.MjSpec) -> str:
     re-inserted.
     """
     xml = _CONTENT_TYPE_ATTRIBUTE.sub("", spec.to_xml())
-    authored = {
-        mesh.name: int(mesh.maxhullvert) for mesh in spec.meshes if mesh.maxhullvert >= 4
-    }
+    authored = {mesh.name: int(mesh.maxhullvert) for mesh in spec.meshes if mesh.maxhullvert >= 4}
     if not authored:
         return xml
     root = ET.fromstring(xml)
@@ -952,11 +953,7 @@ def _load_sensor_fragments(scene: SceneCfg) -> tuple[_SensorFragment, ...]:
                             f"portable sensor fragment {path} contact sensor {name!r} "
                             "body pairs require data='found force pos' num='1'"
                         )
-                    if (
-                        body1.count("/") != 1
-                        or body2.count("/") != 1
-                        or body1 == body2
-                    ):
+                    if body1.count("/") != 1 or body2.count("/") != 1 or body1 == body2:
                         raise ValueError(
                             f"portable sensor fragment {path} contact sensor {name!r} "
                             "requires distinct bodies in entity/local-name form"
@@ -1127,8 +1124,7 @@ def _merge_keys(
                 ctrl[target_id] = source.key_ctrl[key_id, source_id]
                 source_joint_id = int(source.actuator_trnid[source_id, 0])
                 if (
-                    int(source.actuator_biastype[source_id])
-                    == int(mujoco.mjtBias.mjBIAS_AFFINE)
+                    int(source.actuator_biastype[source_id]) == int(mujoco.mjtBias.mjBIAS_AFFINE)
                     and source.actuator_biasprm[source_id, 1] != 0
                     and source.actuator_gainprm[source_id, 0] != 0
                     and int(source.jnt_type[source_joint_id])
@@ -1257,7 +1253,42 @@ def _compose_variant_realization(job: _VariantComposeJob) -> _VariantComposeResu
         for name, value in entity_options.items():
             setattr(assembled.option, name, value.item() if value.ndim == 0 else value)
         assembled.option.timestep = job.sim_dt
-        assembled.attach(spec, prefix=entity.name + "/", frame=assembled.worldbody.add_frame())
+        if entity.root_mode == "prismatic":
+            # Mount the asset on a rail: a body directly under the world carrying
+            # one slide joint, named after the entity's public ``lift`` joint.
+            # The entity's declared mount pose is the rail body's origin so the
+            # asset sits where a fixed mount would put it.
+            rail = assembled.worldbody.add_body(
+                name=f"{entity.name}/lift",
+                pos=list(entity.initial_state.position),
+                quat=list(entity.initial_state.quaternion),
+            )
+            rail.add_joint(
+                name=f"{entity.name}/lift",
+                type=mujoco.mjtJoint.mjJNT_SLIDE,
+                axis=list(entity.root_axis or (0.0, 0.0, 1.0)),
+                range=list(entity.root_range or (0.0, 0.0)),
+            )
+            # The rail gets its own position servo so the task drives it like any
+            # other joint; gains suit a rail carrying a hand-sized payload.
+            lower, upper = entity.root_range or (0.0, 0.0)
+            # MjSpec.add_actuator is the general form; a ``<position>`` servo is
+            # gainprm=[kp, 0, 0] with biastype affine and biasprm=[0, -kp, -kv].
+            kp, kv = 2000.0, 80.0
+            assembled.add_actuator(
+                name=f"{entity.name}/lift",
+                target=f"{entity.name}/lift",
+                trntype=mujoco.mjtTrn.mjTRN_JOINT,
+                gaintype=mujoco.mjtGain.mjGAIN_FIXED,
+                gainprm=[kp] + [0.0] * 9,
+                biastype=mujoco.mjtBias.mjBIAS_AFFINE,
+                biasprm=[0.0, -kp, -kv] + [0.0] * 7,
+                ctrlrange=[lower, upper],
+                forcerange=[-100.0, 100.0],
+            )
+            assembled.attach(spec, prefix=entity.name + "/", frame=rail.add_frame())
+        else:
+            assembled.attach(spec, prefix=entity.name + "/", frame=assembled.worldbody.add_frame())
         if job.uniform and is_variant_target:
             _unscope_uniform_variant_meshes(assembled, entity.name)
     _add_contact_excludes(assembled, job.contact_excludes)

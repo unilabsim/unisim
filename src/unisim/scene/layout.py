@@ -164,7 +164,7 @@ class EntityLayout:
             raise ValueError("entity name must match [A-Za-z][A-Za-z0-9_-]*")
         if self.kind not in ("rigid", "articulation"):
             raise ValueError("entity kind must be rigid or articulation")
-        if self.root_mode not in ("fixed", "floating", "kinematic"):
+        if self.root_mode not in ("fixed", "floating", "kinematic", "prismatic"):
             raise ValueError("root_mode must be fixed, floating or kinematic")
         _names(self.body_names, "body_names")
         _name(self.root_body, "root_body")
@@ -519,6 +519,14 @@ class CompiledSceneLayout:
                 patch.root_pose is not None or patch.root_velocity is not None
             ):
                 raise ValueError(f"fixed entity {entity.name!r} does not allow root writes")
+            if entity.root_mode == "prismatic" and (
+                patch.root_pose is not None or patch.root_velocity is not None
+            ):
+                # The rail is an ordinary joint; the mount itself never moves.
+                raise ValueError(
+                    f"prismatic entity {entity.name!r} does not allow root writes; drive "
+                    "its slide joint through the joint state instead"
+                )
             if entity.root_mode == "kinematic" and patch.root_velocity is not None:
                 raise ValueError(f"kinematic entity {entity.name!r} does not allow root velocity")
             joints = (

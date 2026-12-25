@@ -17,7 +17,7 @@ from unisim.dr.types import FixedVariantPlan, ModelSourceDescriptor
 
 AssetFormat = Literal["mjcf", "urdf", "usd", "superdex_bot"]
 EntityKind = Literal["articulation", "rigid"]
-RootMode = Literal["fixed", "floating", "kinematic"]
+RootMode = Literal["fixed", "floating", "kinematic", "prismatic"]
 
 
 def _entity_name(name: str) -> None:
@@ -130,6 +130,11 @@ class SceneEntitySpec:
     self_collision: bool = False
     gravity_disabled: bool | None = None
     joint_velocity_limits: dict[str, float] | None = None
+    # ``prismatic`` mounts: the rail axis in the mount frame and its travel
+    # ``[lower, upper]`` in metres. The rail becomes an ordinary named joint
+    # ``lift`` on a mount body directly above the entity root.
+    root_axis: tuple[float, float, float] | None = None
+    root_range: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         _entity_name(self.name)
@@ -137,8 +142,8 @@ class SceneEntitySpec:
             raise ValueError(f"unsupported source format {self.asset_format!r}")
         if self.kind not in ("articulation", "rigid"):
             raise ValueError("entity kind must be articulation or rigid")
-        if self.root_mode not in ("fixed", "floating", "kinematic"):
-            raise ValueError("root_mode must be fixed, floating or kinematic")
+        if self.root_mode not in ("fixed", "floating", "kinematic", "prismatic"):
+            raise ValueError("root_mode must be fixed, floating, kinematic or prismatic")
         if not isinstance(self.initial_state, EntityInitialState):
             raise TypeError("initial_state must be EntityInitialState")
         if not isinstance(self.collision_enabled, bool):
@@ -153,6 +158,23 @@ class SceneEntitySpec:
         object.__setattr__(self, "joint_velocity_limits", limits)
         if limits is not None and (self.kind != "articulation" or self.mirror_of is not None):
             raise ValueError("joint_velocity_limits requires a physical articulation entity")
+        if self.root_mode == "prismatic":
+            axis = np.asarray(self.root_axis if self.root_axis is not None else (), dtype=float)
+            travel = self.root_range
+            if axis.shape != (3,) or not np.isfinite(axis).all() or np.linalg.norm(axis) <= 0:
+                raise ValueError("prismatic entity requires a finite nonzero root_axis")
+            if (
+                travel is None
+                or len(travel) != 2
+                or not np.isfinite(travel).all()
+                or travel[0] >= travel[1]
+            ):
+                raise ValueError("prismatic entity requires root_range [lower, upper]")
+            object.__setattr__(
+                self, "root_axis", tuple(float(v) for v in axis / np.linalg.norm(axis))
+            )
+        elif self.root_axis is not None or self.root_range is not None:
+            raise ValueError("root_axis/root_range apply only to prismatic entities")
         if self.mirror_of is None:
             if not isinstance(self.source, ModelSourceDescriptor):
                 raise TypeError("physical entity source must be ModelSourceDescriptor")

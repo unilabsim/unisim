@@ -154,7 +154,7 @@ class SceneSourceProvenance:
             raise ValueError("scene source digest must be 64 hexadecimal characters")
         if self.entity_kind not in {"articulation", "rigid"}:
             raise ValueError("invalid scene source entity kind")
-        if self.root_mode not in {"fixed", "floating", "kinematic"}:
+        if self.root_mode not in {"fixed", "floating", "kinematic", "prismatic"}:
             raise ValueError("invalid scene source root mode")
         if type(self.collision_enabled) is not bool:
             raise TypeError("scene source collision_enabled must be boolean")
