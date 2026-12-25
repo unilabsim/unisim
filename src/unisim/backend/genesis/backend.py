@@ -46,6 +46,8 @@ from unisim.backend.base import (
     unsupported_debug_overlay_error,
 )
 from unisim.backend.genesis.deformable import add_declared_fem_entity
+from unisim.capabilities import CapabilityReport
+from unisim.capabilities.deformables import get_deformable_capabilities
 from unisim.dr.types import (
     INTERVAL_TERM_BODY_ANGULAR_VELOCITY_DELTA,
     INTERVAL_TERM_BODY_FORCE,
@@ -2479,6 +2481,12 @@ class GenesisBackend(SimBackend):
 
     def get_deformable_names(self) -> tuple[str, ...]:
         return tuple(mesh.name for mesh in self._deformable_meshes)
+
+    def get_deformable_capabilities(self, *, profile: str = "default") -> CapabilityReport:
+        """Report the Genesis coupled FEM profile when meshes are present."""
+        if profile == "default" and self._deformable_meshes:
+            return get_deformable_capabilities("genesis", profile="coupled")
+        return super().get_deformable_capabilities()
 
     def get_deformable_views(self, name: str, device: Any | None = None) -> Mapping[str, Any]:
         self._require_state("deformable state views")

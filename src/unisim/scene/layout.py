@@ -369,6 +369,12 @@ class CompiledSceneLayout:
     nu: int
     nbody: int
     ngeom: int = 0
+    # Generalized columns owned by no entity: the free joints of injected
+    # deformable (flex) vertices. They are published through the deformable
+    # contract, not the entity joint layout, so the coverage check treats them
+    # as covered without binding them to any entity.
+    external_qpos: tuple[int, ...] = ()
+    external_qvel: tuple[int, ...] = ()
     schema_version: ClassVar[int] = 3
 
     def __post_init__(self) -> None:
@@ -379,6 +385,7 @@ class CompiledSceneLayout:
         _names(tuple(entity.name for entity in self.entities), "entity names")
         for field in ("nq", "nv", "nu", "nbody", "ngeom"):
             object.__setattr__(self, field, _integer(getattr(self, field), field))
+        external = {"qpos_indices": self.external_qpos, "qvel_indices": self.external_qvel}
         for field, size, complete in (
             ("qpos_indices", self.nq, True),
             ("qvel_indices", self.nv, True),
@@ -386,11 +393,15 @@ class CompiledSceneLayout:
             ("body_ids", self.nbody, False),
         ):
             columns = tuple(i for entity in self.entities for i in getattr(entity, field))
-            _indices(columns, field)
+            _indices(columns + external.get(field, ()), field)
             if any(i >= size for i in columns):
                 raise ValueError(f"{field} exceeds its declared dimension {size}")
-            if complete and len(columns) != size:
+            if complete and len(columns) + len(external.get(field, ())) != size:
                 raise ValueError(f"{field} must completely cover its declared dimension {size}")
+        for field in ("qpos_indices", "qvel_indices"):
+            owned = {i for entity in self.entities for i in getattr(entity, field)}
+            if owned & set(external[field]):
+                raise ValueError(f"external {field} overlap an entity's columns")
         geom_count = sum(len(entity.geoms) for entity in self.entities)
         if geom_count != self.ngeom:
             raise ValueError("declared geoms must completely cover ngeom")

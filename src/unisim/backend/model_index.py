@@ -339,6 +339,9 @@ class CompiledModelIndex:
                     actual_q, actual_v = self.free_root_layout(prefix + entity.root_body)
                 if actual_q != entity.root_qpos_indices or actual_v != entity.root_qvel_indices:
                     raise ValueError("entity floating root columns differ from native addresses")
+            elif entity.root_mode == "prismatic":
+                if not root_body_joints or root.mocap_id >= 0:
+                    raise ValueError("entity prismatic root differs from native rail joint")
             elif root_body_joints or (entity.root_mode == "kinematic") != (root.mocap_id >= 0):
                 raise ValueError("entity fixed/kinematic root mode differs from native root")
             native_joints = tuple(
@@ -377,5 +380,12 @@ class CompiledModelIndex:
                     or native_actuator.trnid[0] != self.joint_id(prefix + target_name)
                 ):
                     raise ValueError("entity actuator mapping differs from native transmission")
-        if assigned != set(range(1, self.nbody)):
+        # MuJoCo flex injection adds one free-joint body per deformable vertex
+        # directly under the world. Those bodies are owned by the deformable
+        # contract rather than an articulated entity layout.
+        external_flex_bodies = {
+            body.id for body in self.bodies if "__v" in body.name
+        }
+        owned_body_ids = set(range(1, self.nbody)) - external_flex_bodies
+        if set(assigned) != owned_body_ids:
             raise ValueError("entity layout leaves native physical bodies unowned")

@@ -67,6 +67,7 @@ from unisim.backend.graph_capture import (
     warp_stream_from_torch,
 )
 from unisim.backend.model_index import CompiledModelIndex
+from unisim.capabilities.deformables import get_deformable_capabilities
 from unisim.capabilities.inspection import (
     ConfigurationField,
     ConfigurationProvenance,
@@ -1038,7 +1039,18 @@ class MjwarpBackend(RenderProjection, SimBackend):
 
         assert self._composed_scene is not None
         layout = compile_scene_layout(self._cpu_model, scene.entity_assets)
-        self._composed_scene.layout.require_same_layout(layout)
+        if self._deformable_meshes:
+            # Flex vertices are injected after the portable composition pass
+            # and own additional qpos/qvel/body columns outside every entity.
+            # The entity topology and public addresses must remain identical,
+            # while the compiled dimensions grow by the external flex columns.
+            if self._composed_scene.layout.entities != layout.entities:
+                raise ValueError(
+                    "scene entity layouts differ after portable flex injection"
+                )
+            self._composed_scene = replace(self._composed_scene, layout=layout)
+        else:
+            self._composed_scene.layout.require_same_layout(layout)
         self._entity_layout = layout
         self._compiled_index.validate_entity_layout(layout)
         self._entity_reset_impacts = bind_reset_impacts(
@@ -1071,7 +1083,14 @@ class MjwarpBackend(RenderProjection, SimBackend):
         for file in files:
             model = self._mujoco.MjModel.from_xml_path(file)
             file_layout = compile_scene_layout(model, scene.entity_assets)
-            if uniform:
+            if self._deformable_meshes:
+                # The source file is the pre-injection model; its dimensions do
+                # not include the externally owned flex vertex bodies. Entity
+                # topology must still agree, while the compiled injected model
+                # carries the final qpos/qvel/body dimensions.
+                if file_layout.entities != layout.entities:
+                    raise ValueError("source and injected entity layouts differ")
+            elif uniform:
                 core_layout.require_same_layout(_layout_without_geoms(file_layout))
             else:
                 layout.require_same_layout(file_layout)
@@ -3527,6 +3546,10 @@ class MjwarpBackend(RenderProjection, SimBackend):
                 return slice(offset, offset + count)
             offset += count
         raise KeyError(f"unknown mjwarp deformable {name!r}")
+
+    def get_deformable_capabilities(self, *, profile: str = "default") -> Any:
+        selected = "coupled" if profile == "default" else profile
+        return get_deformable_capabilities("mjwarp", profile=selected)
 
     def get_deformable_names(self) -> tuple[str, ...]:
         return tuple(mesh.name for mesh in self._deformable_meshes)

@@ -165,6 +165,16 @@ def require_scene_composition_support(scene: SceneCfg | None, backend: str) -> N
     }:
         raise NotImplementedError(f"{backend} does not support coupled SceneCfg deformable meshes")
     if scene.entity_assets:
+        # EnJade's cold-path MJCF bridge supports one physical MJCF
+        # articulation (fixed-base) and translates it to its native URDF
+        # loader; it does not support a multi-entity/mirror composition.
+        if (
+            backend == "enjade"
+            and len(scene.entity_assets) == 1
+            and scene.entity_assets[0].mirror_of is None
+            and scene.entity_assets[0].root_mode == "prismatic"
+        ):
+            return
         from unisim.capabilities import SupportLevel
         from unisim.capabilities.inventory import get_adapter_capabilities
 

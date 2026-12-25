@@ -100,6 +100,21 @@ class EnJadeBackend(SimBackend):
             _positive(enjade_cache_capacity, "enjade_cache_capacity")
         if enjade_sensors and not enjade_joint_io:
             raise ValueError("EnJade sensors require enjade_joint_io=True")
+        self._urdf_workspace: TemporaryDirectory[str] | None = None
+        self._composed_scene: Any | None = None
+        self._public_actuator_names: tuple[str, ...] | None = None
+        if isinstance(scene, SceneCfg) and not scene.model_file and scene.entity_assets:
+            from unisim.scene.mjcf_compiler import compose_scene
+
+            self._composed_scene = compose_scene(scene, num_envs, float(sim_dt or 0.01))
+            if self._composed_scene.layout.entities:
+                owner = self._composed_scene.layout.entities[0]
+                self._public_actuator_names = tuple(
+                    f"{owner.name}/{name}" for name in owner.actuator_names
+                )
+            scene = replace(scene, model_file=self._composed_scene.model_file, entity_assets=())
+        if isinstance(scene, SceneCfg) and Path(scene.model_file).suffix.lower() == ".xml":
+            self._urdf_workspace = TemporaryDirectory(prefix="unisim-enjade-urdf-")
         if isinstance(scene, SceneCfg):
             require_scene_composition_support(scene, self.backend_type)
             suffix = Path(scene.model_file).suffix.lower()
@@ -161,9 +176,6 @@ class EnJadeBackend(SimBackend):
         )
         # MJCF scenes are exported to URDF in an owned scratch directory that
         # lives as long as the backend; closed with the backend.
-        self._urdf_workspace: TemporaryDirectory[str] | None = None
-        if isinstance(scene, SceneCfg) and Path(scene.model_file).suffix.lower() == ".xml":
-            self._urdf_workspace = TemporaryDirectory(prefix="unisim-enjade-urdf-")
         self._closed = False
         # Long-lived buffers must remain writable when rollout and reset
         # alternate between inference mode and normal Torch execution.
@@ -366,6 +378,32 @@ class EnJadeBackend(SimBackend):
         if self._urdf_workspace is not None:
             self._urdf_workspace.cleanup()
             self._urdf_workspace = None
+        if self._composed_scene is not None:
+            self._composed_scene.close()
+            self._composed_scene = None
+
+    def get_scene_layout(self) -> Any:
+        """Return the portable layout when an entity_assets scene was composed."""
+        if self._composed_scene is not None:
+            return self._composed_scene.layout
+        raise NotImplementedError("EnJade native URDF scenes do not expose a composed layout")
+
+    def get_entity_default_state(
+        self, entity: str, env_ids: Sequence[int] | np.ndarray | None = None
+    ) -> Mapping[str, np.ndarray]:
+        """Return the bridged MJCF entity's default joint state for UniLab resets."""
+        from unisim.scene.entity_state import entity_state_snapshot, selected_state_rows
+
+        layout = self.get_scene_layout()
+        owner = layout.get_entity(entity)
+        rows = selected_state_rows(env_ids, self._count)
+        qpos = np.broadcast_to(self._default, (self._count, len(self._default))).copy()
+        qvel = np.zeros_like(qpos)
+        # A prismatic mount has no public root columns; its root state is the
+        # fixed world mount, while the lift joint is in owner.joints.
+        roots = np.zeros((self._count, 13), dtype=np.float32)
+        roots[:, 3] = 1.0
+        return entity_state_snapshot(owner, qpos[rows], qvel[rows], roots[rows])
 
     @property
     def model(self) -> Any:
@@ -433,7 +471,11 @@ class EnJadeBackend(SimBackend):
         return PublicStateWidths(len(self._default), self.num_dof_vel + 6 * self._floating)
 
     def get_actuator_names(self) -> tuple[str, ...]:
-        return self._names
+        # In a composed MJCF scene, UniLab names actuators from the source
+        # model (e.g. ``right_finger1_joint1_actuator``), while EnJade's URDF
+        # controller is keyed by joint names. The alias list preserves the
+        # source actuator namespace without changing the native control width.
+        return self._public_actuator_names or self._names
 
     def get_actuator_joint_names(self) -> tuple[str, ...]:
         return self._names
@@ -460,8 +502,25 @@ class EnJadeBackend(SimBackend):
         return np.tile(np.array([-np.inf, np.inf], dtype=np.float32), (self.num_actuators, 1))
 
     def get_joint_range(self, *, names: Sequence[str] | None = None) -> np.ndarray | None:
-        self._reject_named_joint_ranges(names, "get_joint_range")
-        return None
+        if names is None:
+            return None
+        available = set(self._names)
+        if self._composed_scene is not None:
+            available.update(
+                joint.name.split("/", 1)[-1]
+                for entity in self._composed_scene.layout.entities
+                for joint in entity.joints
+            )
+        resolved: list[str] = []
+        for name in names:
+            local = str(name).split("/", 1)[-1]
+            if local not in available:
+                raise KeyError(f"Unknown EnJade joint {name!r}")
+            resolved.append(local)
+        # EnJade's URDF loader does not publish scalar joint limits on its
+        # public model. Return the contract's unlimited sentinel; task action
+        # clips remain the authoritative policy bounds.
+        return np.full((len(resolved), 2), [-np.inf, np.inf], dtype=np.float32)
 
     def get_body_ids(self, names: Sequence[str]) -> np.ndarray:
         # The fixed-base root link has no EnJade body; it resolves to a stable
@@ -606,15 +665,29 @@ class EnJadeBackend(SimBackend):
             ("track_angvel_w_", "ang_vel_w"),
         ):
             if name.startswith(prefix):
-                return getattr(self.get_tracked_body_views((name[len(prefix) :],), device), field)[
-                    :, 0
-                ]
+                body_name = name[len(prefix) :]
+                if self._art is not None and body_name not in self._art.links:
+                    matches = [link for link in self._art.links if link.endswith("/" + body_name)]
+                    if len(matches) == 1:
+                        body_name = matches[0]
+                return getattr(self.get_tracked_body_views((body_name,), device), field)[:, 0]
         raise KeyError(f"Unknown EnJade sensor {name}")
 
     def get_sensor_names(self) -> tuple[str, ...]:
         """Configured EnJade sensors followed by the derived deformable sensor namespace."""
         authored = tuple(self._art.sensors.views) if self._art is not None else ()
-        return (*authored, *self._derived_deformable_sensor_names())
+        tracked_names = tuple(self._tracked_names or ())
+        # The Manager may request entity-qualified body names from a composed
+        # scene. EnJade's native articulation stores local names, so publish
+        # both forms in the sensor namespace.
+        local_names = tuple(self._art.links) if self._art is not None else ()
+        tracked_names = tuple(dict.fromkeys((*tracked_names, *local_names)))
+        tracked = tuple(
+            f"track_{field}_{name}"
+            for name in tracked_names
+            for field in ("pos_w", "quat_w", "linvel_w", "angvel_w")
+        )
+        return (*authored, *tracked, *self._derived_deformable_sensor_names())
 
     def _bind_sensor_data_reader(self, names: tuple[str, ...]) -> SensorReadFn:
         # SensorView validates host snapshots. Tensor consumers read the live views directly.

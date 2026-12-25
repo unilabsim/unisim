@@ -314,12 +314,27 @@ def translate_spec_to_urdf(
             for joint in joints:
                 robot.append(_joint_to_urdf(joint, parent_name, body.name, body))
         elif body.joints:
-            raise MjcfTranslationError(
-                f"root body {body.name!r} carries joints; EnJade needs a fixed-base articulation"
-            )
+            # A composed UniLab prismatic entity has a compiler-created slide
+            # on the root mount body. Export it as a normal URDF joint from a
+            # synthetic fixed world link; EnJade then drives it like any other
+            # joint while the vendor asset remains untouched.
+            unsupported = [
+                joint
+                for joint in body.joints
+                if joint.type.name not in ("mjJNT_HINGE", "mjJNT_SLIDE")
+            ]
+            if unsupported:
+                raise MjcfTranslationError(
+                    f"root body {body.name!r} carries {unsupported[0].type.name}; "
+                    "EnJade supports only revolute and prismatic joints"
+                )
+            for joint in body.joints:
+                robot.append(_joint_to_urdf(joint, "world", body.name, body))
         for child in body.bodies:
             walk(child, body.name)
 
+    if root.joints:
+        robot.insert(0, ET.Element("link", name="world"))
     walk(root, None)
     return ET.ElementTree(robot), sites
 

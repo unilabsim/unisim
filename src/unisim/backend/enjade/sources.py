@@ -227,6 +227,27 @@ def resolve_source(
     return scene, path, root
 
 
+def _tetrahedral_model(sdk: Any, mesh: DeformableMesh) -> Any:
+    """Build one native EnJade Model.mesh from the portable tet declaration."""
+    vertices = np.asarray(mesh.vertices, dtype=np.float32)
+    elements = np.asarray(mesh.elements, dtype=np.int32)
+    corners = vertices[elements]
+    volumes = np.abs(np.linalg.det(corners[:, 1:] - corners[:, :1]) / 6.0)
+    masses = np.zeros(len(vertices), dtype=np.float32)
+    for element, volume in zip(elements, volumes, strict=True):
+        masses[element] += float(mesh.density * volume / 4.0)
+    if not np.isfinite(masses).all() or (masses <= 0).any():
+        raise ValueError(f"tetrahedral mesh {mesh.name!r} has invalid lumped vertex mass")
+    return sdk.Model.mesh(
+        vertices,
+        tets=elements,
+        mass=masses,
+        solid=(float(mesh.youngs_modulus), float(mesh.poisson_ratio), 0.0),
+        planes=[(0.0, 0.0, 1.0, 0.0)],
+        name=mesh.name,
+    )
+
+
 def _resolve_mjcf_scene(
     sdk: Any,
     scene: SceneCfg,
@@ -249,7 +270,6 @@ def _resolve_mjcf_scene(
     joint_positions = None
     if scene.default_keyframe_name is not None:
         joint_positions = mjcf_keyframe_joint_positions(path, scene.default_keyframe_name)
-    cloth = portable_cloth(sdk, scene.deformable_meshes, cloth)
     robot = sdk.URDFCfg(
         path=robot_path,
         fixed_base=True,
@@ -257,5 +277,27 @@ def _resolve_mjcf_scene(
         quaternion=(1, 0, 0, 0) if quaternion is None else quaternion,
         joint_positions=joint_positions,
     )
+    if any(mesh.is_volume for mesh in scene.deformable_meshes):
+        # EnJade's SceneCfg compiler authors shells only. Volumetric portable
+        # meshes use the same native Model.mesh primitive as the prepared .npz
+        # path, then merge the loaded MJCF/URDF articulation into that model.
+        from enjade.model.robot import load_urdf
+
+        if any(not mesh.is_volume for mesh in scene.deformable_meshes):
+            raise NotImplementedError(
+                "EnJade MJCF bridging cannot mix portable tet and shell meshes in one model"
+            )
+        robot_model = load_urdf(
+            robot_path,
+            fixed_base=True,
+            position=robot.position,
+            quaternion=robot.quaternion,
+            joint_positions=robot.joint_positions,
+            analytic=True,
+            self_collision=False,
+        )
+        soft_model = _tetrahedral_model(sdk, scene.deformable_meshes[0])
+        return robot_model.to_model(soft_model), path, None
+    cloth = portable_cloth(sdk, scene.deformable_meshes, cloth)
     source = sdk.SceneCfg(robot=robot, cloth=dict(cloth or {}), planes=dict(planes or {}))
     return source, path, None

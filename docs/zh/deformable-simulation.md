@@ -4,6 +4,8 @@
 
 UniSim 为 Newton VBD、Isaac Sim PhysX、libuipc、Genesis FEM、SuperDex 和 EnJade 提供有限元网格场景契约。通过 `create_deformable_backend()` 创建独立软体场景，或将 `DeformableSceneCfg` 传入标准 `create_backend()` 工厂。两者均返回 `DeformableBackend` 契约。使用 `SceneCfg.deformable_meshes` 和现有 `SimBackend` 生命周期，在支持的刚柔耦合配置中同时仿真软体网格和关节机器人。
 
+MuJoCo 4.2 和 MJWarp 使用与刚体任务相同的 UniLab 场景交互路径。`SceneCfg.deformable_meshes` 在 MJCF 场景片段合并后注入 `MjSpec`：每个节点成为一个 free-joint body，网格成为带 Neo-Hookean 体积或薄壳弹性的原生 flex。任务的 `model_file`、`entity_assets`、`entities`、site 传感器、动作和 Manager reset 逻辑保持不变；适配器只负责 flex 翻译和节点外力生命周期。
+
 ## 构建和推进场景
 
 ```python

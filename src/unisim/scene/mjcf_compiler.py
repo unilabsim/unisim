@@ -470,6 +470,27 @@ def load_entity_source(
     return spec, original_model, provenance
 
 
+def _external_deformable_columns(model: mujoco.MjModel) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """qpos/qvel columns of flex vertex bodies, which no entity owns.
+
+    The MuJoCo-family adapters inject declared meshes as flex objects whose
+    vertices are free-joint bodies named ``<mesh>__v<i>`` directly under the
+    world. Their joints are published through the deformable contract rather
+    than the entity layout, so the scene layout records them as external.
+    """
+    qpos: list[int] = []
+    qvel: list[int] = []
+    for body in range(model.nbody):
+        name = str(model.body(body).name)
+        if "__v" not in name or int(model.body_parentid[body]) != 0:
+            continue
+        start, count = int(model.body_jntadr[body]), int(model.body_jntnum[body])
+        for joint in range(start, start + count):
+            qpos.extend(range(int(model.jnt_qposadr[joint]), int(model.jnt_qposadr[joint]) + 7))
+            qvel.extend(range(int(model.jnt_dofadr[joint]), int(model.jnt_dofadr[joint]) + 6))
+    return tuple(qpos), tuple(qvel)
+
+
 def compile_scene_layout(
     model: mujoco.MjModel, entities: tuple[SceneEntitySpec, ...]
 ) -> CompiledSceneLayout:
@@ -578,8 +599,16 @@ def compile_scene_layout(
                 geoms=tuple(geoms),
             )
         )
+    external_qpos, external_qvel = _external_deformable_columns(model)
     return CompiledSceneLayout(
-        tuple(layouts), model.nq, model.nv, model.nu, model.nbody, model.ngeom
+        tuple(layouts),
+        model.nq,
+        model.nv,
+        model.nu,
+        model.nbody,
+        model.ngeom,
+        external_qpos=external_qpos,
+        external_qvel=external_qvel,
     )
 
 

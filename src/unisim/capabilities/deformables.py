@@ -83,8 +83,8 @@ def get_deformable_capabilities(
 def _coupled_capabilities(backend_type: str) -> CapabilityReport:
     exact = SupportLevel.EXACT
     unsupported = SupportLevel.UNSUPPORTED
-    coupled = backend_type in {"newton", "isaacsim", "enjade", "libuipc"}
-    portable = backend_type in {"newton", "isaacsim", "libuipc"}
+    coupled = backend_type in {"mjwarp", "newton", "isaacsim", "enjade", "libuipc"}
+    portable = backend_type in {"mjwarp", "newton", "isaacsim", "libuipc"}
     newton = backend_type == "newton"
     libuipc = backend_type == "libuipc"
     features = (
@@ -139,9 +139,9 @@ def _coupled_capabilities(backend_type: str) -> CapabilityReport:
         ),
         (
             "deformable.force.tensor",
-            exact if newton or libuipc else unsupported,
+            exact if backend_type in {"mjwarp", "newton", "libuipc"} else unsupported,
             "Persistent native nodal forces"
-            if newton
+            if backend_type in {"mjwarp", "newton"}
             else "CUDA tensor controls with explicit host effort ingress"
             if libuipc
             else "No native device nodal force channel",

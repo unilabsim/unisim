@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Added MuJoCo 4.2 flex injection for portable `SceneCfg.deformable_meshes` on both the CPU `mujoco` host bridge and MJWarp device-resident path. Flex vertex positions alias `flexvert_xpos`, velocities project from the vertex free-joint `qvel` columns, selected state commits write vertex `qpos`/`qvel`, and persistent nodal forces map to `xfrc_applied` / the MJWarp persistent body-force channel. The UniSim scene layout now records injected flex columns as externally owned rather than attaching them to an articulated entity.
+
+- EnJade now consumes UniLab-style MJCF scenes: the cold path composes `entity_assets`, exports the expanded MjSpec articulation to URDF (including fixed children, normalized MJCF quaternions, compiled inertia, capsule collision meshes and prismatic rail roots), maps sites to position sensors, maps MJCF keyframes to URDF initial joint positions, serves fixed-base roots as static tracked rows, and builds portable tetrahedra through native `Model.mesh` while shells continue through `ClothCfg`.
+
+- Added `root_mode="prismatic"` to the portable scene contract. A clean-rooted asset is mounted under a compiler-created slide body with a named `lift` joint and position actuator; the rail remains an ordinary entity joint so existing UniLab Manager/action/reset interaction logic applies unchanged. Flex vertex bodies are external scene columns and are excluded from articulated ownership checks.
+
+- libuipc projects authored MJCF `framepos` site sensors from its published affine body transforms; unsupported authored sensor kinds continue to fail closed. Derived deformable and tracked-body sensor names are exempt from MJCF sensor pruning.
+
 - Added the backend-neutral derived deformable sensor namespace: every coupled adapter with `get_deformable_views` (EnJade, Newton, Isaac Sim, libuipc, Genesis) serves `deformable:<mesh>` as a fixed-address `(N, 12)` nodal summary and `vertex:<mesh>:<i>` as a one-node position alias through `get_sensor_view`, `get_sensor_names` and `get_sensor_inventory`, so downstream named-sensor consumers no longer depend on a backend-private deformable sensor kind. Summaries republish in place once per step or state commit, and EnJade reserves those prefixes for its own CUDA-graph sensors.
 
 - Added the Genesis 1.3.3 coupled FEM profile: `SceneCfg.deformable_meshes` registers declared-topology `FEMEntity` subclasses whose `sample()` keeps the declared vertices and elements instead of TetGen refinement, skins one visual geom from the declared boundary, publishes persistent device nodal caches after every step, and commits selected rows through the native per-vertex kernels. Tetrahedra and triangle shells couple with the MJCF articulation in the same scene; nodal forces stay unsupported.

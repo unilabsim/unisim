@@ -4,6 +4,8 @@
 
 UniSim provides a finite-element scene contract for meshes simulated by Newton VBD, Isaac Sim PhysX, libuipc, Genesis FEM, SuperDex or EnJade. Use `create_deformable_backend()` for a standalone deformable scene, or pass `DeformableSceneCfg` to the standard `create_backend()` factory. Both return the `DeformableBackend` contract. Use `SceneCfg.deformable_meshes` and the existing `SimBackend` lifecycle to simulate meshes together with articulated robots in supported coupled profiles.
 
+MuJoCo 4.2 and MJWarp use the same UniLab scene interaction path as rigid tasks. `SceneCfg.deformable_meshes` is injected into the `MjSpec` after the MJCF scene fragments are composed: each vertex becomes a free-joint body and the mesh becomes a native flex object with Neo-Hookean volume or shell elasticity. This keeps the task's `model_file`, `entity_assets`, `entities`, site sensors, actions and Manager reset logic unchanged; the adapter owns only the flex translation and external nodal-force lifecycle.
+
 ## Construct and step a scene
 
 ```python
