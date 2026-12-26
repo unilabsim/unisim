@@ -3488,6 +3488,22 @@ class MotrixBackend(SimBackend):
             ids.append(int(bid))
         return np.array(ids, dtype=np.int32)
 
+    def get_body_root_ids(self) -> np.ndarray:
+        """Return kinematic tree root body ID per body."""
+        if self._portable_mode:
+            layout = self.get_scene_layout()
+            max_id = max(
+                (int(body_id) for entity in layout.entities for body_id in entity.body_ids),
+                default=-1,
+            )
+            roots = np.zeros((max_id + 1,), dtype=np.int32)
+            for entity in layout.entities:
+                root_id = int(entity.body_ids[entity.body_names.index(entity.root_body)])
+                for body_id in entity.body_ids:
+                    roots[int(body_id)] = root_id
+            return roots
+        return np.zeros((int(self._model.num_links),), dtype=np.int32)
+
     def get_site_ids(self, names: Sequence[str]) -> np.ndarray:
         ids: list[int] = []
         for name in names:

@@ -54,13 +54,17 @@ def materialize_scene(
     *,
     add_body_sensors: bool = False,
     tracked_body_names: Sequence[str] | None = None,
+    active_sensor_names: Sequence[str] | None = None,
 ) -> MjwarpSceneContext:
     """Resolve a flat, fragment, or generated-terrain scene before CUDA model upload.
 
-    When ``add_body_sensors`` is set, world-frame body tracking sensors are
-    injected into the resolved model on the cold path (same helper as the
-    MuJoCo backend) so the host profile can serve body kinematics from its
-    per-step sensor cache without extra device transfers.
+    When ``add_body_sensors`` is set, the tracked body names are resolved on the
+    cold path without injecting ``mjSENS_FRAME*`` XML sensors; ``MjwarpBackend``
+    reads body kinematics directly from native ``mujoco_warp.Data`` arrays
+    (``xpos``, ``xquat``, ``cvel``, ``subtree_com``). When ``active_sensor_names``
+    is provided, every other XML sensor is pruned via ``MjSpec.delete`` before
+    model compilation so unused sensors (especially ``<contact>`` sensors) incur
+    zero step/refresh overhead.
     """
     if scene is None or not scene.model_file:
         raise ValueError("MjwarpBackend requires SceneCfg.model_file")
@@ -71,6 +75,11 @@ def materialize_scene(
             raise NotImplementedError(
                 "mjwarp backend does not yet support fixed_variant_plan combined with "
                 "generated terrain."
+            )
+        if active_sensor_names is not None:
+            raise NotImplementedError(
+                "mjwarp backend does not yet support active_sensor_names combined with "
+                "fixed_variant_plan."
             )
         source_model_file = str(scene.fixed_variant_plan.variants[0].model_file)
         if add_body_sensors:
@@ -137,14 +146,28 @@ def materialize_scene(
         visual_model_file = source_model_file
 
     if add_body_sensors:
-        from unisim.backend.mujoco.xml import bind_tracking_sensors
+        from unisim.backend.mujoco.xml import get_named_bodies
 
-        source_model_file, _tracked_body_ids, valid_bnames = bind_tracking_sensors(
+        _body_ids, valid_bnames = get_named_bodies(source_model_file)
+        if tracked_body_names is not None:
+            requested = tuple(tracked_body_names)
+            known = set(valid_bnames)
+            missing = [name for name in requested if name not in known]
+            if missing:
+                raise ValueError(
+                    f"tracked_body_names reference bodies missing from the model: {missing}"
+                )
+            valid_bnames = list(requested)
+        resolved_tracked_body_names = tuple(valid_bnames)
+
+    if active_sensor_names is not None:
+        from unisim.backend.mujoco.xml import prune_unused_sensors
+
+        source_model_file = prune_unused_sensors(
             source_model_file,
-            tracked_body_names=tracked_body_names,
+            active_sensor_names=active_sensor_names,
         )
         temp_paths.append(source_model_file)
-        resolved_tracked_body_names = tuple(valid_bnames)
 
     cleanup_handle: Any | None = None
     if temp_dir is not None:

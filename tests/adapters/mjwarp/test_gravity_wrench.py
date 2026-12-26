@@ -492,10 +492,9 @@ def test_body_state_refresh_preserves_authored_force_sensor(tmp_path: Path) -> N
     xml = """<mujoco>
       <option timestep="0.005" gravity="0 0 -9.81"/>
       <worldbody>
-        <geom name="floor" type="plane" size="2 2 0.1"/>
         <body name="root" pos="0 0 0.2">
-          <freejoint/>
-          <geom name="ball" type="sphere" size="0.1" mass="1"/>
+          <joint name="hinge" type="hinge" axis="0 1 0"/>
+          <geom name="ball" type="sphere" size="0.1" mass="1" pos="0 0 -0.15"/>
           <site name="root_site"/>
         </body>
       </worldbody>
@@ -516,7 +515,7 @@ def test_body_state_refresh_preserves_authored_force_sensor(tmp_path: Path) -> N
     rows = np.array([0], dtype=np.int32)
     qpos = backend.get_default_qpos()[None]
     qvel = np.zeros((1, backend.get_init_qvel().size), dtype=np.float32)
-    qvel[:, 2] = -2.0
+    qvel[:, 0] = -2.0
     backend._host_set_state(rows, qpos, qvel)
     backend._host_step(_zero_ctrl(backend), nsteps=30)
 

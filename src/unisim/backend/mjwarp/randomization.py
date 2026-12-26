@@ -9,13 +9,14 @@ operation: the backend expands the declared set once during construction,
 uploads into the same fixed-address arrays (graph-safe).
 
 The field list is ported from mjlab's ``expand_model_fields`` usage and checked
-against the pinned mujoco-warp 4.1 ``Model`` dataclass.  Derived fields are
+against the pinned mujoco-warp 4.2 ``Model`` dataclass.  Derived fields are
 expanded alongside their inputs because the ``set_const*`` recompute kernels
 size their launch grid from the *output* field's leading dimension.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -193,73 +194,140 @@ class PrimitiveGeomBounds:
         return rbound, aabb, unsupported_unchanged, dimensions_valid, bounds_finite
 
 
-def expand_model_fields(warp: Any, model: Any, nworld: int) -> tuple[str, ...]:
+def validate_expanded_model_fields(fields: Sequence[str] | None) -> tuple[str, ...] | None:
+    """Validate an optional caller-supplied sequence of expandable model field names."""
+    if fields is None:
+        return None
+    if isinstance(fields, (str, bytes)) or not isinstance(fields, Sequence):
+        raise TypeError(
+            "MjwarpBackend expanded_model_fields must be a sequence of field names or None"
+        )
+    selection = tuple(fields)
+    for name in selection:
+        if not isinstance(name, str) or not name or name == "opt.":
+            raise ValueError(
+                "MjwarpBackend expanded_model_fields must contain non-empty field names"
+            )
+    if len(set(selection)) != len(selection):
+        raise ValueError(f"MjwarpBackend expanded_model_fields must be unique: {selection}")
+    return selection
+
+
+def _tile_per_world_array(
+    warp: Any,
+    owner: Any,
+    attr: str,
+    *,
+    owner_label: str,
+    nworld: int,
+) -> bool:
+    """Validate and optionally tile one ``(1, ...)`` Warp array to ``(nworld, ...)``."""
+    array = getattr(owner, attr)
+    shape = getattr(array, "shape", None)
+    if shape is None or len(shape) == 0:
+        raise ValueError(
+            f"mujoco-warp {owner_label} field {attr!r} is not an expandable array"
+        )
+    if nworld <= 1 or shape[0] == nworld:
+        return False
+    if shape[0] != 1:
+        raise RuntimeError(
+            f"mujoco-warp {owner_label} field {attr!r} has unexpected leading dim "
+            f"{shape[0]}; expected 1 (shared) or {nworld} (per-world)"
+        )
+    # ``array.shape`` counts warp vector elements (e.g. one ``wp.vec3`` per
+    # world), while ``array.numpy()`` materializes trailing vector components,
+    # so the replacement keeps the element-wise shape and the tiled host copy
+    # keeps the NumPy shape.
+    host = np.asarray(array.numpy())
+    tiled = np.ascontiguousarray(np.broadcast_to(host, (nworld, *host.shape[1:])))
+    replacement = warp.array(
+        shape=(nworld, *shape[1:]),
+        dtype=array.dtype,
+        device=array.device,
+    )
+    replacement.assign(tiled)
+    setattr(owner, attr, replacement)
+    return True
+
+
+def expand_model_fields(
+    warp: Any,
+    model: Any,
+    nworld: int,
+    *,
+    fields: Sequence[str] | None = None,
+) -> tuple[str, ...]:
     """Tile the declared DR model and option fields from ``(1, ...)`` to ``(nworld, ...)``.
+
+    When ``fields`` is ``None``, expands the full default
+    :data:`EXPANDED_MODEL_FIELDS` and :data:`OPTION_VEC_FIELDS` sets.  When an
+    explicit sequence of field names is provided, validates each entry against
+    ``model`` (using ``"opt.<name>"`` for ``Model.opt`` fields) and expands
+    only those fields.
 
     Returns the names actually expanded.  Fields already per-world (e.g. from a
     prior expansion) are skipped, mirroring mjlab's guard.  A single-world
     backend keeps the shared arrays untouched.
     """
-    if nworld <= 1:
+    selection = validate_expanded_model_fields(fields)
+    if selection is None:
+        if nworld <= 1:
+            return ()
+        model_fields = getattr(model, "__dataclass_fields__", None)
+        if model_fields is None:
+            raise TypeError(
+                f"mjwarp DR expansion requires a mujoco_warp.Model dataclass, got {type(model)}"
+            )
+        expanded: list[str] = []
+        for name in EXPANDED_MODEL_FIELDS:
+            if name not in model_fields:
+                raise RuntimeError(
+                    f"mujoco-warp Model no longer declares DR field {name!r}; update the "
+                    "mjwarp expansion field list for the pinned mujoco-warp version"
+                )
+            if _tile_per_world_array(warp, model, name, owner_label="Model", nworld=nworld):
+                expanded.append(name)
+        opt = getattr(model, "opt", None)
+        if opt is not None:
+            for name in OPTION_VEC_FIELDS:
+                if getattr(opt, name, None) is None:
+                    raise RuntimeError(
+                        f"mujoco-warp Model.opt no longer declares DR field {name!r}; update the "
+                        "mjwarp expansion field list for the pinned mujoco-warp version"
+                    )
+                if _tile_per_world_array(warp, opt, name, owner_label="Model.opt", nworld=nworld):
+                    expanded.append(f"opt.{name}")
+        return tuple(expanded)
+
+    if not selection:
         return ()
     model_fields = getattr(model, "__dataclass_fields__", None)
     if model_fields is None:
         raise TypeError(
             f"mjwarp DR expansion requires a mujoco_warp.Model dataclass, got {type(model)}"
         )
-    expanded: list[str] = []
-    for name in EXPANDED_MODEL_FIELDS:
-        if name not in model_fields:
-            raise RuntimeError(
-                f"mujoco-warp Model no longer declares DR field {name!r}; update the "
-                "mjwarp expansion field list for the pinned mujoco-warp version"
-            )
-        array = getattr(model, name)
-        if array.shape[0] == nworld:
-            continue
-        if array.shape[0] != 1:
-            raise RuntimeError(
-                f"mujoco-warp Model field {name!r} has unexpected leading dim "
-                f"{array.shape[0]}; expected 1 (shared) or {nworld} (per-world)"
-            )
-        host = np.asarray(array.numpy())
-        tiled = np.ascontiguousarray(np.broadcast_to(host, (nworld, *host.shape[1:])))
-        replacement = warp.array(
-            shape=(nworld, *array.shape[1:]),
-            dtype=array.dtype,
-            device=array.device,
-        )
-        replacement.assign(tiled)
-        setattr(model, name, replacement)
-        expanded.append(name)
     opt = getattr(model, "opt", None)
-    if opt is not None:
-        for name in OPTION_VEC_FIELDS:
-            array = getattr(opt, name, None)
-            if array is None:
-                raise RuntimeError(
-                    f"mujoco-warp Model.opt no longer declares DR field {name!r}; update the "
-                    "mjwarp expansion field list for the pinned mujoco-warp version"
+    expanded = []
+    for name in selection:
+        if name.startswith("opt."):
+            opt_name = name[4:]
+            if opt is None or getattr(opt, opt_name, None) is None:
+                raise ValueError(
+                    f"Unknown mujoco-warp Model.opt field in expanded_model_fields: {name!r}"
                 )
-            if array.shape[0] == nworld:
-                continue
-            if array.shape[0] != 1:
-                raise RuntimeError(
-                    f"mujoco-warp Model.opt field {name!r} has unexpected leading dim "
-                    f"{array.shape[0]}; expected 1 (shared) or {nworld} (per-world)"
+            if _tile_per_world_array(warp, opt, opt_name, owner_label="Model.opt", nworld=nworld):
+                expanded.append(name)
+        else:
+            if name not in model_fields:
+                if opt is not None and getattr(opt, name, None) is not None:
+                    raise ValueError(
+                        f"Unknown mujoco-warp Model field in expanded_model_fields: {name!r}; "
+                        f"use 'opt.{name}' for Model.opt fields"
+                    )
+                raise ValueError(
+                    f"Unknown mujoco-warp Model field in expanded_model_fields: {name!r}"
                 )
-            # ``array.shape`` counts warp vector elements (one ``wp.vec3`` per
-            # world), while ``array.numpy()`` materializes the trailing vector
-            # components, so the replacement keeps the element-wise shape and
-            # the tiled host copy keeps the NumPy shape.
-            host = np.asarray(array.numpy())
-            tiled = np.ascontiguousarray(np.broadcast_to(host, (nworld, *host.shape[1:])))
-            replacement = warp.array(
-                shape=(nworld, *array.shape[1:]),
-                dtype=array.dtype,
-                device=array.device,
-            )
-            replacement.assign(tiled)
-            setattr(opt, name, replacement)
-            expanded.append(f"opt.{name}")
+            if _tile_per_world_array(warp, model, name, owner_label="Model", nworld=nworld):
+                expanded.append(name)
     return tuple(expanded)

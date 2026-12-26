@@ -351,6 +351,14 @@ class TensorLifecycleCapabilities:
     # mask reset may be recorded into a Torch-owned CUDA graph. Requires a
     # CUDA device-resident in-process lifecycle.
     external_graph_capture: bool = False
+    # Zero-copy native body kinematics views (``xpos``, ``xquat``, and
+    # optionally ``cvel`` / ``subtree_com``) exposed directly via
+    # ``get_state_views`` without injected XML frame sensors.
+    direct_kinematics_views: bool = False
+    # Explicit in-place view publication through ``publish_tensor_views()`` so
+    # cold-bound static tensor handles stay authoritative inside compiled or
+    # CUDA-graphed loops without per-step ``get_*_view()`` calls.
+    explicit_view_publication: bool = False
 
     def __post_init__(self) -> None:
         if self.execution is TensorExecution.UNSUPPORTED:
@@ -380,6 +388,8 @@ class TensorLifecycleCapabilities:
                     self.mask_selected_reset,
                     self.mask_selected_reset_full_refresh,
                     self.external_graph_capture,
+                    self.direct_kinematics_views,
+                    self.explicit_view_publication,
                 )
             ):
                 raise ValueError("unsupported tensor lifecycle must remain fail closed")
@@ -432,6 +442,14 @@ class TensorLifecycleCapabilities:
             raise ValueError("supported tensor lifecycle must declare supported Torch devices")
         if self.state_views and not self.state_fields:
             raise ValueError("tensor state views require at least one declared state field")
+        if self.direct_kinematics_views and not (
+            self.state_views and {"xpos", "xquat"}.issubset(self.state_fields)
+        ):
+            raise ValueError(
+                "direct kinematics views require state_views with at least xpos and xquat"
+            )
+        if self.explicit_view_publication and not self.state_views:
+            raise ValueError("explicit view publication requires state_views")
         if self.generalized_force_injection and not self.stepping:
             raise ValueError("tensor generalized-force injection requires tensor stepping")
         if self.floating_root_servo and not self.stepping:
@@ -742,10 +760,11 @@ class TensorIOSpec:
                 raise ValueError("tensor I/O body request must name at least one body field")
             if any(not isinstance(field, str) or not field for field in self.body_fields):
                 raise TypeError("tensor I/O body fields must be non-empty strings")
-            unknown = set(self.body_fields) - {"pos_w", "quat_w"}
+            unknown = set(self.body_fields) - {"pos_w", "quat_w", "lin_vel_w", "ang_vel_w"}
             if unknown:
                 raise ValueError(
-                    f"tensor I/O supports only body fields pos_w and quat_w; got {sorted(unknown)}"
+                    "tensor I/O supports only body fields pos_w, quat_w, lin_vel_w, and "
+                    f"ang_vel_w; got {sorted(unknown)}"
                 )
             if len(set(self.body_fields)) != len(self.body_fields):
                 raise ValueError(f"tensor I/O body fields must be unique: {self.body_fields}")
@@ -758,8 +777,10 @@ class HostBodyPoseViews:
     """Stable selected-body blocks published inside one host-bridge packet."""
 
     body_names: tuple[str, ...]
-    pos_w: Any | None
-    quat_w: Any | None
+    pos_w: Any | None = None
+    quat_w: Any | None = None
+    lin_vel_w: Any | None = None
+    ang_vel_w: Any | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -774,8 +795,16 @@ class HostBodyPoseViews:
         if len(set(names)) != len(names):
             raise ValueError(f"HostBodyPoseViews body names must be unique: {names}")
         object.__setattr__(self, "body_names", names)
-        if self.pos_w is None and self.quat_w is None:
-            raise ValueError("HostBodyPoseViews must contain pos_w or quat_w")
+        if (
+            self.pos_w is None
+            and self.quat_w is None
+            and self.lin_vel_w is None
+            and self.ang_vel_w is None
+        ):
+            raise ValueError(
+                "HostBodyPoseViews must contain at least one of pos_w, quat_w, "
+                "lin_vel_w, or ang_vel_w"
+            )
 
 
 class HostBridgeTransferPlan(abc.ABC):
@@ -1779,13 +1808,13 @@ class SimBackend(abc.ABC):
             )
         elif (
             tuple(packet.spec.body_names) != rows.body_names
-            or set(packet.spec.body_fields) != {"pos_w", "quat_w"}
+            or not {"pos_w", "quat_w"}.issubset(packet.spec.body_fields)
             or device is not None
         ):
             raise ValueError(
                 "a shared pose packet must request exactly the pose axis "
-                f"{rows.body_names} with body_fields ('pos_w', 'quat_w'); its plan requests "
-                f"{tuple(packet.spec.body_names)} with {tuple(packet.spec.body_fields)}"
+                f"{rows.body_names} with body_fields containing ('pos_w', 'quat_w'); its plan "
+                f"requests {tuple(packet.spec.body_names)} with {tuple(packet.spec.body_fields)}"
             )
         return PacketBodyPoseSource(
             packet,
@@ -1990,11 +2019,30 @@ class SimBackend(abc.ABC):
         in public actuator order with shape ``(num_envs, num_actuators)``; it is
         not a derived joint target or an actuator gain. Device-resident control
         views are cold-bound and reflect subsequent writes and reset semantics.
+        Adapters declaring ``direct_kinematics_views`` additionally expose
+        zero-copy native body-kinematics views (such as ``xpos``, ``xquat``,
+        ``cvel``, ``subtree_com``) and/or ``time`` when listed in
+        ``state_fields``.
         """
         raise NotImplementedError(
             f"{self.backend_type} does not support backend state views: "
             f"{self.get_tensor_execution()}"
         )
+
+    def publish_tensor_views(self) -> None:
+        """Make all cold-bound tensor state, body, and sensor views authoritative in place.
+
+        Compiled or CUDA-graphed consumers bind persistent device views once on
+        the cold path and read those tensor handles directly after stepping or
+        resetting without calling ``get_*_view()`` every tick. Calling this
+        method flushes any deferred derived-kinematics, tracked-body, or
+        quaternion-reordering publication into the existing fixed-address
+        buffers. When ``external_graph_capture`` is declared, this boundary is
+        CUDA-graph capturable with zero host synchronization. Backends whose
+        views are always updated eagerly at step/reset boundaries inherit this
+        no-op default.
+        """
+        return None
 
     def get_sensor_view(self, name: str, device: Any | None = None) -> Any:
         """Return one named sensor view on the declared tensor lifecycle.
@@ -2490,6 +2538,16 @@ class SimBackend(abc.ABC):
     def get_body_subtree_ids(self, root_body_id: int) -> np.ndarray:
         """Return body ids in the subtree rooted at ``root_body_id``."""
         raise NotImplementedError(f"{self.__class__.__name__} does not expose body subtree ids")
+
+    def get_body_root_ids(self) -> np.ndarray:
+        """Return each body's kinematic tree root body ID on the cold path.
+
+        Returns an ``int32`` NumPy array of shape ``(nbody,)`` in backend body
+        ID order, matching MuJoCo's ``model.body_rootid``. Consumers reading
+        native spatial velocity views (``cvel``, ``subtree_com``, ``xpos``) use
+        this static mapping to compute world-frame link-origin linear velocity.
+        """
+        raise NotImplementedError(f"{self.__class__.__name__} does not expose body root ids")
 
     def get_geom_names(self) -> tuple[str, ...]:
         """Return backend geom names in backend id order."""
@@ -3062,22 +3120,6 @@ class SimBackend(abc.ABC):
         raise NotImplementedError(
             f"{self.__class__.__name__} does not support actuator gain scaling"
         )
-
-    # ------------------------------------------------------------------ #
-    # Base kinematics                                                      #
-    # ------------------------------------------------------------------ #
-
-    # ------------------------------------------------------------------ #
-    # DOF state                                                            #
-    # ------------------------------------------------------------------ #
-
-    # ------------------------------------------------------------------ #
-    # Body kinematics — world frame                                        #
-    # ------------------------------------------------------------------ #
-
-    # ------------------------------------------------------------------ #
-    # Body kinematics — baselink frame                                     #
-    # ------------------------------------------------------------------ #
 
     # ------------------------------------------------------------------ #
     # Kinematics / Jacobian                                                #

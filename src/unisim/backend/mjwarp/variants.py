@@ -746,8 +746,14 @@ def _ensure_mesh_hulls(canonical_spec: Any, canonical: Any, mesh_ids: np.ndarray
     for name in dir(canonical):
         if name.startswith("_"):
             continue
+        if name.startswith("nmeshhull"):
+            if getattr(hull_model, name) != getattr(mesh_inertia_model, name):
+                raise RuntimeError(f"temporary mesh-hull compilation changed model field {name}")
+            continue
         source = (
-            mesh_inertia_model if name.startswith(("mesh_graph", "mesh_poly")) else canonical
+            mesh_inertia_model
+            if name.startswith(("mesh_graph", "mesh_poly", "mesh_hull"))
+            else canonical
         )
         values = getattr(source, name)
         if not isinstance(values, np.ndarray):

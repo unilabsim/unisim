@@ -440,7 +440,19 @@ def test_mjwarp_device_tensor_lifecycle_matches_host_path(tmp_path: Path) -> Non
     assert capabilities.batched_body_pair_contacts
     assert capabilities.execution is TensorExecution.DEVICE_RESIDENT
     assert capabilities.state_views
-    assert capabilities.state_fields == {"qpos", "qvel", "ctrl", "sensordata", "time"}
+    assert capabilities.state_fields == {
+        "qpos",
+        "qvel",
+        "ctrl",
+        "sensordata",
+        "time",
+        "xpos",
+        "xquat",
+        "cvel",
+        "subtree_com",
+    }
+    assert capabilities.direct_kinematics_views
+    assert capabilities.explicit_view_publication
     assert capabilities.sensor_views
     assert capabilities.stepping
     assert capabilities.selected_reset
@@ -703,23 +715,26 @@ def test_mjwarp_tracked_body_views_after_selected_reset_are_authoritative(
     assert views.pos_w.device == expected.device
 
 
-def test_mjwarp_selected_tensor_reset_uses_scratch_publication_when_bounded(
+def test_mjwarp_selected_tensor_reset_refreshes_masked_kinematics_when_clean(
     tmp_path: Path,
 ) -> None:
     torch = pytest.importorskip("torch")
     backend = _make_backend(
         tmp_path,
-        "selected_scratch.xml",
+        "selected_masked_kin.xml",
         add_body_sensors=True,
-        num_envs=1024,
+        num_envs=64,
     )
     if not backend._cuda_graph_enabled:
         reason = backend._cuda_graph_disable_reason or "unknown reason"
         pytest.skip(f"test requires mjwarp CUDA reset graphs; graphs disabled: {reason}")
-    assert backend._reset_scratch_capacity >= 1
+    assert backend._masked_kinematics_refresh_graph is not None
 
-    backend.step_tensor(torch.zeros((1024, 1), dtype=torch.float32, device="cuda"), nsteps=1)
-    rows = torch.tensor([3, 17, 999], dtype=torch.int64, device="cuda")
+    backend.step_tensor(torch.zeros((64, 1), dtype=torch.float32, device="cuda"), nsteps=1)
+    # Publish once so non-reset rows are clean before the selected reset.
+    backend.publish_tensor_views()
+    assert backend._tracked_body_state_dirty is False
+    rows = torch.tensor([3, 17, 63], dtype=torch.int64, device="cuda")
     qpos = torch.linspace(0.2, 0.8, rows.numel(), dtype=torch.float32, device="cuda").reshape(-1, 1)
     qvel = torch.zeros_like(qpos)
     backend.set_state_tensor(rows, qpos, qvel)
@@ -728,41 +743,41 @@ def test_mjwarp_selected_tensor_reset_uses_scratch_publication_when_bounded(
     selected = backend.get_tracked_body_views()
     expected_qpos = backend.get_state_views(("qpos",))["qpos"]
     torch.testing.assert_close(expected_qpos[rows], qpos)
-    assert selected.pos_w.shape == (1024, 1, 3)
+    assert selected.pos_w.shape == (64, 1, 3)
 
-    # Force the full-width refresh and prove the selected-row publication is
-    # numerically authoritative.  Untouched rows remain live stable views.
+    # Force a full-width refresh and prove the masked kinematics publication is
+    # numerically authoritative on both reset and untouched rows.
+    saved_pos = selected.pos_w.clone()
+    saved_quat = selected.quat_w.clone()
     backend._tracked_body_state_dirty = True
     backend._refresh_tracked_body_state_device_only()
     full = backend.get_tracked_body_views()
-    torch.testing.assert_close(selected.pos_w, full.pos_w, rtol=2e-6, atol=2e-6)
-    torch.testing.assert_close(selected.quat_w, full.quat_w, rtol=2e-6, atol=2e-6)
+    torch.testing.assert_close(saved_pos, full.pos_w, rtol=2e-6, atol=2e-6)
+    torch.testing.assert_close(saved_quat, full.quat_w, rtol=2e-6, atol=2e-6)
 
 
-def test_mjwarp_selected_tensor_reset_scratch_overflow_uses_full_refresh(
+def test_mjwarp_selected_tensor_reset_stays_lazy_when_already_dirty(
     tmp_path: Path,
 ) -> None:
     torch = pytest.importorskip("torch")
     backend = _make_backend(
         tmp_path,
-        "selected_overflow.xml",
+        "selected_dirty.xml",
         add_body_sensors=True,
-        num_envs=1024,
+        num_envs=64,
     )
     if not backend._cuda_graph_enabled:
         reason = backend._cuda_graph_disable_reason or "unknown reason"
         pytest.skip(f"test requires mjwarp CUDA reset graphs; graphs disabled: {reason}")
-    capacity = backend._reset_scratch_capacity
-    assert capacity >= 1
-    backend.step_tensor(torch.zeros((1024, 1), dtype=torch.float32, device="cuda"), nsteps=1)
+    backend.step_tensor(torch.zeros((64, 1), dtype=torch.float32, device="cuda"), nsteps=1)
 
-    rows = torch.arange(capacity + 1, dtype=torch.int64, device="cuda")
+    rows = torch.arange(12, dtype=torch.int64, device="cuda")
     qpos = torch.linspace(0.1, 0.9, rows.numel(), dtype=torch.float32, device="cuda").reshape(-1, 1)
     backend.set_state_tensor(rows, qpos, torch.zeros_like(qpos))
     assert backend._tracked_body_state_dirty is True
 
     views = backend.get_tracked_body_views()
-    assert views.pos_w.shape == (1024, 1, 3)
+    assert views.pos_w.shape == (64, 1, 3)
     assert backend._tracked_body_state_dirty is False
     expected_qpos = backend.get_state_views(("qpos",))["qpos"]
     torch.testing.assert_close(expected_qpos[rows], qpos)

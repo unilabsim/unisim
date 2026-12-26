@@ -305,3 +305,58 @@ def test_torch_primitives_match_numpy() -> None:
     np.testing.assert_allclose(
         as_numpy(um.quat_angular_velocity(t_seq, 0.01)), um.np_quat_angular_velocity(seq, 0.01)
     )
+
+
+def test_torch_primitives_are_unscripted_and_torch_compile_fullgraph_traceable() -> None:
+    """ADR-0022 Torch primitives must be FX/Dynamo-traceable without JIT scripting."""
+    import warnings
+
+    torch = pytest.importorskip("torch")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        # Clear cached primitives on a clean check of published callables.
+        primitives = (
+            um.quat_mul,
+            um.quat_conjugate,
+            um.quat_apply,
+            um.quat_apply_inverse,
+            um.quat_canonicalize,
+            um.axis_angle_from_quat,
+            um.quat_from_angle_axis,
+            um.yaw_to_quat,
+            um.yaw_from_quat,
+            um.yaw_quat,
+            um.wrap_to_pi,
+            um.matrix_from_quat,
+            um.matrix_first_two_cols_from_quat,
+            um.quat_to_rot6,
+            um.quat_error_magnitude,
+            um.quat_from_euler_xyz,
+            um.quat_roll_pitch,
+            um.quat_ensure_continuity,
+            um.quat_angular_velocity,
+        )
+    assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+    for fn in primitives:
+        assert not isinstance(fn, torch.jit.ScriptFunction), f"{fn} must not be torch.jit.scripted"
+
+    def pipeline(q1: "torch.Tensor", q2: "torch.Tensor", v: "torch.Tensor") -> "torch.Tensor":
+        qm = um.quat_mul(um.quat_canonicalize(q1), um.quat_conjugate(q2))
+        rot_v = um.quat_apply_inverse(um.yaw_quat(qm), um.quat_apply(qm, v))
+        rot6 = um.quat_to_rot6(qm)
+        err = um.quat_error_magnitude(q1, q2).unsqueeze(-1)
+        roll, pitch = um.quat_roll_pitch(qm)
+        return torch.cat(
+            (rot_v, rot6.reshape(q1.shape[0], -1), err, roll.unsqueeze(-1), pitch.unsqueeze(-1)),
+            dim=-1,
+        )
+
+    q1 = torch.as_tensor(_random_unit_quats(8, seed=21), dtype=torch.float32)
+    q2 = torch.as_tensor(_random_unit_quats(8, seed=22), dtype=torch.float32)
+    v = torch.as_tensor(np.random.default_rng(23).normal(size=(8, 3)), dtype=torch.float32)
+
+    compiled = torch.compile(pipeline, backend="eager", fullgraph=True)
+    expected = pipeline(q1, q2, v)
+    actual = compiled(q1, q2, v)
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)

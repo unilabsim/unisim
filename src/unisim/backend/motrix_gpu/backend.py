@@ -15,6 +15,7 @@ terrain remain unsupported and fail closed.
 
 from __future__ import annotations
 
+import gc
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -66,13 +67,30 @@ from ..graph_capture import (
     DeviceVerdicts,
     ExternalGraphCapture,
     GraphCaptureError,
+    capture_scope_active,
     closing_capture,
+    release_parked,
+    warp_stream_from_torch,
 )
 from ..motrix.playback import run_motrix_playback
 from .dependencies import load_motrix_gpu_dependencies
 from .playback import MotrixGpuPlaybackRenderer
 
-_SUPPORTED_STATE_FIELDS = frozenset({"qpos", "qvel", "ctrl"})
+_SUPPORTED_STATE_FIELDS = frozenset(
+    {"qpos", "qvel", "ctrl", "time", "xpos", "xquat", "lin_vel_w", "ang_vel_w"}
+)
+
+
+@contextmanager
+def _suspend_gc() -> Iterator[None]:
+    """Pause cyclic GC across CUDA graph capture so no finalizer runs mid-capture."""
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
 # Link and collider term support depends on the materialized scene.
 _BASE_SUPPORTED_RESET_TERMS = frozenset({RESET_TERM_KP, RESET_TERM_KD})
 _RBI_STRIDE = 13  # mass + h (vec3) + inertia (mat33), matching the engine layout.
@@ -331,6 +349,7 @@ class MotrixGpuBackend(SimBackend):
             frame_quat_sensor_names,
         ) = _collect_sensor_declarations(scene.model_file, scene.fragment_files)
         self._frame_quat_sensor_names = frozenset(frame_quat_sensor_names)
+        self._frame_quat_raw_views: dict[str, Any] = {}
         self._frame_quat_public_views: dict[str, Any] = {}
         self._frame_quat_permutations: dict[Any, Any] = {}
         self._contact_sensor_names = tuple(contact_declarations)
@@ -354,6 +373,7 @@ class MotrixGpuBackend(SimBackend):
         self._tracked_sensor_names = tuple(self._tracked_sensor_slots)
         self._published_sensor_names = self._sensor_names + self._tracked_sensor_names
         self._tracked_buffers: dict[str, Any] = {}
+        self._tracked_subset_buffers: dict[tuple[str, ...], tuple[Any, TrackedBodyStateViews]] = {}
         self._tracked_field_views: dict[str, dict[int, Any]] = {}
         # Batched tracked-sensor republish caches (resolved on first use).
         self._tracked_packed: dict[str, Any] | None = None
@@ -374,6 +394,8 @@ class MotrixGpuBackend(SimBackend):
             "state", device=self._device, message="motrix_gpu reset state must be finite"
         )
         self._link_inertia_indices: tuple[Any, ...] | None = None
+        self._geom_friction_indices: tuple[Any, Any] | None = None
+        self._eye3: Any = None
         self._sensor_inventory_verified = False
         self._tracked_body_column_cache: dict[tuple[str, ...], Any] = {}
         self._joint_actuator_slots = self._read_joint_actuator_slots()
@@ -447,6 +469,16 @@ class MotrixGpuBackend(SimBackend):
                 raise ValueError(f"Body {name!r} not found in motrix_gpu model")
             ids.append(int(index))
         return np.asarray(ids, dtype=np.intp)
+
+    def get_body_root_ids(self) -> np.ndarray:
+        """Return kinematic tree root link ID per link (single articulation root 0).
+
+        Unlike MuJoCo/MJWarp, ``motrix_gpu`` exposes world-frame link-origin
+        velocities directly via ``get_state_views(("lin_vel_w", "ang_vel_w"))``
+        rather than COM-relative spatial ``cvel`` + ``subtree_com``, so callers
+        do not need a ``subtree_com[root_id]`` velocity shift.
+        """
+        return np.zeros((self._num_links,), dtype=np.int32)
 
     def get_joint_range(self, *, names: Sequence[str] | None = None) -> np.ndarray | None:
         """Return ``(num_dof, 2)`` joint position limits in joint order.
@@ -1123,13 +1155,12 @@ class MotrixGpuBackend(SimBackend):
         return tuple(scene_entries + tracked_entries)
 
     def _public_native_sensor_view(self, name: str, view: Any) -> Any:
-        """Publish MotrixSim ``framequat`` rows in the public ``wxyz`` order.
+        """Return the persistent public ``wxyz`` view for a MotrixSim ``framequat`` sensor.
 
-        MotrixSim stores quaternions as ``xyzw``; MuJoCo ``framequat`` sensors
-        (and every other UniSim public quaternion) are ``wxyz``. Only the
-        declared FrameQuat sensors are permuted, matching the CPU ``motrix``
-        adapter's 1.8.1 fix, so G1 foot-roll/pitch penalties are not inflated
-        by a component-order mismatch.
+        The ``xyzw -> wxyz`` permutation is performed in place on first bind and
+        subsequently by :meth:`_refresh_frame_quat_sensors` at step/reset/publish
+        boundaries so static cold-bound tensor pointers stay fresh without
+        re-calling :meth:`get_sensor_view`.
         """
         if name not in self._frame_quat_sensor_names:
             return view
@@ -1142,22 +1173,33 @@ class MotrixGpuBackend(SimBackend):
             )
         public = self._frame_quat_public_views.get(name)
         if (
-            public is None
-            or public.shape != view.shape
-            or public.device != view.device
-            or public.dtype != view.dtype
+            public is not None
+            and public.shape == view.shape
+            and public.device == view.device
+            and public.dtype == view.dtype
+            and self._frame_quat_raw_views.get(name) is view
         ):
-            public = torch.empty_like(view)
-            self._frame_quat_public_views[name] = public
+            return public
+        public = torch.empty_like(view)
+        self._frame_quat_raw_views[name] = view
+        self._frame_quat_public_views[name] = public
         permutation = self._frame_quat_permutations.get(view.device)
         if permutation is None:
             permutation = torch.tensor((3, 0, 1, 2), dtype=torch.long, device=view.device)
             self._frame_quat_permutations[view.device] = permutation
-        # Write the permuted block straight into the stable public view; a
-        # plain ``public.copy_(view.index_select(...))`` allocates a fresh
-        # gather output on every read-phase boundary crossing.
         torch.index_select(view, -1, permutation, out=public)
         return public
+
+    def _refresh_frame_quat_sensors(self) -> None:
+        """Republish all bound FrameQuat public ``wxyz`` views in place."""
+        if not self._frame_quat_public_views:
+            return
+        import torch
+
+        for name, public in self._frame_quat_public_views.items():
+            raw = self._frame_quat_raw_views[name]
+            permutation = self._frame_quat_permutations[raw.device]
+            torch.index_select(raw, -1, permutation, out=public)
 
     def get_sensor_view(self, name: str, device: Any | None = None) -> Any:
         """Return one named sensor block.
@@ -1239,6 +1281,13 @@ class MotrixGpuBackend(SimBackend):
     def get_tracked_body_views(
         self, body_names: Sequence[str] | None = None, device: Any | None = None
     ) -> TrackedBodyStateViews:
+        """Return persistent fixed-address tracked-body views.
+
+        Full identity order aliases the backend's stable tracked buffers
+        directly with zero copy; subset/reordered requests bind persistent
+        buffers updated in place by :meth:`_refresh_tracked_sensors` and
+        :meth:`publish_tensor_views`.
+        """
         import torch
 
         self._require_open()
@@ -1254,28 +1303,7 @@ class MotrixGpuBackend(SimBackend):
                 f"{missing}; available={list(self._tracked_body_slots)}"
             )
 
-        columns = self._tracked_body_column_cache.get(names)
-        if columns is None or columns.device != self._field_view("qpos").device:
-            columns = torch.as_tensor(
-                [self._tracked_body_slots[name] for name in names],
-                dtype=torch.int64,
-                device=self._field_view("qpos").device,
-            )
-            self._tracked_body_column_cache[names] = columns
-
-        def block(field: str) -> Any:
-            # The per-body blocks are published once per step into stable
-            # buffers shared with the ``track_*_w_<body>`` sensor names.
-            return self._tracked_buffers[field].index_select(1, columns)
-
-        views = TrackedBodyStateViews(
-            body_names=names,
-            pos_w=block("pos_w"),
-            quat_w=block("quat_w"),
-            lin_vel_w=block("lin_vel_w"),
-            ang_vel_w=block("ang_vel_w"),
-        )
-        reference = views.pos_w
+        reference = self._tracked_buffers["pos_w"]
         if device is not None:
             target = torch.device(device)
             if target.type != reference.device.type or target.index not in (
@@ -1286,7 +1314,67 @@ class MotrixGpuBackend(SimBackend):
                     f"motrix_gpu tracked-body views must live on {reference.device}, "
                     f"requested {target}"
                 )
+
+        if names == self._tracked_body_names:
+            return TrackedBodyStateViews(
+                body_names=names,
+                pos_w=self._tracked_buffers["pos_w"],
+                quat_w=self._tracked_buffers["quat_w"],
+                lin_vel_w=self._tracked_buffers["lin_vel_w"],
+                ang_vel_w=self._tracked_buffers["ang_vel_w"],
+            )
+
+        cached = self._tracked_subset_buffers.get(names)
+        if cached is not None and cached[0].device == reference.device:
+            return cached[1]
+
+        columns = self._tracked_body_column_cache.get(names)
+        if columns is None or columns.device != reference.device:
+            columns = torch.as_tensor(
+                [self._tracked_body_slots[name] for name in names],
+                dtype=torch.int64,
+                device=reference.device,
+            )
+            self._tracked_body_column_cache[names] = columns
+
+        count = len(names)
+        views = TrackedBodyStateViews(
+            body_names=names,
+            pos_w=torch.empty(
+                (self._num_envs, count, 3), dtype=torch.float32, device=reference.device
+            ),
+            quat_w=torch.empty(
+                (self._num_envs, count, 4), dtype=torch.float32, device=reference.device
+            ),
+            lin_vel_w=torch.empty(
+                (self._num_envs, count, 3), dtype=torch.float32, device=reference.device
+            ),
+            ang_vel_w=torch.empty(
+                (self._num_envs, count, 3), dtype=torch.float32, device=reference.device
+            ),
+        )
+        torch.index_select(self._tracked_buffers["pos_w"], 1, columns, out=views.pos_w)
+        torch.index_select(self._tracked_buffers["quat_w"], 1, columns, out=views.quat_w)
+        torch.index_select(self._tracked_buffers["lin_vel_w"], 1, columns, out=views.lin_vel_w)
+        torch.index_select(self._tracked_buffers["ang_vel_w"], 1, columns, out=views.ang_vel_w)
+        self._tracked_subset_buffers[names] = (columns, views)
         return views
+
+    def _refresh_tracked_subset_buffers(self) -> None:
+        """Refresh all cached subset/reordered tracked-body buffers in place."""
+        if not self._tracked_subset_buffers:
+            return
+        import torch
+
+        pos_all = self._tracked_buffers["pos_w"]
+        quat_all = self._tracked_buffers["quat_w"]
+        lin_all = self._tracked_buffers["lin_vel_w"]
+        ang_all = self._tracked_buffers["ang_vel_w"]
+        for columns, views in self._tracked_subset_buffers.values():
+            torch.index_select(pos_all, 1, columns, out=views.pos_w)
+            torch.index_select(quat_all, 1, columns, out=views.quat_w)
+            torch.index_select(lin_all, 1, columns, out=views.lin_vel_w)
+            torch.index_select(ang_all, 1, columns, out=views.ang_vel_w)
 
     def _require_sensor_inventory(self) -> None:
         if self._sensor_inventory_verified:
@@ -1414,6 +1502,7 @@ class MotrixGpuBackend(SimBackend):
             )
             torch.index_select(lin_vels, 1, indices, out=lin_buffer)
             torch.index_select(ang_vels, 1, indices, out=ang_buffer)
+            self._refresh_tracked_subset_buffers()
             return
 
         for _prefix, field, width, wxyz in _TRACKED_SENSOR_LAYOUT:
@@ -1433,6 +1522,7 @@ class MotrixGpuBackend(SimBackend):
                     # The engine stores link quaternions as xyzw.
                     value = value[:, [3, 0, 1, 2]]
                 buffer[:, index, :] = value
+        self._refresh_tracked_subset_buffers()
 
     def _tracked_buffer(self, field: str, width: int) -> Any:
         """Return the stable ``(num_envs, nbody, width)`` block for one field."""
@@ -1525,7 +1615,7 @@ class MotrixGpuBackend(SimBackend):
         return TensorLifecycleCapabilities(
             execution=TensorExecution.DEVICE_RESIDENT,
             state_views=True,
-            state_fields=frozenset({"qpos", "qvel", "ctrl"}),
+            state_fields=_SUPPORTED_STATE_FIELDS,
             sensor_views=True,
             stepping=True,
             selected_reset=True,
@@ -1542,7 +1632,16 @@ class MotrixGpuBackend(SimBackend):
             mask_selected_reset=True,
             mask_selected_reset_full_refresh=True,
             external_graph_capture=True,
+            direct_kinematics_views=True,
+            explicit_view_publication=True,
         )
+
+    def publish_tensor_views(self) -> None:
+        """Publish all cold-bound state, tracked-body, and FrameQuat views in place."""
+        self._require_open()
+        self._publish_public_qpos()
+        self._refresh_tracked_sensors()
+        self._refresh_frame_quat_sensors()
 
     def bind_packed_reset(self, *, device: Any | None = None) -> Any:
         """Begin a device-resident packed reset with a single scatter commit."""
@@ -1556,6 +1655,13 @@ class MotrixGpuBackend(SimBackend):
     def get_state_views(
         self, fields: tuple[str, ...] | str | None = None, device: Any | None = None
     ) -> Mapping[str, Any]:
+        """Return live device views for requested state and direct-kinematics fields.
+
+        ``motrix_gpu`` advertises ``direct_kinematics_views=True`` with native
+        world-frame link views ``xpos``, ``xquat``, ``lin_vel_w``, and
+        ``ang_vel_w`` (rather than MuJoCo's ``cvel`` + ``subtree_com`` pair),
+        plus ``qpos``, ``qvel``, ``ctrl``, and ``time``.
+        """
         import torch
 
         self._require_open()
@@ -1567,10 +1673,20 @@ class MotrixGpuBackend(SimBackend):
         unknown = set(names) - _SUPPORTED_STATE_FIELDS
         if unknown:
             raise KeyError(f"unknown motrix_gpu state field(s): {sorted(unknown)}")
-        views = {
-            name: self._public_qpos_view() if name == "qpos" else self._field_view(name)
-            for name in names
-        }
+        views: dict[str, Any] = {}
+        for name in names:
+            if name == "qpos":
+                views[name] = self._public_qpos_view()
+            elif name == "time":
+                views[name] = self._time
+            elif name == "xpos":
+                views[name] = self._tracked_buffers["pos_w"]
+            elif name == "xquat":
+                views[name] = self._tracked_buffers["quat_w"]
+            elif name in ("lin_vel_w", "ang_vel_w"):
+                views[name] = self._tracked_buffers[name]
+            else:
+                views[name] = self._field_view(name)
         if device is not None and views:
             target = torch.device(device)
             reference = next(iter(views.values()))
@@ -1618,6 +1734,7 @@ class MotrixGpuBackend(SimBackend):
         # mirror so the state views stay authoritative after the step.
         self._publish_public_qpos()
         self._refresh_tracked_sensors()
+        self._refresh_frame_quat_sensors()
         self._time.add_(nsteps * self._sim_dt)
         physics_ms = (time.perf_counter() - t0) * 1000.0
         return {
@@ -1679,6 +1796,8 @@ class MotrixGpuBackend(SimBackend):
             pos_view[rows] = self._engine_qpos_from_public(qpos_tensor)
             vel_view[rows] = qvel_tensor
             self._time.index_fill_(0, rows, 0)
+            if self._contact_results is not None:
+                self._contact_results.index_fill_(0, rows, 0.0)
         mask_ms = (time.perf_counter() - started) * 1000.0
 
         model_update_ms = 0.0
@@ -1695,6 +1814,7 @@ class MotrixGpuBackend(SimBackend):
             self._refresh_high_level()
             self._publish_public_qpos()
             self._refresh_tracked_sensors()
+            self._refresh_frame_quat_sensors()
             forward_ms = (time.perf_counter() - forward_started) * 1000.0
 
         return {
@@ -1756,14 +1876,14 @@ class MotrixGpuBackend(SimBackend):
         rows = None if in_capture else mask.nonzero(as_tuple=False).reshape(-1)
 
         if in_capture:
-            # Graph-capture mode: fixed-shape full-width masked writes (the
-            # CUDA graph replays these unconditionally; the mask content
-            # selects which rows take effect at replay time).
+            # Graph-capture mode: zero-allocation in-place masked writes.
             mask_col = mask.unsqueeze(-1)
             engine_qpos = self._engine_qpos_from_public(qpos_tensor)
-            pos_view.copy_(torch.where(mask_col, engine_qpos, pos_view))
-            vel_view.copy_(torch.where(mask_col, qvel_tensor, vel_view))
+            torch.where(mask_col, engine_qpos, pos_view, out=pos_view)
+            torch.where(mask_col, qvel_tensor, vel_view, out=vel_view)
             self._time.masked_fill_(mask, 0)
+            if self._contact_results is not None:
+                self._contact_results.masked_fill_(mask_col, 0.0)
         elif rows is not None and rows.numel():
             # Eager mode: sparse row-based writes (only the reset rows move;
             # with ~13 resets per 4096-env step this is far cheaper than a
@@ -1771,6 +1891,8 @@ class MotrixGpuBackend(SimBackend):
             pos_view[rows] = self._engine_qpos_from_public(qpos_tensor.index_select(0, rows))
             vel_view[rows] = qvel_tensor.index_select(0, rows)
             self._time.index_fill_(0, rows, 0)
+            if self._contact_results is not None:
+                self._contact_results.index_fill_(0, rows, 0.0)
         mask_ms = (time.perf_counter() - started) * 1000.0
 
         model_update_ms = 0.0
@@ -1790,6 +1912,7 @@ class MotrixGpuBackend(SimBackend):
             self._refresh_high_level()
             self._publish_public_qpos()
             self._refresh_tracked_sensors()
+            self._refresh_frame_quat_sensors()
             forward_ms = (time.perf_counter() - forward_started) * 1000.0
 
         return {
@@ -1880,42 +2003,10 @@ class MotrixGpuBackend(SimBackend):
     def tensor_validation_verdicts(self) -> DeviceVerdicts | None:
         return self._reset_verdicts if len(self._reset_verdicts) else None
 
-    def _apply_geom_friction_override(self, rows: Any, values: Any, torch: Any) -> None:
-        """Write selected-row three-axis geom friction into collider buffers.
-
-        The DR contract carries all three axes.  MotrixSim currently consumes
-        only the sliding component at contact generation, but the materialized
-        per-world buffer is three-wide, so the adapter preserves the full table
-        and keeps spin/roll at their baseline values.
-
-        ``rows`` may be an int64 index tensor or a bool mask; the bool mask
-        path uses full-width ``torch.where`` per collider for graph
-        capturability.
-        """
-        if not self._num_geoms:
-            return
-
-        # Bool-mask path: fixed-shape per-collider masked writes.
-        if isinstance(rows, torch.Tensor) and rows.dtype == torch.bool:
-            buffer = self._override_views["collider_friction"]
-            # values may be (num_envs, num_geoms) or (num_envs, num_geoms, 3);
-            # normalize to a 2-D per-env value before the masked write.
-            for geom_index, indices in enumerate(self._geom_collider_indices):
-                if not indices:
-                    continue
-                new_val = values[:, geom_index]
-                if new_val.ndim == 1:
-                    new_val = new_val.unsqueeze(-1)  # (num_envs, 1)
-                # new_val is now (num_envs, 1) or (num_envs, 3); both broadcast
-                # against current (num_envs, 3).
-                for collider_index in indices:
-                    current = buffer[:, collider_index, :]
-                    applied = torch.where(new_val >= 0.0, new_val, current)
-                    buffer[:, collider_index, :] = torch.where(rows.unsqueeze(-1), applied, current)
-            return
-
-        if int(rows.numel()) == 0:
-            return
+    def _prepare_geom_friction_indices(self, device: Any, torch: Any) -> tuple[Any, Any] | None:
+        """Cache flattened ``(collider_ids, geom_columns)`` once on ``device``."""
+        if self._geom_friction_indices is not None:
+            return self._geom_friction_indices
         collider_ids: list[int] = []
         geom_columns: list[int] = []
         for geom_index, indices in enumerate(self._geom_collider_indices):
@@ -1923,12 +2014,45 @@ class MotrixGpuBackend(SimBackend):
                 collider_ids.append(collider_index)
                 geom_columns.append(geom_index)
         if not collider_ids:
+            return None
+        self._geom_friction_indices = (
+            torch.as_tensor(collider_ids, dtype=torch.int64, device=device),
+            torch.as_tensor(geom_columns, dtype=torch.int64, device=device),
+        )
+        return self._geom_friction_indices
+
+    def _apply_geom_friction_override(self, rows: Any, values: Any, torch: Any) -> None:
+        """Write selected-row three-axis geom friction into collider buffers.
+
+        ``rows`` may be an int64 index tensor or a bool mask; both paths use
+        pre-cached vectorized ``(collider, geom)`` index tensors rather than
+        per-collider Python loops.
+        """
+        if not self._num_geoms:
             return
+        indices = self._prepare_geom_friction_indices(values.device, torch)
+        if indices is None:
+            return
+        collider_tensor, column_tensor = indices
         buffer = self._override_views["collider_friction"]
-        collider_tensor = torch.as_tensor(collider_ids, dtype=torch.int64, device=values.device)
-        column_tensor = torch.as_tensor(geom_columns, dtype=torch.int64, device=values.device)
+
+        # Bool-mask path: single vectorized gather/where/scatter (graph-capturable).
+        if isinstance(rows, torch.Tensor) and rows.dtype == torch.bool:
+            current = buffer.index_select(1, collider_tensor)
+            selected = values.index_select(1, column_tensor)
+            if selected.ndim == 2:
+                selected = selected.unsqueeze(-1)
+            applied = torch.where(selected >= 0.0, selected, current)
+            updated = torch.where(rows[:, None, None], applied, current)
+            buffer.index_copy_(1, collider_tensor, updated)
+            return
+
+        if int(rows.numel()) == 0:
+            return
         current = buffer[rows[:, None], collider_tensor[None, :], :]
         selected = values.index_select(1, column_tensor)
+        if selected.ndim == 2:
+            selected = selected.unsqueeze(-1)
         # Match the engine setter: negative values are ignored per element.
         selected = torch.where(selected >= 0.0, selected, current)
         buffer[rows[:, None], collider_tensor[None, :], :] = selected
@@ -1939,6 +2063,7 @@ class MotrixGpuBackend(SimBackend):
         physical = np.flatnonzero(self._link_low_indices >= 0)
         low = self._link_low_indices[physical]
         unique_low, first_link = np.unique(low, return_index=True)
+        self._eye3 = torch.eye(3, dtype=torch.float32, device=device)
         self._link_inertia_indices = (
             torch.as_tensor(physical, dtype=torch.int64, device=device),
             torch.as_tensor(low, dtype=torch.int64, device=device),
@@ -2010,10 +2135,12 @@ class MotrixGpuBackend(SimBackend):
                 dim=-2,
             )
 
+        eye3 = self._eye3
+        assert eye3 is not None
+
         def parallel_axis(center: Any) -> Any:
-            eye = torch.eye(3, dtype=center.dtype, device=center.device)
             squared = (center * center).sum(dim=-1).unsqueeze(-1).unsqueeze(-1)
-            return squared * eye - center.unsqueeze(-1) * center.unsqueeze(-2)
+            return squared * eye3 - center.unsqueeze(-1) * center.unsqueeze(-2)
 
         delta_inertia = new_mass.unsqueeze(-1).unsqueeze(-1) * parallel_axis(
             new_com
@@ -2062,9 +2189,7 @@ class MotrixGpuBackend(SimBackend):
         matrices[..., :3, :3] = inertia
         matrices[..., :3, 3:] = skew(first_moment)
         matrices[..., 3:, :3] = skew(first_moment).transpose(-1, -2)
-        matrices[..., 3:, 3:] = mass.unsqueeze(-1).unsqueeze(-1) * torch.eye(
-            3, dtype=updated.dtype, device=device
-        )
+        matrices[..., 3:, 3:] = mass.unsqueeze(-1).unsqueeze(-1) * eye3
 
         spatial = self._flat_torch_view(
             "link_spatial_inertia",
@@ -2127,29 +2252,111 @@ class MotrixGpuBackend(SimBackend):
             raise ValueError("motrix_gpu interval velocity payload must be finite floating data")
         return payload[:, 0, :]
 
+    def _resolve_root_velocity_delta(self, op: IntervalTermOp, torch: Any) -> Any:
+        """Validate a root velocity-delta op and return a ``(W, 3)`` device tensor.
+
+        Device-resident Torch payloads stay entirely on the CUDA device with
+        zero host synchronization (CUDA-graph capturable); CPU/NumPy payloads
+        are validated on host and uploaded once.
+        """
+        if self._root_body_id is None:
+            raise NotImplementedError(
+                "motrix_gpu interval velocity perturbation requires a leading free root"
+            )
+        raw_ids = require_op_body_ids(op)
+        raw_payload = op.payload
+        qvel = self._field_view("qvel")
+        if isinstance(raw_payload, torch.Tensor) and raw_payload.device.type != "cpu":
+            if raw_payload.device != qvel.device:
+                raise ValueError(
+                    f"motrix_gpu interval velocity payload must live on {qvel.device}, "
+                    f"got {raw_payload.device}"
+                )
+            if tuple(raw_payload.shape) != (self._num_envs, 1, 3):
+                raise ValueError(
+                    f"motrix_gpu interval velocity payload must have shape "
+                    f"{(self._num_envs, 1, 3)}, got {tuple(raw_payload.shape)}"
+                )
+            if not raw_payload.is_floating_point():
+                raise ValueError(
+                    "motrix_gpu interval velocity payload must be finite floating data"
+                )
+            if isinstance(raw_ids, torch.Tensor) and raw_ids.device.type != "cpu":
+                if raw_ids.ndim != 1 or raw_ids.dtype not in (torch.int32, torch.int64):
+                    raise TypeError(
+                        "motrix_gpu interval velocity body_ids must be a 1-D integer tensor"
+                    )
+                if int(raw_ids.numel()) != 1:
+                    raise NotImplementedError(
+                        "motrix_gpu interval velocity perturbation only supports the configured "
+                        f"root body (id={self._root_body_id})"
+                    )
+                id_ok = (raw_ids == self._root_body_id).all()
+                if self._external_capture is not None:
+                    self._reset_verdicts.record(
+                        "interval_root_body_id",
+                        id_ok,
+                        "motrix_gpu interval velocity perturbation only supports "
+                        f"root body {self._root_body_id}",
+                    )
+                elif not bool(id_ok):
+                    raise NotImplementedError(
+                        "motrix_gpu interval velocity perturbation only supports the configured "
+                        f"root body (id={self._root_body_id})"
+                    )
+            else:
+                body_ids = _interval_value_to_numpy(raw_ids)
+                if (
+                    body_ids.ndim != 1
+                    or not np.issubdtype(body_ids.dtype, np.integer)
+                    or np.issubdtype(body_ids.dtype, np.bool_)
+                ):
+                    raise TypeError(
+                        "motrix_gpu interval velocity body_ids must be a 1-D integer array, "
+                        f"got shape={body_ids.shape}, dtype={body_ids.dtype}"
+                    )
+                if body_ids.size != 1 or int(body_ids[0]) != self._root_body_id:
+                    raise NotImplementedError(
+                        "motrix_gpu interval velocity perturbation only supports the configured "
+                        f"root body (id={self._root_body_id}); received body_ids="
+                        f"{body_ids.tolist()}"
+                    )
+            finite = torch.isfinite(raw_payload).all()
+            if self._external_capture is not None:
+                self._reset_verdicts.record(
+                    "interval_velocity_delta",
+                    finite,
+                    "motrix_gpu interval velocity payload must be finite floating data",
+                )
+            elif not bool(finite):
+                raise ValueError(
+                    "motrix_gpu interval velocity payload must be finite floating data"
+                )
+            return raw_payload[:, 0, :].to(dtype=qvel.dtype)
+        payload = self._validate_root_velocity_op(op)
+        return torch.as_tensor(payload, dtype=qvel.dtype, device=qvel.device)
+
     def _apply_root_linear_velocity_delta(self, op: IntervalTermOp) -> None:
         """Add a world-frame linear velocity delta to the root qvel slice."""
-        payload = self._validate_root_velocity_op(op)
-        assert self._root_qvel_start is not None
         import torch
 
+        delta = self._resolve_root_velocity_delta(op, torch)
+        assert self._root_qvel_start is not None
         qvel = self._field_view("qvel")
-        delta = torch.as_tensor(payload, dtype=qvel.dtype, device=qvel.device)
         qvel[:, self._root_qvel_start : self._root_qvel_start + 3] += delta
         self._refresh_after_interval_velocity_write()
 
     def _apply_root_angular_velocity_delta(self, op: IntervalTermOp) -> None:
         """Rotate a world-frame angular delta into the root's local qvel frame."""
-        payload = self._validate_root_velocity_op(op)
-        assert self._root_qvel_start is not None and self._root_qpos_start is not None
         import torch
 
+        world_delta = self._resolve_root_velocity_delta(op, torch)
+        assert self._root_qvel_start is not None and self._root_qpos_start is not None
         qpos = self._field_view("qpos")
         qvel = self._field_view("qvel")
         quaternion = qpos[:, self._root_qpos_start + 3 : self._root_qpos_start + 7]
         vector_part = quaternion[:, :3]
         scalar_part = quaternion[:, 3]
-        world_delta = torch.as_tensor(payload, dtype=qvel.dtype, device=qvel.device)
         # MuJoCo free-joint angular velocity is local-frame; the inverse rotation
         # is v - w * (2 q_v x v) + q_v x (2 q_v x v).
         cross = 2.0 * torch.linalg.cross(vector_part, world_delta)
@@ -2163,6 +2370,7 @@ class MotrixGpuBackend(SimBackend):
         """Order the Torch qvel write before Warp kinematics and republish views."""
         self._refresh_high_level()
         self._refresh_tracked_sensors()
+        self._refresh_frame_quat_sensors()
 
     # ------------------------------------------------------------------ #
     # Lifecycle                                                           #
@@ -2184,7 +2392,9 @@ class MotrixGpuBackend(SimBackend):
         self._interval_handler_cache = None
         self._tracked_field_views.clear()
         self._tracked_buffers.clear()
+        self._tracked_subset_buffers.clear()
         self._sensor_torch_views.clear()
+        self._frame_quat_raw_views.clear()
         self._frame_quat_public_views.clear()
         self._gain_views.clear()
         self._override_views.clear()
@@ -2196,6 +2406,8 @@ class MotrixGpuBackend(SimBackend):
         self._public_source_index = None
         self._engine_source_index = None
         self._link_inertia_indices = None
+        self._geom_friction_indices = None
+        self._eye3 = None
         self._qpos_public = None
         if self._renderer is not None:
             self._renderer.close()
@@ -2208,6 +2420,7 @@ class MotrixGpuBackend(SimBackend):
     # ------------------------------------------------------------------ #
 
     def _require_open(self) -> None:
+        release_parked()
         if self._closed:
             raise RuntimeError("motrix_gpu backend is closed")
 
@@ -2246,7 +2459,7 @@ class MotrixGpuBackend(SimBackend):
         stream = torch.cuda.current_stream(device) if torch_stream is None else torch_stream
         if not isinstance(stream, torch.cuda.Stream) or stream.device != device:
             raise ValueError(f"motrix_gpu capture stream must be a torch.cuda.Stream on {device}")
-        warp_stream = wp.stream_from_torch(stream)
+        warp_stream = warp_stream_from_torch(wp, stream)
         if not warp_stream.is_capturing:
             raise GraphCaptureError(
                 "motrix_gpu torch_graph_capture_scope must run inside an active "
@@ -2259,16 +2472,17 @@ class MotrixGpuBackend(SimBackend):
             capture_mode=modes[capture_error_mode],
         )
         self._external_capture = capture
-        try:
-            with (
-                closing_capture(capture),
-                wp.ScopedStream(warp_stream, sync_enter=False, sync_exit=False),
-                warp_capture,
-            ):
-                yield capture
-            capture.backend_graph = warp_capture.graph
-        finally:
-            self._external_capture = None
+        with _suspend_gc(), capture_scope_active():
+            try:
+                with (
+                    closing_capture(capture),
+                    wp.ScopedStream(warp_stream, sync_enter=False, sync_exit=False),
+                    warp_capture,
+                ):
+                    yield capture
+                capture.backend_graph = warp_capture.graph
+            finally:
+                self._external_capture = None
 
     def _refresh_high_level(self) -> None:
         """Publish link kinematics and kinematics sensors without stepping dynamics."""

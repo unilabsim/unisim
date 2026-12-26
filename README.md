@@ -181,6 +181,4 @@ When you use a specific backend through UniSim, please also cite the correspondi
 
 ## License
 
-MITNC-1.0 (MIT + NO CLAUDE); see [LICENSE](LICENSE). Third-party components
-keep their own licenses and notices; see [NOTICE](NOTICE) and
-[`licenses/`](licenses/).
+MITNC-1.0 (MIT + NO CLAUDE); see [LICENSE](LICENSE). Third-party components keep their own licenses and notices; see [NOTICE](NOTICE) and [`licenses/Apache-2.0.txt`](licenses/Apache-2.0.txt).

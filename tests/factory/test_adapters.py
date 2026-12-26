@@ -259,6 +259,113 @@ def test_factory_validates_mjwarp_overflow_check_interval(tmp_path):
         )
 
 
+@pytest.mark.parametrize(
+    ("option", "expected"),
+    [(None, None), (True, True), (False, False)],
+)
+def test_factory_routes_mjwarp_enable_internal_cuda_graphs(
+    tmp_path, monkeypatch, option, expected
+):
+    from unisim.backend.mjwarp import backend as mjwarp_backend
+    from unisim.scene import SceneCfg
+
+    calls: list[dict[str, object]] = []
+
+    class _RoutedBackend:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            calls.append(kwargs)
+
+    monkeypatch.setattr(mjwarp_backend, "MjwarpBackend", _RoutedBackend)
+    unisim.create_backend(
+        "mjwarp",
+        scene=SceneCfg(model_file=str(tmp_path / "mjwarp.xml")),
+        num_envs=2,
+        sim_dt=0.002,
+        mjwarp_enable_internal_cuda_graphs=option,
+    )
+
+    assert len(calls) == 1
+    assert "mjwarp_enable_internal_cuda_graphs" not in calls[0]
+    assert calls[0].get("enable_internal_cuda_graphs") is expected
+
+
+def test_factory_rejects_non_bool_mjwarp_enable_internal_cuda_graphs(tmp_path):
+    from unisim.scene import SceneCfg
+
+    with pytest.raises(TypeError, match="mjwarp_enable_internal_cuda_graphs must be bool"):
+        unisim.create_backend(
+            "mjwarp",
+            scene=SceneCfg(model_file=str(tmp_path / "mjwarp.xml")),
+            num_envs=2,
+            sim_dt=0.002,
+            mjwarp_enable_internal_cuda_graphs=0,
+        )
+
+
+@pytest.mark.parametrize(
+    ("option", "expected"),
+    [(None, None), ((), ()), (("geom_friction", "geom_pos"), ("geom_friction", "geom_pos"))],
+)
+def test_factory_routes_mjwarp_expanded_model_fields(tmp_path, monkeypatch, option, expected):
+    from unisim.backend.mjwarp import backend as mjwarp_backend
+    from unisim.scene import SceneCfg
+
+    calls: list[dict[str, object]] = []
+
+    class _RoutedBackend:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            calls.append(kwargs)
+
+    monkeypatch.setattr(mjwarp_backend, "MjwarpBackend", _RoutedBackend)
+    unisim.create_backend(
+        "mjwarp",
+        scene=SceneCfg(model_file=str(tmp_path / "mjwarp.xml")),
+        num_envs=2,
+        sim_dt=0.002,
+        mjwarp_expanded_model_fields=option,
+    )
+
+    assert len(calls) == 1
+    assert "mjwarp_expanded_model_fields" not in calls[0]
+    assert calls[0].get("expanded_model_fields") == expected
+
+
+def test_factory_rejects_invalid_mjwarp_expanded_model_fields(tmp_path):
+    from unisim.scene import SceneCfg
+
+    with pytest.raises(TypeError, match="mjwarp_expanded_model_fields must be a sequence"):
+        unisim.create_backend(
+            "mjwarp",
+            scene=SceneCfg(model_file=str(tmp_path / "mjwarp.xml")),
+            num_envs=2,
+            sim_dt=0.002,
+            mjwarp_expanded_model_fields="geom_friction",
+        )
+
+
+def test_factory_drops_new_mjwarp_options_for_other_backends(tmp_path, monkeypatch):
+    from unisim.backend.drake import backend as drake_backend
+    from unisim.scene import SceneCfg
+
+    calls: list[dict[str, object]] = []
+
+    class _RoutedBackend:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            calls.append(kwargs)
+
+    monkeypatch.setattr(drake_backend, "DrakeBackend", _RoutedBackend)
+    unisim.create_backend(
+        "drake",
+        scene=SceneCfg(model_file=str(tmp_path / "drake.xml")),
+        num_envs=2,
+        sim_dt=0.002,
+        mjwarp_expanded_model_fields=("geom_friction",),
+        mjwarp_enable_internal_cuda_graphs=False,
+    )
+
+    assert calls == [{"drake_backend_mode": "batch"}]
+
+
 def test_protocol_round_trip():
     from unisim.backend.subprocess_ipc.protocol import decode_message, pack_message
 

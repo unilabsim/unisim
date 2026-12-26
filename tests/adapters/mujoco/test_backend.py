@@ -102,7 +102,7 @@ def test_mujoco_packed_host_bridge_plan_matches_tensor_views(tmp_path: Path) -> 
     assert plan.transfer_stats == {
         "d2h_count": 2,
         "h2d_count": 2,
-        "d2h_bytes": 3 * 4 + 2 * (2 + backend.nq + backend.nv) * 4,
+        "d2h_bytes": 3 * 4 + 2 * (1 + backend.nq + backend.nv) * 4,
         "h2d_bytes": (3 + 2) * (backend.nq + backend.nv + 9) * 4,
         "synchronization_count": 0,
     }
@@ -330,8 +330,8 @@ def test_mujoco_packed_body_pose_request_fails_closed(tmp_path: Path) -> None:
         TensorIOSpec(body_names=(b"base",), body_fields=("pos_w",))
     with pytest.raises(ValueError, match="body names must be unique"):
         TensorIOSpec(body_names=("base", "base"), body_fields=("pos_w",))
-    with pytest.raises(ValueError, match="only body fields pos_w and quat_w"):
-        TensorIOSpec(body_names=("base",), body_fields=("lin_vel_w",))
+    with pytest.raises(ValueError, match="pos_w, quat_w, lin_vel_w, and ang_vel_w"):
+        TensorIOSpec(body_names=("base",), body_fields=("invalid_field",))
     with pytest.raises(ValueError, match="body request must name at least one body field"):
         TensorIOSpec(body_names=("base",), body_fields=())
     with pytest.raises(KeyError, match="missing from the scene"):
@@ -420,7 +420,7 @@ def test_mujoco_host_bridge_tensor_lifecycle(tmp_path: Path) -> None:
     _assert_tensor_platform_capabilities("mujoco", capabilities)
     assert capabilities.execution is TensorExecution.HOST_BRIDGE
     assert capabilities.state_views
-    assert capabilities.state_fields == {"qpos", "qvel", "ctrl"}
+    assert capabilities.state_fields == {"qpos", "qvel", "ctrl", "time"}
     assert capabilities.sensor_views
     assert capabilities.stepping
     assert capabilities.selected_reset
