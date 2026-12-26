@@ -150,13 +150,29 @@ class PrimitiveGeomBounds:
                 torch.as_tensor(self.halfsize_map, dtype=torch.float32, device=device),
                 torch.as_tensor(self.radius_axes, dtype=torch.float32, device=device),
                 torch.as_tensor(self.required_positive, dtype=torch.bool, device=device),
-                torch.as_tensor(np.isin(geom_ids, self.supported_ids), dtype=torch.bool, device=device),
-                torch.as_tensor(np.isin(geom_ids, self.unsupported_ids), dtype=torch.bool, device=device),
-                torch.as_tensor(np.isin(geom_ids, self.capsule_ids), dtype=torch.bool, device=device),
-                torch.as_tensor(np.isin(geom_ids, self.ellipsoid_ids), dtype=torch.bool, device=device),
+                torch.as_tensor(
+                    np.isin(geom_ids, self.supported_ids), dtype=torch.bool, device=device
+                ),
+                torch.as_tensor(
+                    np.isin(geom_ids, self.unsupported_ids), dtype=torch.bool, device=device
+                ),
+                torch.as_tensor(
+                    np.isin(geom_ids, self.capsule_ids), dtype=torch.bool, device=device
+                ),
+                torch.as_tensor(
+                    np.isin(geom_ids, self.ellipsoid_ids), dtype=torch.bool, device=device
+                ),
             )
             self._torch_metadata_cache[key] = metadata
-        halfsize_map, radius_axes, required_positive, supported, unsupported, capsules, ellipsoids = metadata
+        (
+            halfsize_map,
+            radius_axes,
+            required_positive,
+            supported,
+            unsupported,
+            capsules,
+            ellipsoids,
+        ) = metadata
 
         unsupported_unchanged = torch.where(
             unsupported.reshape(1, -1, 1),

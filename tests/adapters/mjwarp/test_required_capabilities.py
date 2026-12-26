@@ -211,7 +211,9 @@ def test_device_geom_size_bounds_match_all_supported_primitives(tmp_path: Path) 
         )
         np.testing.assert_array_equal(backend._device_model.geom_size.numpy()[0], before_size[0])
         np.testing.assert_allclose(backend._device_model.geom_size.numpy()[1], sizes[0])
-        np.testing.assert_allclose(backend._device_model.geom_rbound.numpy()[1], rbound[0], atol=1e-7)
+        np.testing.assert_allclose(
+            backend._device_model.geom_rbound.numpy()[1], rbound[0], atol=1e-7
+        )
         np.testing.assert_allclose(backend._device_model.geom_aabb.numpy()[1], aabb[0], atol=1e-7)
     finally:
         backend.close()
