@@ -233,7 +233,8 @@ class PackedResetTransaction:
         if columns is None:
             selected.copy_(values)
         else:
-            selected[:, columns] = values
+            column_tensor = self._column_tensor(columns, target.shape[1], field)
+            selected[:, column_tensor] = values
         target.index_copy_(0, rows, selected)
         self._staged[field] = target
 
