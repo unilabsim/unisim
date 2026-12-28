@@ -3269,6 +3269,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             device_reset_randomization=True,
             packed_reset=True,
             packed_reset_mocap=True,
+            packed_reset_mocap_mask=True,
             packed_reset_fields=packed_fields,
             process_topology=TensorProcessTopology.IN_PROCESS,
             data_plane=TensorDataPlane.DIRECT,

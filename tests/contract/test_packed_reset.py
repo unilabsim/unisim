@@ -7,6 +7,7 @@ torch = pytest.importorskip("torch")
 
 from unisim import FakeBackend  # noqa: E402
 from unisim.backend.base import (  # noqa: E402
+    SelectedResetPublication,
     TensorDataPlane,
     TensorExecution,
     TensorLifecycleCapabilities,
@@ -30,13 +31,19 @@ class _ComposerBackend:
     backend_type = "composer-stub"
     num_envs = 4
 
-    def __init__(self, *, packed_reset_mocap: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        packed_reset_mocap: bool = False,
+        packed_reset_mocap_mask: bool = False,
+    ) -> None:
         self.device = torch.device("cpu")
         self.commits: list[tuple[object, object, object, TensorResetRandomizationPayload]] = []
         self.mask_commits: list[tuple[object, object, object, TensorResetRandomizationPayload]] = []
         self.mocap_writes: list[tuple[str, object, object]] = []
         self.mocap_mask_writes: list[tuple[str, object, object]] = []
         self.packed_reset_mocap = packed_reset_mocap
+        self.packed_reset_mocap_mask = packed_reset_mocap_mask
         self.actuator_target_mask: np.ndarray | None = None
 
     def get_tensor_capabilities(self) -> TensorLifecycleCapabilities:
@@ -50,6 +57,13 @@ class _ComposerBackend:
             packed_reset=True,
             packed_reset_fields=PACKED_RESET_MODEL_FIELDS,
             packed_reset_mocap=self.packed_reset_mocap,
+            packed_reset_mocap_mask=self.packed_reset_mocap_mask,
+            mask_selected_reset=self.packed_reset_mocap_mask,
+            selected_reset_publication=(
+                SelectedResetPublication.AUTHORITATIVE_VIEWS
+                if self.packed_reset_mocap_mask
+                else None
+            ),
             process_topology=TensorProcessTopology.IN_PROCESS,
             data_plane=TensorDataPlane.DIRECT,
             stream_event_ownership="stub-completes-reset",
@@ -113,6 +127,11 @@ def test_unsupported_tensor_lifecycle_rejects_packed_reset_declaration() -> None
         TensorLifecycleCapabilities(
             execution=TensorExecution.UNSUPPORTED,
             packed_reset_mocap=True,
+        )
+    with pytest.raises(ValueError, match="unsupported tensor lifecycle"):
+        TensorLifecycleCapabilities(
+            execution=TensorExecution.UNSUPPORTED,
+            packed_reset_mocap_mask=True,
         )
 
 
@@ -328,7 +347,10 @@ def test_composer_stages_merges_and_commits_mocap_poses() -> None:
 
 
 def test_composer_commits_full_width_masked_mocap_without_row_compaction() -> None:
-    backend = _ComposerBackend(packed_reset_mocap=True)
+    backend = _ComposerBackend(
+        packed_reset_mocap=True,
+        packed_reset_mocap_mask=True,
+    )
     transaction = PackedResetTransaction(backend)
     reset_mask = torch.tensor([False, True, False, True])
     poses = torch.tensor(

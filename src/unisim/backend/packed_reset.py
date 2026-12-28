@@ -532,9 +532,9 @@ class PackedResetTransaction:
     def write_mocap_pose_mask(self, body_name: str, reset_mask: Any, poses: Any) -> None:
         """Stage full-width mocap poses selected by a fixed-width device mask."""
         capabilities = self.backend.get_tensor_capabilities()
-        if not capabilities.packed_reset_mocap:
+        if not capabilities.packed_reset_mocap_mask:
             raise NotImplementedError(
-                f"{self.backend.backend_type} does not support packed reset mocap writes"
+                f"{self.backend.backend_type} does not support masked packed reset mocap writes"
             )
         if not isinstance(body_name, str) or not body_name:
             raise TypeError("packed reset mocap body_name must be a non-empty string")

@@ -331,6 +331,7 @@ class TensorLifecycleCapabilities:
     packed_reset: bool = False
     packed_reset_fields: frozenset[str] = frozenset()
     packed_reset_mocap: bool = False
+    packed_reset_mocap_mask: bool = False
     fixed_variants: bool = False
     host_pre_step_control: bool = False
     packed_host_bridge: bool = False
@@ -379,6 +380,7 @@ class TensorLifecycleCapabilities:
                     self.device_reset_randomization,
                     self.packed_reset,
                     self.packed_reset_mocap,
+                    self.packed_reset_mocap_mask,
                     self.fixed_variants,
                     self.host_pre_step_control,
                     self.packed_host_bridge,
@@ -401,6 +403,10 @@ class TensorLifecycleCapabilities:
                 )
             if self.packed_reset_mocap:
                 raise ValueError("unsupported tensor lifecycle must not declare packed reset mocap")
+            if self.packed_reset_mocap_mask:
+                raise ValueError(
+                    "unsupported tensor lifecycle must not declare masked packed reset mocap"
+                )
             if self.stream_event_ownership is not None:
                 raise ValueError(
                     "unsupported tensor lifecycle must not declare stream/event ownership"
@@ -506,6 +512,12 @@ class TensorLifecycleCapabilities:
             raise ValueError("mask-selected full refresh requires mask-selected reset")
         if self.packed_reset_mocap and not self.packed_reset:
             raise ValueError("packed reset mocap requires packed reset")
+        if self.packed_reset_mocap_mask and not (
+            self.packed_reset_mocap and self.mask_selected_reset
+        ):
+            raise ValueError(
+                "masked packed reset mocap requires packed reset mocap and mask selected reset"
+            )
         if self.packed_reset and not self.device_reset_randomization:
             raise ValueError("packed reset requires device reset randomization")
         if self.packed_reset and not self.packed_reset_fields:
