@@ -3269,6 +3269,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             device_reset_randomization=True,
             packed_reset=True,
             packed_reset_mocap=True,
+            packed_reset_mocap_mask=True,
             packed_reset_fields=packed_fields,
             process_topology=TensorProcessTopology.IN_PROCESS,
             data_plane=TensorDataPlane.DIRECT,
@@ -4478,12 +4479,46 @@ class MjwarpBackend(RenderProjection, SimBackend):
         self._mocap_tensor_pending = True
         self._host_cache_stale = True
 
+    def set_mocap_pose_tensor_mask(self, body_name: str, reset_mask: Any, poses: Any) -> None:
+        """Scatter full-width mocap poses without materializing true-row indices."""
+        import torch
+
+        self._require_mocap_body(body_name)
+        if not isinstance(reset_mask, torch.Tensor) or not isinstance(poses, torch.Tensor):
+            raise TypeError("MJWarp masked tensor mocap mask and poses must be torch.Tensor values")
+        num_envs = int(self._num_envs)
+        if (
+            reset_mask.shape != (num_envs,)
+            or reset_mask.dtype != torch.bool
+            or not reset_mask.is_contiguous()
+        ):
+            raise TypeError("MJWarp masked tensor mocap mask must be contiguous bool [num_envs]")
+        if (
+            poses.shape != (num_envs, 7)
+            or poses.dtype != torch.float32
+            or not poses.is_contiguous()
+        ):
+            raise TypeError(
+                "MJWarp masked tensor mocap poses must be contiguous float32 [num_envs, 7]"
+            )
+        if reset_mask.device != poses.device:
+            raise ValueError("MJWarp masked tensor mocap mask and poses must share a device")
+        mocap_id = self._mocap_id_of(body_name)
+        mocap_pos = self._torch_view(self._device_data.mocap_pos)[:, mocap_id]
+        mocap_quat = self._torch_view(self._device_data.mocap_quat)[:, mocap_id]
+        torch.where(reset_mask[:, None], poses[:, :3], mocap_pos, out=mocap_pos)
+        torch.where(reset_mask[:, None], poses[:, 3:], mocap_quat, out=mocap_quat)
+        self._mocap_tensor_pending = True
+        self._host_cache_stale = True
+
     def flush_mocap_tensor_scatter(self) -> None:
         """Publish all staged tensor mocap writes with one forward replay."""
         if not getattr(self, "_mocap_tensor_pending", False):
             return
         self._execute_device_forward()
-        self._refresh_mocap_mirrors()
+        # Keep the captured path device-only.  Host mocap mirrors are already
+        # marked stale by set_mocap_pose_tensor and _sync_host_cache() refreshes
+        # them lazily when a host reader actually needs them.
         self._mocap_tensor_pending = False
         self._kinematics_state_dirty = False
         self._tracked_body_state_dirty = False
@@ -5785,26 +5820,12 @@ class MjwarpBackend(RenderProjection, SimBackend):
             reset_ms = (time.perf_counter() - mask_started) * 1000.0
 
             t0 = time.perf_counter()
-            if randomization is not None and randomization.geom_size is not None:
-                if self._external_capture is not None:
-                    raise GraphCaptureError(
-                        "mjwarp geom_size mask reset randomization uses a host fallback "
-                        "and cannot be graph captured"
-                    )
-                self._apply_masked_device_reset_host_fallback(mask_tensor, randomization)
-                self._validate_and_prepare_masked_reset(
-                    mask_tensor=mask_tensor,
-                    qpos_tensor=qpos_tensor,
-                    qvel_tensor=qvel_tensor,
-                    randomization=None,
-                )
-            else:
-                prepared_dr = self._validate_and_prepare_masked_reset(
-                    mask_tensor=mask_tensor,
-                    qpos_tensor=qpos_tensor,
-                    qvel_tensor=qvel_tensor,
-                    randomization=randomization,
-                )
+            prepared_dr = self._validate_and_prepare_masked_reset(
+                mask_tensor=mask_tensor,
+                qpos_tensor=qpos_tensor,
+                qvel_tensor=qvel_tensor,
+                randomization=randomization,
+            )
             if randomization is not None:
                 model_update_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -5879,6 +5900,8 @@ class MjwarpBackend(RenderProjection, SimBackend):
         randomization: TensorResetRandomizationPayload | None,
     ) -> dict[str, Any] | None:
         """Validate masked-reset operands via zero-alloc Warp kernels and stage DR refs."""
+        import torch
+
         wp_dev = getattr(getattr(self._device_data, "qpos", None), "device", None)
         use_warp_validation = (
             wp_dev is not None and bool(wp_dev.is_cuda) and hasattr(self._warp, "from_torch")
@@ -5935,6 +5958,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             num_rows = self._num_envs
             ngeom = int(self._cpu_model.ngeom)
             for name, tail, rule in (
+                ("geom_size", (ngeom, 3), "non_negative"),
                 ("body_mass", (self._nbody,), "non_negative"),
                 ("body_ipos", (self._nbody, 3), "finite"),
                 ("body_inertia", (self._nbody, 3), "non_negative"),
@@ -5954,7 +5978,38 @@ class MjwarpBackend(RenderProjection, SimBackend):
                     name, value, shape=(num_rows, *tail), check_finite=False
                 )
                 staged[name] = tensor
-                field_checks.append((name, rule, tensor))
+                if name != "geom_size":
+                    field_checks.append((name, rule, tensor))
+
+            if "geom_size" in staged:
+                current_sizes = self._model_torch_view("geom_size")
+                current_rbound = self._model_torch_view("geom_rbound")
+                current_aabb = self._model_torch_view("geom_aabb")
+                rbound, aabb, unsupported_ok, dimensions_ok, bounds_ok = (
+                    self._geom_bounds.compute_torch(
+                        staged["geom_size"],
+                        current_sizes,
+                        current_rbound,
+                        current_aabb,
+                    )
+                )
+                staged["geom_rbound"] = rbound
+                staged["geom_aabb"] = aabb
+                geom_validation = torch.where(
+                    mask_tensor.reshape(-1, 1, 1),
+                    staged["geom_size"],
+                    current_sizes,
+                )
+                field_checks.append(("geom_size", "non_negative", geom_validation))
+                geometry_ok = (
+                    ~mask_tensor | (unsupported_ok & dimensions_ok & bounds_ok)
+                ).all()
+                geometry_check = torch.where(
+                    geometry_ok,
+                    staged["geom_size"].new_ones(()),
+                    staged["geom_size"].new_full((), float("nan")),
+                )
+                field_checks.append(("geom_size.derived_bounds", "finite", geometry_check))
 
             if randomization.kp is not None:
                 kp = self._validate_torch_operand(

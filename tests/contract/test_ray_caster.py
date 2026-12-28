@@ -85,6 +85,14 @@ def _materialized_caster(
     return caster
 
 
+def test_geometry_sync_accepts_deferred_refit_keyword_and_fails_closed() -> None:
+    caster = FakeRayCaster()
+    with pytest.raises(
+        UnsupportedCapabilityError, match="does not support tensor geometry sync"
+    ):
+        caster.update_geometry_tensor(None, refit=False)  # type: ignore[arg-type]
+
+
 class TestRaySceneDescription:
     def test_valid_construction_detaches_arrays(self) -> None:
         sizes = np.zeros((1, 3))

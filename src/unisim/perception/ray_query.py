@@ -552,8 +552,15 @@ class RayCaster(abc.ABC):
             "caster plugin with the tensor ray profile"
         )
 
-    def update_geometry_tensor(self, geometry: RayGeometryTensorView) -> None:
-        """Alias one full-batch caller-owned Torch geometry view."""
+    def update_geometry_tensor(
+        self, geometry: RayGeometryTensorView, *, refit: bool = True
+    ) -> None:
+        """Alias a full-batch caller-owned Torch geometry view.
+
+        ``refit=False`` defers acceleration-structure refit until the next
+        ``update_pose_tensor()`` call. Callers must update poses before tracing.
+        The default preserves immediate geometry-to-trace synchronization.
+        """
         raise UnsupportedCapabilityError(
             f"{type(self).__name__} does not support tensor geometry sync"
         )

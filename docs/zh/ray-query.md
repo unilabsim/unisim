@@ -44,7 +44,7 @@ MuJoCo family 后端通过 `SimBackend.get_ray_scene_description(body_names=None
 
 ## 生命周期
 
-1. `create_ray_caster(name, num_envs=..., num_rays=...)` 在导入插件前固定 batch 形状。 `materialize(collision.scene)` 绑定不可变场景与单位位姿；重复 materialize 会失败。 2. `bind_pose_layout(body_names)` 只解析一次不可变 body 顺序，且必须等于 `scene.body_names`。 3. `update_pose_tensor(PoseTensorView)` alias 调用方持有的 float32 `(E, B, 3)` position 与 `(E, B, 4)` `wxyz` quaternion，并位于已声明设备。packed-strided view 在最后一维 stride 为 1 且 stride 为正、不重叠时可用。`update_geometry_tensor()` 对几何 view 遵循相同所有权规则。 4. `trace_tensor(ray_origins, ray_directions, max_distance, env_ids=None, outputs=None, min_distance=0.0, ray_filter=None)` 在调用方当前 stream 上返回持久 Torch view。 5. `close()` 幂等释放资源；之后的查询必须失败。
+1. `create_ray_caster(name, num_envs=..., num_rays=...)` 在导入插件前固定 batch 形状。 `materialize(collision.scene)` 绑定不可变场景与单位位姿；重复 materialize 会失败。 2. `bind_pose_layout(body_names)` 只解析一次不可变 body 顺序，且必须等于 `scene.body_names`。 3. `update_pose_tensor(PoseTensorView)` alias 调用方持有的 float32 `(E, B, 3)` position 与 `(E, B, 4)` `wxyz` quaternion，并位于已声明设备。packed-strided view 在最后一维 stride 为 1 且 stride 为正、不重叠时可用。`update_geometry_tensor()` 对几何 view 遵循相同所有权规则。传入 `refit=False` 可将加速结构 refit 延迟到随后调用的 `update_pose_tensor()`；默认 `refit=True` 保持几何更新后可立即 trace。 4. `trace_tensor(ray_origins, ray_directions, max_distance, env_ids=None, outputs=None, min_distance=0.0, ray_filter=None)` 在调用方当前 stream 上返回持久 Torch view。 5. `close()` 幂等释放资源；之后的查询必须失败。
 
 caster alias 位姿存储而不是复制它，并在 kernel 内完成四元数分量转换。场景替换是 rebuild，而不是变更。
 
