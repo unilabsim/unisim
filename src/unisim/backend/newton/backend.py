@@ -13,7 +13,7 @@ import logging
 import time
 import warnings
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from os import PathLike
 from typing import Any
 
@@ -31,6 +31,7 @@ from unisim.backend.base import (
     RenderClosedError,
     RootStateLayout,
     SelectedResetPublication,
+    SensorDescriptor,
     SensorReadFn,
     SimBackend,
     TensorDataPlane,
@@ -40,13 +41,14 @@ from unisim.backend.base import (
     TensorRuntimeDiagnostic,
     TrackedBodyStateViews,
     normalize_play_render_mode,
+    parse_tracked_body_sensor,
 )
+from unisim.backend.deformable import deformable_tensor_rows
 from unisim.backend.playback import (
     run_offline_snapshot_playback,
     validate_offline_visual_model,
 )
-from unisim.capabilities.declarations import CapabilityReport
-from unisim.capabilities.deformables import get_deformable_capabilities
+from unisim.capabilities.inspection import ImportReport
 from unisim.dr.types import (
     RESET_TERM_BODY_INERTIA,
     RESET_TERM_KD,
@@ -57,7 +59,7 @@ from unisim.dr.types import (
     validate_tensor_reset_payload,
 )
 from unisim.scene import SceneCfg, require_scene_composition_support
-from unisim.scene.deformables import _positive
+from unisim.scene.deformables import _positive, common_flex_radius
 from unisim.scene.entities import SceneResetRequest
 from unisim.scene.entity_state import (
     entity_state_snapshot,
@@ -209,8 +211,8 @@ class NewtonBackend(SimBackend):
         use_cuda_graph: bool = False,
         deferred_contact_publication: bool = False,
         deformable_iterations: int = 10,
-        deformable_contact_radius: float = 0.001,
-        deformable_contact_margin: float = 0.05,
+        deformable_contact_radius: float | None = None,
+        deformable_contact_margin: float | None = None,
         **unexpected_kwargs: Any,
     ) -> None:
         require_scene_composition_support(scene, "newton")
@@ -219,7 +221,7 @@ class NewtonBackend(SimBackend):
             raise TypeError(f"NewtonBackend does not accept backend options: {names}")
         if isinstance(num_envs, bool) or not isinstance(num_envs, int) or num_envs <= 0:
             raise ValueError(f"num_envs must be a positive integer, got {num_envs!r}")
-        if float(sim_dt) <= 0.0:
+        if not np.isfinite(sim_dt) or float(sim_dt) <= 0.0:
             raise ValueError(f"sim_dt must be positive, got {sim_dt!r}")
         if not isinstance(use_cuda_graph, bool):
             raise TypeError(
@@ -261,10 +263,25 @@ class NewtonBackend(SimBackend):
         self._num_envs = num_envs
         self._sim_dt = float(sim_dt)
         self._device = str(resolved)
+        self._composed_scene: Any = None
+        self._closed = False
+        self._entity_faulted = False
+        self._deformable_meshes = scene.deformable_meshes
+        if self._deformable_meshes:
+            self._import_report = ImportReport.unknown(
+                self.backend_type, profile=scene.capability_profile
+            )
         self._coupled_deformables: CoupledDeformables | None = None
         if scene.deformable_meshes:
             iterations = self._capacity(deformable_iterations, "deformable_iterations", 10)
+            mesh_radius = common_flex_radius(scene.deformable_meshes, "newton")
+            if deformable_contact_radius is None:
+                deformable_contact_radius = mesh_radius or 0.001
             radius = _positive(deformable_contact_radius, "deformable_contact_radius")
+            if deformable_contact_margin is None:
+                # VBD uses this for candidate generation and the displacement
+                # bound. Scale it with explicit mesh thickness (three diameters).
+                deformable_contact_margin = 6 * radius if mesh_radius is not None else 0.05
             margin = _positive(deformable_contact_margin, "deformable_contact_margin")
             if margin < 2 * radius:
                 raise ValueError("deformable_contact_margin must cover twice contact radius")
@@ -278,7 +295,6 @@ class NewtonBackend(SimBackend):
                 radius=radius,
                 margin=margin,
             )
-        self._composed_scene: Any = None
         self._entity_layout: CompiledSceneLayout | None = None
         self._variant_metadata: tuple[Any, ...] | None = None
         self._variant_assignment: np.ndarray | None = None
@@ -308,6 +324,14 @@ class NewtonBackend(SimBackend):
                     )
                     for model_file in variant_files
                 )
+                # Use the same pose for mapped entity defaults, native world
+                # initialization and the controller's zero-action reference.
+                key = scene.default_keyframe_name
+                if key is not None:
+                    metadata = tuple(
+                        replace(item, default_qpos=dict(item.keyframes)[key].copy())
+                        for item in metadata
+                    )
                 validate_newton_portable_metadata(metadata, composed.layout)
             except BaseException:
                 composed.close()
@@ -355,6 +379,9 @@ class NewtonBackend(SimBackend):
             )
         self._base_name = base_name or authored_root_name
         self._body_names = self._metadata.body_names[1:]
+        from unisim.backend.model_index import compiled_site_ids
+
+        self._site_ids = compiled_site_ids(self._metadata.playback_model)
         self._body_ids = {name: index for index, name in enumerate(self._body_names) if name}
         if self._base_name not in self._body_ids:
             raise ValueError(f"Base body {self._base_name!r} not found in newton model")
@@ -900,7 +927,8 @@ class NewtonBackend(SimBackend):
                 rows = torch.as_tensor(rows, device=self._tensor_device())
                 coupled.restore_rows(rows)
                 torch.cuda.current_stream(self._tensor_device()).synchronize()
-            coupled.reset(self._state, world_mask=mask, flags=flags)
+            coupled.solver.reset(self._state, world_mask=mask, flags=flags)
+            self._publish_deformable_sensors()
         except BaseException:
             self._entity_faulted = True
             raise
@@ -936,6 +964,7 @@ class NewtonBackend(SimBackend):
             )
         if self._portable_multi_entity:
             self._tensor_refresh_portable_state()
+            self._publish_deformable_sensors()
             return
         self._tensor_refresh_body_state()
         qpos_raw = self._deps.warp.to_torch(self._view.get_dof_positions(self._state)).squeeze(1)
@@ -992,7 +1021,7 @@ class NewtonBackend(SimBackend):
         self._tensor_qvel.copy_(public_qvel)
         self._tensor_state_stale = False
         self._tensor_body_state_stale = False
-        self._mark_derived_deformable_sensors_stale()
+        self._publish_deformable_sensors()
 
     def _tensor_refresh_body_state(self) -> None:
         """Project public Newton link arrays into persistent Torch body state."""
@@ -2071,42 +2100,21 @@ class NewtonBackend(SimBackend):
     def get_tensor_execution(self) -> TensorExecution:
         return TensorExecution.DEVICE_RESIDENT
 
-    def get_deformable_names(self) -> tuple[str, ...]:
-        coupled = self._coupled_deformables
-        return () if coupled is None else tuple(mesh.name for mesh in coupled.meshes)
-
-    def get_deformable_capabilities(self) -> CapabilityReport:
-        if self._coupled_deformables is None:
-            return super().get_deformable_capabilities()
-        return get_deformable_capabilities(self.backend_type, profile="coupled")
-
     def get_deformable_views(self, name: str, device: Any | None = None) -> Mapping[str, Any]:
         self._require_state("deformable state views")
         coupled = self._coupled_deformables
         if coupled is None:
             return super().get_deformable_views(name, device)
         self._tensor_device(device)
-        return coupled.get_views(name)
+        return dict(coupled.views[name])
 
     def _deformable_reset_indices(self, env_indices: Any) -> Any:
-        import torch
-
-        device = self._tensor_device()
-        if env_indices is None:
-            return torch.arange(self._num_envs, dtype=torch.int64, device=device)
-        if not isinstance(env_indices, torch.Tensor) or env_indices.device != device:
-            raise TypeError(f"Newton deformable indices must be a tensor on {device}")
-        if env_indices.ndim != 1 or not env_indices.is_contiguous():
-            raise ValueError("Newton deformable indices must be contiguous and one-dimensional")
-        if env_indices.dtype == torch.bool:
-            if tuple(env_indices.shape) != (self._num_envs,):
-                raise ValueError("Newton deformable mask must match num_envs")
-            return env_indices.nonzero().flatten()
-        if env_indices.dtype != torch.int64:
-            raise TypeError("Newton deformable indices must be int64 or bool")
-        if env_indices.numel():
-            self._validate_torch_reset_rows(env_indices)
-        return env_indices
+        return deformable_tensor_rows(
+            env_indices,
+            self._num_envs,
+            self._tensor_device(),
+            validate_indices=self._validate_torch_reset_rows,
+        )
 
     def _reset_coupled_history(self, rows: Any) -> None:
         import torch
@@ -2126,11 +2134,15 @@ class NewtonBackend(SimBackend):
             super().set_deformable_state_tensor(name, env_indices, positions, velocities)
             return
         rows = self._deformable_reset_indices(env_indices)
-        views = coupled.get_views(name)
+        views = coupled.views[name]
         expected = (int(rows.numel()), int(views["positions"].shape[1]), 3)
         self._validate_generalized_force_tensor(positions, expected, "nodal positions")
         self._validate_generalized_force_tensor(velocities, expected, "nodal velocities")
         if rows.numel():
+            import torch
+
+            if not bool(torch.isfinite(positions).all() & torch.isfinite(velocities).all()):
+                raise ValueError("Newton nodal positions and velocities must be finite")
             try:
                 coupled.write_rows(name, rows, positions, velocities)
                 self._reset_coupled_history(rows)
@@ -2148,9 +2160,12 @@ class NewtonBackend(SimBackend):
             return
         target = coupled.forces[name]
         self._validate_generalized_force_tensor(forces, tuple(target.shape), "nodal force")
+        # Decide on-device so the validity read also orders the write before Warp.
         with torch.no_grad():
-            target.copy_(forces)
-        torch.cuda.current_stream(self._tensor_device()).synchronize()
+            valid = torch.isfinite(forces).all()
+            torch.where(valid, forces, target, out=target)
+        if not bool(valid):
+            raise ValueError("Newton nodal forces must be finite")
 
     def reset_deformables_tensor(self, env_indices: Any | None = None) -> None:
         self._require_state("deformable tensor reset")
@@ -2180,6 +2195,7 @@ class NewtonBackend(SimBackend):
             reset_randomization=True,
             device_reset_randomization=True,
             packed_reset=True,
+            packed_scene_reset=bool(self._deformable_meshes),
             packed_reset_fields=frozenset({RESET_TERM_KP, RESET_TERM_KD}),
             mask_selected_reset=True,
             tracked_body_views=True,
@@ -2250,50 +2266,27 @@ class NewtonBackend(SimBackend):
         return result
 
     def get_sensor_names(self) -> tuple[str, ...]:
-        """Authored sensor plans followed by the derived deformable sensor namespace."""
-        authored = tuple(plan.name for plan in self._metadata.sensor_plans)
-        aliases = tuple(
-            f"{self._composed_scene.layout.entities[0].name}/{name}"
-            for name in authored
-        ) if self._composed_scene is not None and self._composed_scene.layout.entities else ()
-        derived = self._derived_deformable_sensor_names()
-        if self._coupled_deformables is not None and not derived:
-            from unisim.backend.deformable import derived_deformable_sensor_names
+        return tuple(sensor.name for sensor in self.get_sensor_inventory())
 
-            mesh_names = tuple(mesh.name for mesh in self._coupled_deformables.meshes)
-            mesh_counts = {
-                mesh.name: len(mesh.vertices) for mesh in self._coupled_deformables.meshes
-            }
-            derived = derived_deformable_sensor_names(mesh_names, mesh_counts)
-        tracked = tuple(
-            f"track_{field}_{name}"
-            for name in self._body_ids
-            for field in ("pos_w_", "quat_w_", "linvel_w_", "angvel_w_")
+    def get_sensor_inventory(self) -> tuple[SensorDescriptor, ...]:
+        """Use declared widths before native state or tensor views exist."""
+        authored = (
+            SensorDescriptor(name=plan.name, width=plan.dim) for plan in self._metadata.sensor_plans
         )
-        return (*authored, *aliases, *tracked, *derived)
+        tracked = (
+            SensorDescriptor(name=f"track_{field}_{name}", width=width)
+            for name in self._body_ids
+            for field, width in (("pos_w", 3), ("quat_w", 4), ("linvel_w", 3), ("angvel_w", 3))
+        )
+        return (*authored, *tracked, *self._derived_sensor_descriptors().values())
 
     def get_site_ids(self, names: Sequence[str]) -> np.ndarray:
-        """Resolve authored frame sensors used as UniLab site selectors."""
-        available = set(self.get_sensor_names())
-        result: list[int] = []
-        for index, name in enumerate(names):
-            local = str(name).split("/", 1)[-1]
-            if local not in available:
-                raise KeyError(f"unknown Newton site sensor {name!r}")
-            result.append(index)
-        return np.asarray(result, dtype=np.int32)
+        return np.asarray([self._site_ids[name] for name in names], dtype=np.int32)
 
     def get_sensor_view(self, name: str, device: Any | None = None) -> Any:
         """Return a live device view for the negotiated G1 sensor subset."""
 
-        local_name = str(name).split("/", 1)[-1]
-        if local_name in {plan.name for plan in self._metadata.sensor_plans}:
-            name = local_name
-        elif str(name).startswith("track_"):
-            prefix, body_name = self._tensor_tracked_body_request(str(name))
-            if prefix is not None:
-                candidate = local_name if local_name in self._body_ids else body_name
-                name = prefix + candidate
+        self._require_state("tensor sensor views")
         derived = self._derived_deformable_sensor(name)
         if derived is not None:
             self._tensor_device(device)
@@ -2313,20 +2306,19 @@ class NewtonBackend(SimBackend):
                 f"not {resolved_device}"
             )
 
-        prefix, body_name = self._tensor_tracked_body_request(name)
-        if prefix is not None:
+        body_field, body_name = parse_tracked_body_sensor(name)
+        if body_field is not None:
             try:
                 body_id = self._body_ids[body_name]
             except KeyError as exc:
                 raise KeyError(f"unknown Newton tensor tracked body {body_name!r}") from exc
-            if prefix == "track_pos_w_":
+            if body_field == "pos_w":
                 return self._tensor_body_pos[:, body_id]
-            if prefix == "track_quat_w_":
+            if body_field == "quat_w":
                 return self._tensor_body_quat[:, body_id]
-            if prefix == "track_linvel_w_":
+            if body_field == "lin_vel_w":
                 return self._tensor_body_lin_vel[:, body_id]
-            if prefix == "track_angvel_w_":
-                return self._tensor_body_ang_vel[:, body_id]
+            return self._tensor_body_ang_vel[:, body_id]
 
         plan = self._tensor_named_sensor_plan(name)
         if plan.kind in ("contact", "body_pair_contact"):
@@ -2519,22 +2511,11 @@ class NewtonBackend(SimBackend):
         else:
             self._tensor_publish_body_pair_contact_batches()
 
-    def _tensor_tracked_body_request(self, name: str) -> tuple[str | None, str]:
-        for prefix in (
-            "track_pos_w_",
-            "track_quat_w_",
-            "track_linvel_w_",
-            "track_angvel_w_",
-        ):
-            if name.startswith(prefix):
-                return prefix, name[len(prefix) :]
-        return None, name
-
     def _resolve_tensor_sensor_request(self, name: str) -> None:
         """Validate a negotiated request before allocating or refreshing state."""
 
-        prefix, body_name = self._tensor_tracked_body_request(name)
-        if prefix is None:
+        body_field, body_name = parse_tracked_body_sensor(name)
+        if body_field is None:
             self._tensor_named_sensor_plan(name)
             return
         if not body_name:
@@ -3818,6 +3799,7 @@ class NewtonBackend(SimBackend):
         )
         t0 = time.perf_counter()
         self._refresh_host_cache(sensor_dt=nsteps * self._sim_dt)
+        self._publish_deformable_sensors()
         self._time_cache += np.float32(nsteps * self._sim_dt)
         self._refresh_bound_tracked_body_views()
         self._tensor_contacts_allow_decode = True
@@ -4234,7 +4216,7 @@ class NewtonBackend(SimBackend):
         native = newton_render_dependencies_available()
         return PlayCapabilities(
             supports_native_interactive_renderer=native,
-            supports_physics_state_playback=True,
+            supports_physics_state_playback=not self._deformable_meshes,
             supports_native_video_capture=native,
             supports_debug_overlay=True,
         )
@@ -4518,9 +4500,13 @@ class NewtonBackend(SimBackend):
 
     def get_physics_state_layout(self) -> PhysicsStateLayout:
         """Return the ``[time, qpos, qvel]`` snapshot layout (no mocap bodies)."""
+        if self._deformable_meshes:
+            return super().get_physics_state_layout()
         return PhysicsStateLayout(nq=self._metadata.nq, nv=self._metadata.nv)
 
     def get_physics_state(self) -> np.ndarray:
+        if self._deformable_meshes:
+            return super().get_physics_state()
         self._require_state("get_physics_state")
         if self._tensor_qpos is not None:
             self._refresh_host_cache(refresh_contacts=False)
@@ -4534,6 +4520,8 @@ class NewtonBackend(SimBackend):
 
     def set_physics_state(self, state: np.ndarray) -> None:
         """Restore a ``get_physics_state`` snapshot through the set_state path."""
+        if self._deformable_meshes:
+            return super().set_physics_state(state)
         self._require_state("set_physics_state")
         nq = self._metadata.nq
         nv = self._metadata.nv
@@ -4663,20 +4651,9 @@ class NewtonBackend(SimBackend):
             self._sensor_cache[host_rows, address : address + dim] = 0.0
         return self._sensor_cache[:, address : address + dim]
 
-    def _bind_sensor_data_reader(self, names: tuple[str, ...]) -> SensorReadFn:
-        if any(name.startswith(("deformable:", "vertex:", "track_")) for name in names):
-            def read_derived() -> np.ndarray:
-                import torch
-                values = [self.get_sensor_view(name) for name in names]
-                return (
-                    torch.cat(
-                        [value.reshape(self._num_envs, -1) for value in values], dim=1
-                    )
-                    .detach()
-                    .cpu()
-                    .numpy()
-                )
-            return read_derived
+    def _bind_sensor_data_reader(self, names: tuple[str, ...]) -> SensorReadFn | None:
+        if any(parse_tracked_body_sensor(name)[0] is not None for name in names):
+            return None
         try:
             slots = [self._sensor_slots[name] for name in names]
         except KeyError as exc:

@@ -16,11 +16,10 @@ from .config import (
     resolve_scene_default_qpos,
     resolve_scene_fragment_path,
 )
-from .deformables import DeformableMesh, DeformableSceneCfg
+from .deformables import DeformableMesh
 
 __all__ = [
     "DeformableMesh",
-    "DeformableSceneCfg",
     "SceneCfg",
     "TerrainSceneCfg",
     "require_scene_composition_support",

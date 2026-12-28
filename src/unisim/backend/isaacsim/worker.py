@@ -838,7 +838,7 @@ def main(argv: list[str]) -> int:
         raise RuntimeError("cannot load IsaacSim scene worker")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    ctx: Any = module.SceneWorkerContext(protocol, _WorkerContext(protocol))
+    ctx = module.SceneWorkerContext(protocol, _WorkerContext(protocol))
 
     # Kit and extension startup can write banners to fd 1.  Preserve a private
     # protocol fd and route all incidental output to stderr before INIT.

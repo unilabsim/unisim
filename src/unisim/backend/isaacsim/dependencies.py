@@ -9,6 +9,7 @@ from pathlib import Path
 from unisim.backend.subprocess_ipc.runtime import WorkerRuntime, build_worker_environment
 from unisim.errors import OptionalDependencyError
 
+WORKER_PATH = Path(__file__).resolve().with_name("worker.py")
 ENV_HOME = "UNISIM_ISAACSIM_HOME"
 ENV_PYTHON = "UNISIM_ISAACSIM_PYTHON"
 _SETUP_HINT = (

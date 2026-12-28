@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
@@ -19,9 +20,10 @@ from unisim.backend.base import (
     TensorLifecycleCapabilities,
     TensorProcessTopology,
 )
-from unisim.backend.deformable import DeformableState
-from unisim.capabilities.declarations import CapabilityReport
-from unisim.capabilities.deformables import get_deformable_capabilities
+from unisim.backend.deformable import deformable_tensor_rows
+from unisim.backend.mjcf_sites import world_site_positions
+from unisim.backend.subprocess_ipc.cuda_ipc import CudaIpcError, get_device_identity
+from unisim.capabilities.inspection import ImportReport
 from unisim.dr.types import (
     RESET_TERM_KD,
     RESET_TERM_KP,
@@ -34,34 +36,36 @@ from unisim.scene.entity_state import entity_state_snapshot, selected_state_rows
 from unisim.scene.layout import CompiledSceneLayout
 
 from .articulation import Articulation
-from .deformable import make_workspace, make_world, require_device
 from .dependencies import LibuipcDependencyError, load_libuipc_dependencies
 from .device_io import DeviceIO, require_device_features
 from .fem import FemBatch
 
 
-def classify_site_sensors(mj: Any, model: Any) -> dict[str, tuple[int, Any]]:
-    """Return ``{name: (body_id, site_pos)}`` for every ``framepos`` site sensor.
+def make_workspace(workspace: str | Path | None) -> TemporaryDirectory[str]:
+    parent = Path(workspace or Path.home() / ".cache" / "unisim" / "libuipc")
+    parent.mkdir(parents=True, exist_ok=True)
+    return TemporaryDirectory(prefix="worlds-", dir=parent)
 
-    libuipc publishes affine body transforms for its joint state, so a
-    ``framepos`` site sensor is a cheap projection of that state. Every other
-    authored MJCF sensor kind fails closed with its name and kind.
-    """
-    sites: dict[str, tuple[int, Any]] = {}
-    for sensor_id in range(model.nsensor):
-        kind = mj.mjtSensor(int(model.sensor_type[sensor_id]))
-        name = mj.mj_id2name(model, mj.mjtObj.mjOBJ_SENSOR, sensor_id) or f"#{sensor_id}"
-        if kind != mj.mjtSensor.mjSENS_FRAMEPOS:
-            raise NotImplementedError(
-                f"libuipc does not map MJCF sensor {name!r} of kind {kind.name}; "
-                "only framepos site sensors are projected from body transforms"
-            )
-        site_id = int(model.sensor_objid[sensor_id])
-        sites[name] = (
-            int(model.site_bodyid[site_id]),
-            np.asarray(model.site_pos[site_id], dtype=np.float32),
-        )
-    return sites
+
+def require_device(device_id: int) -> None:
+    if isinstance(device_id, bool) or not isinstance(device_id, int) or device_id < 0:
+        raise ValueError("device_id must be a nonnegative integer")
+    try:
+        get_device_identity(device_id)
+    except CudaIpcError as exc:
+        raise LibuipcDependencyError(f"libuipc cannot use CUDA device {device_id}: {exc}") from exc
+
+
+def make_world(sdk: Any, native_scene: Any, device_id: int, workspace: str) -> tuple[Any, Any]:
+    engine_cfg = sdk.Engine.default_config()
+    engine_cfg["gpu"]["device"] = device_id
+    engine_cfg["extras"]["gui"]["enable"] = False
+    engine = sdk.Engine("cuda", workspace, engine_cfg)
+    world = sdk.World(engine)
+    world.init(native_scene)
+    if not world.is_valid():
+        raise RuntimeError("libuipc failed to initialize the CUDA world")
+    return engine, world
 
 
 class LibuipcBackend(SimBackend):
@@ -85,6 +89,7 @@ class LibuipcBackend(SimBackend):
         device_id: int = 0,
         base_name: str | None = None,
         device_io: bool = False,
+        ignore_armature: bool = False,
         workspace: str | Path | None = None,
         body_stiffness: float = 1e8,
         joint_strength: float = 1e6,
@@ -98,37 +103,36 @@ class LibuipcBackend(SimBackend):
             raise NotImplementedError("libuipc does not support fixed source variants")
         if scene.terrain is not None or scene.visual_model_file is not None:
             raise NotImplementedError("libuipc does not support terrain or visual overrides")
-        if any(asset.root_mode != "fixed" or asset.mirror_of for asset in scene.entity_assets):
-            raise NotImplementedError("libuipc uses fixed-base physical MJCF entities")
+        if any(
+            asset.root_mode not in {"fixed", "prismatic"} or asset.mirror_of
+            for asset in scene.entity_assets
+        ):
+            raise NotImplementedError("libuipc requires fixed or rail-mounted physical entities")
+        if not isinstance(ignore_armature, bool):
+            raise TypeError("libuipc ignore_armature must be bool")
+        self._ignore_armature = ignore_armature
         if not isinstance(device_io, bool):
             raise TypeError("libuipc device_io must be bool")
         self._sdk = load_libuipc_dependencies()
         self._native_device_features = require_device_features(self._sdk) if device_io else None
         self._device_io: DeviceIO | None = None
         require_device(device_id)
-        try:
-            import mujoco
-            import torch
-        except (ImportError, OSError) as exc:
-            raise LibuipcDependencyError(
-                "libuipc articulated training requires MuJoCo and CUDA Torch"
-            ) from exc
-        if not torch.cuda.is_available() or device_id >= torch.cuda.device_count():
-            raise LibuipcDependencyError(f"Torch cannot access libuipc CUDA device {device_id}")
-        self._torch = torch
-        self._device = torch.device("cuda", device_id)
+        self._deformable_meshes = scene.deformable_meshes
+        if self._deformable_meshes:
+            self._import_report = ImportReport.unknown(
+                self.backend_type, profile=scene.capability_profile
+            )
+        self._device_id = device_id
         self._num_envs = num_envs
         self._sim_dt = float(sim_dt)
         self._closed = False
-        self._faulted = False
         self._composed: Any = None
         self._layout: CompiledSceneLayout | None = None
         self._engine: Any = None
         self._world: Any = None
         self._native_scene: Any = None
-        self._articulation: Any = None
+        self._articulation: Any
         self._fem: FemBatch | None = None
-        self._workspace = make_workspace(workspace)
         self._stats = dict(
             d2h_count=0,
             h2d_count=0,
@@ -138,29 +142,11 @@ class LibuipcBackend(SimBackend):
             d2d_bytes=0,
             synchronization_count=0,
         )
+        self._faulted = False
+        self._model: Any
+        self._workspace = make_workspace(workspace)
         try:
-            if scene.entity_assets:
-                from unisim.scene.mjcf_compiler import compose_scene
-
-                self._composed = compose_scene(scene, num_envs, sim_dt)
-                self._layout = self._composed.layout
-                self._model = self._composed.model
-            else:
-                if scene.fragment_files:
-                    raise NotImplementedError("libuipc raw MJCF scenes do not support fragments")
-                self._model = mujoco.MjModel.from_xml_path(scene.model_file)
-            self._build_metadata(mujoco, scene)
-            if base_name is not None and base_name not in self._body_ids:
-                raise ValueError(f"unknown libuipc base body {base_name!r}")
-            self._articulation = Articulation(
-                self._sdk,
-                mujoco,
-                self._model,
-                num_envs,
-                body_stiffness=body_stiffness,
-                joint_strength=joint_strength,
-                device_id=device_id,
-            )
+            self._build_articulation(scene, base_name, body_stiffness, joint_strength)
             self._fem = FemBatch(
                 self._sdk, scene.deformable_meshes, num_envs, enable_force=device_io
             )
@@ -179,9 +165,52 @@ class LibuipcBackend(SimBackend):
             self.close()
             raise
 
+    def _build_articulation(
+        self,
+        scene: SceneCfg,
+        base_name: str | None,
+        body_stiffness: float,
+        joint_strength: float,
+    ) -> None:
+        device_id = self._device_id
+        num_envs, sim_dt = self._num_envs, self._sim_dt
+        try:
+            import mujoco
+            import torch
+        except (ImportError, OSError) as exc:
+            raise LibuipcDependencyError(
+                "libuipc articulated training requires MuJoCo and CUDA Torch"
+            ) from exc
+        if not torch.cuda.is_available() or device_id >= torch.cuda.device_count():
+            raise LibuipcDependencyError(f"Torch cannot access libuipc CUDA device {device_id}")
+        self._torch = torch
+        self._device = torch.device("cuda", device_id)
+        if scene.entity_assets:
+            from unisim.scene.mjcf_compiler import compose_scene
+
+            self._composed = compose_scene(scene, num_envs, sim_dt)
+            self._layout = self._composed.layout
+            self._model = self._composed.model
+        else:
+            if scene.fragment_files:
+                raise NotImplementedError("libuipc raw MJCF scenes do not support fragments")
+            self._model = mujoco.MjModel.from_xml_path(scene.model_file)
+        self._build_metadata(mujoco, scene)
+        if base_name is not None and base_name not in self._body_ids:
+            raise ValueError(f"unknown libuipc base body {base_name!r}")
+        self._articulation = Articulation(
+            self._sdk,
+            mujoco,
+            self._model,
+            num_envs,
+            body_stiffness=body_stiffness,
+            joint_strength=joint_strength,
+            device_id=device_id,
+        )
+
     def _build_metadata(self, mj: Any, scene: SceneCfg) -> None:
         model = self._model
-        self._site_sensors = classify_site_sensors(mj, model)
+        self._site_sensors = world_site_positions(mj, model)
         if not model.nu:
             raise ValueError("libuipc articulated training requires position actuators")
 
@@ -215,12 +244,23 @@ class LibuipcBackend(SimBackend):
             or np.any(self._kd_default < 0)
             or not np.allclose(model.actuator_biasprm[:, 1], -self._kp_default)
             or np.any(model.actuator_biasprm[:, 0])
-            or np.any(model.dof_armature)
             or np.any(model.dof_frictionloss)
             or np.any(model.jnt_stiffness)
         ):
             raise NotImplementedError(
                 "unsupported libuipc actuator gain or passive joint parameters"
+            )
+        if np.any(model.dof_armature):
+            if not self._ignore_armature:
+                raise NotImplementedError(
+                    "libuipc cannot model joint armature. Set libuipc_ignore_armature=True "
+                    "only if the missing reflected motor inertia is acceptable."
+                )
+            warnings.warn(
+                "libuipc is ignoring nonzero joint armature by explicit request. "
+                "Joint acceleration will differ from the authored dynamics.",
+                RuntimeWarning,
+                stacklevel=2,
             )
         self._actuator_joints = joint_ids
         self._actuator_joint_names = tuple(self._joint_names[joint] for joint in joint_ids)
@@ -264,7 +304,8 @@ class LibuipcBackend(SimBackend):
         sdk = self._sdk
         config = sdk.Scene.default_config()
         config["dt"] = self._sim_dt
-        config["gravity"] = np.asarray(self._model.opt.gravity).reshape(3, 1).tolist()
+        self._fem.configure_contact(config)
+        config["gravity"] = self.get_gravity().reshape(3, 1).tolist()
         self._native_scene = sdk.Scene(config)
         subscenes = self._native_scene.subscene_tabular()
         for row in range(self._num_envs):
@@ -274,8 +315,8 @@ class LibuipcBackend(SimBackend):
         self._engine, self._world = make_world(
             sdk, self._native_scene, device_id, self._workspace.name
         )
-        self._articulation.bind(self._world)
         self._fem.bind(self._world)
+        self._articulation.bind(self._world)
         self._fem.bind_device(self._device)
 
     def _bind_tensor_state(self) -> None:
@@ -300,13 +341,48 @@ class LibuipcBackend(SimBackend):
                 .expand(self._num_envs, -1)
                 .clone()
             )
-            self._joint_columns = torch.tensor(self._actuator_joints, device=self._device)
-            self._ctrl_bounds = torch.tensor(self._ctrl_range, device=self._device)
-            self._force_bounds = torch.tensor(self._force_range, device=self._device)
-            self._passive_damping = torch.tensor(
+            self._joint_columns = (
+                None
+                if np.array_equal(self._actuator_joints, np.arange(self._model.nv))
+                else torch.tensor(self._actuator_joints, device=self._device)
+            )
+            self._ctrl_limits = torch.tensor(self._ctrl_range, device=self._device).unbind(1)
+            self._force_limits = torch.tensor(self._force_range, device=self._device).unbind(1)
+            self._negative_damping = -torch.tensor(
                 np.asarray(self._model.dof_damping, dtype=np.float32), device=self._device
             )
             self._effort = allocate(self._model.nv)
+            self._bind_spatial_sensors()
+
+    def _bind_spatial_sensors(self) -> None:
+        torch = self._torch
+        self._body_positions = torch.empty(
+            (self._num_envs, self._model.nbody, 3), device=self._device, dtype=torch.float32
+        )
+        self._spatial_sensors = {
+            f"track_pos_w_{name}": self._body_positions[:, index]
+            for name, index in self._body_ids.items()
+        }
+        if self._site_sensors:
+            bodies, offsets = zip(*self._site_sensors.values(), strict=True)
+            self._site_bodies = torch.tensor(bodies, device=self._device)
+            self._site_offsets = torch.tensor(
+                np.stack(offsets), device=self._device, dtype=torch.float64
+            ).unsqueeze(-1)
+            self._site_positions = torch.empty(
+                (self._num_envs, len(bodies), 3), device=self._device, dtype=torch.float32
+            )
+            for i, name in enumerate(self._site_sensors):
+                if name in self._spatial_sensors:
+                    raise ValueError(f"libuipc site sensor shadows tracked body sensor {name!r}")
+                self._spatial_sensors[name] = self._site_positions[:, i]
+
+    def _publish_spatial_sensors(self, transforms: Any) -> None:
+        self._body_positions.copy_(transforms[..., :3, 3])
+        if self._site_sensors:
+            sites = transforms.index_select(1, self._site_bodies)
+            offsets = (sites[..., :3, :3] @ self._site_offsets).squeeze(-1)
+            self._site_positions.copy_(sites[..., :3, 3] + offsets)
 
     def _require_open(self) -> None:
         if self._closed or self._faulted:
@@ -336,6 +412,26 @@ class LibuipcBackend(SimBackend):
         if tuple(tensor.shape) != shape:
             raise ValueError(f"{label} must have shape {shape}, got {tuple(tensor.shape)}")
 
+    def _validate_indices(self, rows: Any, label: str) -> int:
+        if not isinstance(rows, self._torch.Tensor):
+            raise TypeError(f"{label} must be a Torch tensor")
+        self._validate_tensor(rows, (rows.numel(),), label, self._torch.int64)
+        return int(rows.numel())
+
+    def _download_reset_packet(
+        self, payload: Any, positions: Any, velocities: Any, gains: dict[str, Any] | None = None
+    ) -> np.ndarray:
+        # Validate the original inputs, including unselected mask rows. Send
+        # one flag with the existing row addresses or selected host payload.
+        torch = self._torch
+        valid = torch.isfinite(positions).all() & torch.isfinite(velocities).all()
+        for value in (gains or {}).values():
+            valid = valid & torch.isfinite(value).all() & (value >= 0).all()
+        packet = self._download(torch.cat((payload.reshape(-1), valid.reshape(1))))
+        if not packet[-1]:
+            raise ValueError("libuipc reset state must be finite and gains finite and nonnegative")
+        return packet[:-1].reshape(tuple(payload.shape))
+
     def _download(self, values: Any) -> np.ndarray:
         self._stats["d2h_count"] += 1
         self._stats["d2h_bytes"] += values.numel() * values.element_size()
@@ -347,8 +443,12 @@ class LibuipcBackend(SimBackend):
         self._stats["h2d_bytes"] += values.nbytes
         return self._torch.as_tensor(values, device=self._device, dtype=dtype)
 
-    def _publish_rigid(self) -> None:
-        positions, velocities = self._articulation.get_state_tensor(self._device)
+    def _publish_rigid(self, *, publish_sensors: bool = True) -> None:
+        positions, velocities, transforms = self._articulation.get_joint_and_body_tensors(
+            self._device
+        )
+        if publish_sensors:
+            self._publish_spatial_sensors(transforms)
         self._qpos.copy_(positions)
         self._qvel.copy_(velocities)
         self._stats["d2d_count"] += 2
@@ -356,58 +456,73 @@ class LibuipcBackend(SimBackend):
         self._stats["synchronization_count"] += 2
 
     def _publish_state(self) -> None:
-        assert self._fem is not None
         with self._torch.no_grad():
             self._publish_rigid()
-            if self._fem.meshes:
-                self._fem.publish_device()
-                self._stats["d2d_count"] += 2
-                self._stats["d2d_bytes"] += self._fem.accessor.vertex_count() * 24 * 2
-                self._stats["synchronization_count"] += 2
-        self._mark_derived_deformable_sensors_stale()
+            self._publish_deformables()
+
+    def _publish_deformables(self) -> None:
+        assert self._fem is not None
+        if not self._fem.meshes:
+            return
+        self._fem.publish_device()
+        self._stats["d2d_count"] += 2
+        self._stats["d2d_bytes"] += self._fem.accessor.vertex_count() * 24 * 2
+        self._stats["synchronization_count"] += 2
+        self._publish_deformable_sensors()
 
     def _stage_control(self, ctrl: Any) -> None:
         self._require_open()
         self._validate_tensor(ctrl, tuple(self._ctrl.shape), "libuipc control")
+        # Check before clamping or publishing. Only one flag per control batch
+        # crosses the device boundary, independent of the physics substep count.
+        if not self._download(self._torch.isfinite(ctrl.abs().amax())):
+            raise ValueError("libuipc control must be finite")
         with self._torch.no_grad():
-            self._ctrl.copy_(ctrl.clamp(self._ctrl_bounds[:, 0], self._ctrl_bounds[:, 1]))
+            self._torch.clamp(ctrl, *self._ctrl_limits, out=self._ctrl)
 
-    def _advance_staged(self, nsteps: int) -> dict[str, Any]:
+    def _advance_world(self) -> None:
+        self._world.advance()
+        if not self._world.is_valid() or not self._engine.frame_stats()["converged"]:
+            raise RuntimeError("libuipc failed to converge a substep")
+
+    def _advance_staged(self, nsteps: int, ctrl: Any = None) -> dict[str, Any]:
         self._require_open()
         if isinstance(nsteps, bool) or not isinstance(nsteps, int) or nsteps <= 0:
             raise ValueError("nsteps must be a positive integer")
+        if ctrl is not None:
+            self._stage_control(ctrl)
         assert self._fem is not None
         try:
             with self._torch.no_grad():
-                for _ in range(nsteps):
-                    pos = self._qpos[:, self._joint_columns]
-                    vel = self._qvel[:, self._joint_columns]
+                for substep in range(nsteps):
+                    columns = self._joint_columns
+                    pos = self._qpos if columns is None else self._qpos.index_select(1, columns)
+                    vel = self._qvel if columns is None else self._qvel.index_select(1, columns)
                     action = self._kp * (self._ctrl - pos) - self._kd * vel
-                    action = action.clamp(self._force_bounds[:, 0], self._force_bounds[:, 1])
-                    self._effort.copy_(-self._passive_damping * self._qvel)
-                    self._effort[:, self._joint_columns] += action
+                    action.clamp_(*self._force_limits)
+                    self._torch.mul(self._negative_damping, self._qvel, out=self._effort)
+                    if columns is None:
+                        self._effort.add_(action)
+                    else:
+                        # Joint IDs were validated as unique at import.
+                        self._effort.index_add_(1, columns, action)
                     # The existing native joint reporter consumes host geometry effort attributes.
                     if self._device_io is None:
                         self._articulation.set_effort(self._download(self._effort))
                     else:
                         self._device_io.efforts(self._effort)
-                    self._world.advance()
-                    if not self._world.is_valid() or not self._engine.frame_stats()["converged"]:
-                        raise RuntimeError("libuipc failed to converge a coupled substep")
-                    self._publish_rigid()
-                if self._fem.meshes:
-                    self._fem.publish_device()
-                    self._stats["d2d_count"] += 2
-                    self._stats["d2d_bytes"] += self._fem.accessor.vertex_count() * 24 * 2
-                    self._stats["synchronization_count"] += 2
+                    self._advance_world()
+                    self._publish_rigid(publish_sensors=substep == nsteps - 1)
+                self._publish_deformables()
         except BaseException:
             self._faulted = True
             raise
         return {}
 
     def step_tensor(self, ctrl: Any, nsteps: int = 1) -> dict[str, Any]:
-        self._stage_control(ctrl)
-        return self._advance_staged(nsteps)
+        if ctrl is None:
+            raise TypeError("libuipc control must be a Torch tensor")
+        return self._advance_staged(nsteps, ctrl)
 
     def _host_step(self, ctrl: np.ndarray, nsteps: int = 1) -> dict[str, Any]:
         return self.step_tensor(self._upload(np.ascontiguousarray(ctrl, dtype=np.float32)), nsteps)
@@ -447,41 +562,56 @@ class LibuipcBackend(SimBackend):
         randomization: TensorResetRandomizationPayload | None = None,
     ) -> dict[str, Any]:
         self._require_open()
-        torch = self._torch
-        count = int(env_indices.shape[0])
-        self._validate_tensor(env_indices, (count,), "libuipc reset rows", torch.int64)
+        count = self._validate_indices(env_indices, "libuipc reset rows")
         self._validate_tensor(qpos, (count, self._model.nq), "libuipc qpos")
         self._validate_tensor(qvel, (count, self._model.nv), "libuipc qvel")
         gains = self._reset_payload(randomization, count)
         if not count:
             return {}
+        return self._write_state_rows(env_indices, qpos, qvel, gains, masked=False)
+
+    def _write_state_rows(
+        self, env_indices: Any, qpos: Any, qvel: Any, gains: dict[str, Any], *, masked: bool
+    ) -> dict[str, Any]:
+        torch = self._torch
+        inputs = (qpos, qvel, gains)
+        if masked:
+            qpos = qpos[env_indices]
+            qvel = qvel[env_indices]
+            gains = {field: value[env_indices] for field, value in gains.items()}
         if self._device_io is not None:
-            rows = selected_state_rows(self._download(env_indices), self._num_envs)
-            try:
-                with torch.no_grad():
-                    for field, value in gains.items():
-                        target = self._kp if field == RESET_TERM_KP else self._kd
-                        target[env_indices] = value
-                    self._device_io.write_rigid(rows, qpos, qvel)
-                    self._device_io.reset_nodes(rows)
-                    self._publish_state()
-            except BaseException:
-                self._faulted = True
-                raise
+            addresses = self._download_reset_packet(env_indices, *inputs)
+            rows = selected_state_rows(addresses, self._num_envs)
+        else:
+            # Preserve integer row indices exactly in the same host packet.
+            packet = torch.cat(
+                (env_indices[:, None].to(torch.float64), qpos, qvel, *gains.values()), dim=1
+            )
+            offset = 1 + self._model.nq
+            end = offset + self._model.nv
+            if masked:
+                host = self._download_reset_packet(packet, *inputs)
+            else:
+                host = self._download(packet)
+                if np.any(host[:, end:] < 0):
+                    raise ValueError("libuipc reset gains must be nonnegative")
+                if not np.isfinite(host).all():
+                    raise ValueError("libuipc reset state must be finite")
+            rows = selected_state_rows(host[:, 0].astype(np.int64), self._num_envs)
+            qpos, qvel = host[:, 1:offset], host[:, offset:end]
+        if not rows.size:
             return {}
-        # Preserve the integer row indices exactly in the same host packet.
-        packet = torch.cat((env_indices[:, None].to(torch.float64), qpos, qvel), dim=1)
-        host = self._download(packet)
-        rows = selected_state_rows(host[:, 0].astype(np.int64), self._num_envs)
-        positions, velocities = host[:, 1 : 1 + self._model.nq], host[:, 1 + self._model.nq :]
-        if not np.isfinite(host).all():
-            raise ValueError("libuipc reset state must be finite")
         try:
             with torch.no_grad():
                 for field, value in gains.items():
                     target = self._kp if field == RESET_TERM_KP else self._kd
                     target[env_indices] = value
-                self._commit_state(rows, positions, velocities)
+                if self._device_io is None:
+                    self._commit_state(rows, qpos, qvel)
+                else:
+                    self._device_io.write_rigid(rows, qpos, qvel)
+                    self._device_io.reset_nodes(rows)
+                    self._publish_state()
         except BaseException:
             self._faulted = True
             raise
@@ -497,21 +627,14 @@ class LibuipcBackend(SimBackend):
         full_refresh: bool = False,
     ) -> dict[str, Any]:
         self._require_open()
+        if full_refresh:
+            raise NotImplementedError("libuipc supports selected-row mask resets only")
         self._validate_tensor(reset_mask, (self._num_envs,), "libuipc reset mask", self._torch.bool)
         self._validate_tensor(qpos, tuple(self._qpos.shape), "libuipc mask qpos")
         self._validate_tensor(qvel, tuple(self._qvel.shape), "libuipc mask qvel")
         rows = reset_mask.nonzero(as_tuple=False).flatten()
         gains = self._reset_payload(randomization, self._num_envs)
-        selected = (
-            TensorResetRandomizationPayload(
-                **{field: value[rows].contiguous() for field, value in gains.items()}
-            )
-            if gains
-            else None
-        )
-        return self.set_state_tensor(
-            rows, qpos[rows].contiguous(), qvel[rows].contiguous(), selected
-        )
+        return self._write_state_rows(rows, qpos, qvel, gains, masked=True)
 
     def _host_set_state(
         self,
@@ -538,46 +661,37 @@ class LibuipcBackend(SimBackend):
     def _host_get_state(
         self, fields: tuple[str, ...] | str | None = None
     ) -> Mapping[str, np.ndarray]:
+        self._require_open()
         return {
             name: self._download(value).copy()
-            for name, value in self.get_state_views(fields, self._device).items()
+            for name, value in self._state_buffers(fields).items()
         }
 
     def get_state_views(
         self, fields: tuple[str, ...] | str | None = None, device: Any | None = None
     ) -> Mapping[str, Any]:
         self._require_open()
+        if device is not None:
+            self._require_device(device)
+        views = self._state_buffers(fields)
+        if self._device_io is not None:
+            return views
+        if device is None:
+            return {
+                name: self._torch.from_numpy(self._download(value).copy())
+                for name, value in views.items()
+            }
+        self._stats["d2d_count"] += len(views)
+        self._stats["d2d_bytes"] += sum(v.numel() * v.element_size() for v in views.values())
+        return {name: value.clone() for name, value in views.items()}
+
+    def _state_buffers(self, fields: tuple[str, ...] | str | None) -> dict[str, Any]:
+        """Borrow the persistent publication buffers for internal packed I/O."""
         views = {"qpos": self._qpos, "qvel": self._qvel, "ctrl": self._ctrl}
         names = (
             tuple(views) if fields is None else ((fields,) if isinstance(fields, str) else fields)
         )
-        if device is None and self._device_io is None:
-            return {
-                name: self._torch.from_numpy(self._download(views[name]).copy()) for name in names
-            }
-        self._require_device(device)
         return {name: views[name] for name in names}
-
-    def get_deformable_names(self) -> tuple[str, ...]:
-        return () if self._fem is None else tuple(self._fem.meshes)
-
-    def get_deformable_capabilities(self) -> CapabilityReport:
-        if not self.get_deformable_names():
-            return super().get_deformable_capabilities()
-        report = get_deformable_capabilities(self.backend_type, profile="coupled")
-        if self._device_io is None:
-            return report
-        reasons = {
-            "deformable.state.write_tensor": "Native D2D selected state writes",
-            "deformable.force.tensor": "Native persistent CUDA nodal force writes",
-        }
-        return replace(
-            report,
-            declarations=tuple(
-                replace(item, reason=reasons[item.feature]) if item.feature in reasons else item
-                for item in report.declarations
-            ),
-        )
 
     def get_deformable_views(self, name: str, device: Any | None = None) -> Mapping[str, Any]:
         self._require_open()
@@ -586,18 +700,7 @@ class LibuipcBackend(SimBackend):
         return self._fem.device_views(name)
 
     def _nodal_rows(self, env_indices: Any | None) -> Any:
-        torch = self._torch
-        if env_indices is None:
-            return torch.arange(self._num_envs, device=self._device)
-        if isinstance(env_indices, torch.Tensor) and env_indices.dtype == torch.bool:
-            self._validate_tensor(
-                env_indices, (self._num_envs,), "deformable reset mask", torch.bool
-            )
-            return env_indices.nonzero().flatten()
-        self._validate_tensor(
-            env_indices, (int(env_indices.shape[0]),), "deformable rows", torch.int64
-        )
-        return env_indices
+        return deformable_tensor_rows(env_indices, self._num_envs, self._device)
 
     def set_deformable_state_tensor(
         self, name: str, env_indices: Any, positions: Any, velocities: Any
@@ -612,10 +715,11 @@ class LibuipcBackend(SimBackend):
         if not count:
             return
         if self._device_io is not None:
-            selected = selected_state_rows(self._download(rows), self._num_envs)
+            addresses = self._download_reset_packet(rows, positions, velocities)
+            selected = selected_state_rows(addresses, self._num_envs)
             try:
                 self._device_io.write_nodes(name, selected, positions, velocities)
-                self._publish_state()
+                self._publish_deformables()
             except BaseException:
                 self._faulted = True
                 raise
@@ -635,15 +739,12 @@ class LibuipcBackend(SimBackend):
         width = 3 * vertices
         try:
             self._fem.write(
+                name,
                 selected,
-                {
-                    name: DeformableState(
-                        host[:, 1 : 1 + width].reshape(count, vertices, 3),
-                        host[:, 1 + width :].reshape(count, vertices, 3),
-                    )
-                },
+                host[:, 1 : 1 + width].reshape(count, vertices, 3),
+                host[:, 1 + width :].reshape(count, vertices, 3),
             )
-            self._publish_state()
+            self._publish_deformables()
         except BaseException:
             self._faulted = True
             raise
@@ -658,7 +759,7 @@ class LibuipcBackend(SimBackend):
                     self._fem.reset(rows)
                 else:
                     self._device_io.reset_nodes(rows)
-                self._publish_state()
+                self._publish_deformables()
             except BaseException:
                 self._faulted = True
                 raise
@@ -669,6 +770,8 @@ class LibuipcBackend(SimBackend):
         shape = (self._num_envs, len(self._fem.meshes[name].vertices), 3)
         self._validate_tensor(forces, shape, "nodal forces")
         if self._device_io is not None:
+            if not self._download(self._torch.isfinite(forces).all()):
+                raise ValueError("libuipc nodal force must be finite")
             try:
                 self._device_io.force(name, forces)
             except BaseException:
@@ -705,6 +808,7 @@ class LibuipcBackend(SimBackend):
             reset_randomization=True,
             device_reset_randomization=True,
             packed_reset=True,
+            packed_scene_reset=bool(self._deformable_meshes),
             packed_reset_fields=frozenset({RESET_TERM_KP, RESET_TERM_KD}),
             packed_host_bridge=self._device_io is None,
             mask_selected_reset=True,
@@ -731,7 +835,11 @@ class LibuipcBackend(SimBackend):
     def bind_packed_reset(self, *, device: Any | None = None) -> Any:
         from unisim.backend.packed_reset import PackedResetTransaction
 
-        return PackedResetTransaction(self, device=self._require_device(device))
+        return PackedResetTransaction(
+            self,
+            device=self._require_device(device),
+            committed_fields={RESET_TERM_KP: self._kp, RESET_TERM_KD: self._kd},
+        )
 
     def get_dr_capabilities(self) -> DomainRandomizationCapabilities:
         return DomainRandomizationCapabilities(
@@ -756,14 +864,14 @@ class LibuipcBackend(SimBackend):
 
     @property
     def num_actuators(self) -> int:
-        return int(self._model.nu)
+        return len(self._actuator_names)
 
     @property
     def num_dof_vel(self) -> int:
-        return int(self._model.nv)
+        return len(self._default_qvel)
 
     def get_public_state_widths(self) -> PublicStateWidths:
-        return PublicStateWidths(nq=self._model.nq, nv=self._model.nv)
+        return PublicStateWidths(nq=len(self._default_qpos), nv=len(self._default_qvel))
 
     def get_actuator_ctrl_range(self) -> np.ndarray:
         return self._ctrl_range.copy()
@@ -775,7 +883,10 @@ class LibuipcBackend(SimBackend):
         return self._actuator_joint_names
 
     def get_body_ids(self, names: Sequence[str]) -> np.ndarray:
-        return np.array([self._body_ids[name] for name in names], dtype=np.int32)
+        try:
+            return np.array([self._body_ids[name] for name in names], dtype=np.int32)
+        except KeyError as exc:
+            raise ValueError(f"Unknown libuipc body {exc.args[0]!r}") from exc
 
     def get_joint_dof_indices(self, names: Sequence[str]) -> np.ndarray:
         return np.array([self._joint_ids[name] for name in names], dtype=np.int32)
@@ -859,8 +970,8 @@ class LibuipcBackend(SimBackend):
         )
 
     def get_sensor_names(self) -> tuple[str, ...]:
-        """Authored ``framepos`` sites followed by the derived deformable namespace."""
-        return (*self._site_sensors, *self._derived_deformable_sensor_names())
+        """Tracked positions, authored world-frame sites and deformable sensors."""
+        return (*self._spatial_sensors, *self._derived_deformable_sensor_names())
 
     def get_sensor_view(self, name: str, device: Any | None = None) -> Any:
         """Return one ``framepos`` site or derived deformable sensor on the device.
@@ -870,16 +981,8 @@ class LibuipcBackend(SimBackend):
         """
         self._require_open()
         self._require_device(device)
-        site = self._site_sensors.get(name)
-        if site is not None:
-            body_id, offset = site
-            transforms, _ = self._articulation.get_body_state_tensor(self._device)
-            rotation = transforms[:, body_id, :3, :3].to(self._torch.float32)
-            position = transforms[:, body_id, :3, 3].to(self._torch.float32)
-            import torch
-
-            offset_tensor = torch.as_tensor(offset, dtype=rotation.dtype, device=rotation.device)
-            return rotation @ offset_tensor + position
+        if name in self._spatial_sensors:
+            return self._spatial_sensors[name]
         derived = self._derived_deformable_sensor(name)
         if derived is None:
             raise KeyError(
@@ -888,25 +991,8 @@ class LibuipcBackend(SimBackend):
             )
         return derived
 
-    def _bind_sensor_data_reader(self, names: tuple[str, ...]) -> Any:
-        if any(
-            name.startswith(("deformable:", "vertex:", "track_"))
-            or name in self._site_sensors
-            for name in names
-        ):
-            def read() -> np.ndarray:
-                import torch
-
-                values = [self.get_sensor_view(name) for name in names]
-                return (
-                    torch.cat([value.reshape(self.num_envs, -1) for value in values], dim=1)
-                    .detach()
-                    .cpu()
-                    .numpy()
-                )
-
-            return read
-        return super()._bind_sensor_data_reader(names)
+    def _sensor_batch_to_host(self, packed: Any) -> np.ndarray:
+        return self._download(packed)
 
     def materialize(self) -> None:
         self._require_open()
@@ -922,6 +1008,7 @@ class LibuipcBackend(SimBackend):
         if self._closed:
             return
         self._closed = True
+        self._derived_deformable_sensors = None
         if self._fem is not None:
             self._fem.close()
             self._fem = None

@@ -11,22 +11,22 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from unisim.backend.base import (
+    TRACKED_BODY_SENSOR_FIELDS,
     ContactWrenchViews,
     PlayRenderPlan,
     PreStepControlFn,
     PublicStateWidths,
     RootStateLayout,
     SelectedResetPublication,
-    SensorReadFn,
     SimBackend,
     TensorDataPlane,
     TensorExecution,
     TensorLifecycleCapabilities,
     TrackedBodyStateViews,
     normalize_play_render_mode,
+    parse_tracked_body_sensor,
 )
 from unisim.capabilities.declarations import CapabilityReport, SupportLevel
-from unisim.capabilities.deformables import get_deformable_capabilities
 from unisim.capabilities.inspection import (
     REPORT_FIELDS,
     ConfigurationField,
@@ -39,7 +39,14 @@ from unisim.scene.config import SceneCfg, require_scene_composition_support
 
 from . import dependencies
 from .articulation import Articulation
-from .sources import mjcf_site_sensors, model_root, resolve_source, simulation_config
+from .sources import (
+    mjcf_site_sensors,
+    mjcf_static_poses,
+    model_root,
+    read_mjcf,
+    resolve_source,
+    simulation_config,
+)
 from .tensor_io import TensorIO
 
 if TYPE_CHECKING:
@@ -66,6 +73,7 @@ class EnJadeBackend(SimBackend):
         enjade_simulation_cfg: enjade.SimulationCfg | None = None,
         enjade_joint_io: bool = True,
         enjade_recover_world_errors: bool = False,
+        enjade_ignore_armature: bool = False,
         enjade_model_variant: Callable[[int, Any], None] | None = None,
         enjade_cache_capacity: int = 0,
         enjade_controller: Any = None,
@@ -73,6 +81,10 @@ class EnJadeBackend(SimBackend):
         body_state_required: bool = False,
         tracked_body_names: Sequence[str] | None = None,
         enjade_device: str = "cuda:0",
+        enjade_analytic: bool | None = None,
+        enjade_analytic_static_boxes: bool | None = None,
+        enjade_affine_stiffness: float | None = None,
+        enjade_self_collision: bool | None = None,
         enjade_fixed_base: bool | None = None,
         enjade_base_position: tuple[float, float, float] | None = None,
         enjade_base_quaternion: tuple[float, float, float, float] | None = None,
@@ -85,8 +97,17 @@ class EnJadeBackend(SimBackend):
         enjade_planes: Mapping[str, Any] | None = None,
         enjade_sensors: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
+        if not isinstance(enjade_ignore_armature, bool):
+            raise TypeError("enjade_ignore_armature must be bool")
         if not isinstance(enjade_recover_world_errors, bool):
             raise TypeError("enjade_recover_world_errors must be bool")
+        for key, option in (
+            ("enjade_analytic", enjade_analytic),
+            ("enjade_analytic_static_boxes", enjade_analytic_static_boxes),
+            ("enjade_self_collision", enjade_self_collision),
+        ):
+            if option is not None and not isinstance(option, bool):
+                raise TypeError(f"{key} must be a boolean or None")
         self._recover_world_errors = enjade_recover_world_errors
         self._trajectory = enjade_controller is not None
         if self._trajectory:
@@ -101,18 +122,30 @@ class EnJadeBackend(SimBackend):
             raise ValueError("EnJade sensors require enjade_joint_io=True")
         self._composed_scene: Any | None = None
         self._public_actuator_names: tuple[str, ...] | None = None
-        if isinstance(scene, SceneCfg) and not scene.model_file and scene.entity_assets:
-            from unisim.scene.mjcf_compiler import compose_scene
-
-            self._composed_scene = compose_scene(scene, num_envs, float(sim_dt or 0.01))
-            if self._composed_scene.layout.entities:
-                owner = self._composed_scene.layout.entities[0]
-                self._public_actuator_names = tuple(
-                    f"{owner.name}/{name}" for name in owner.actuator_names
-                )
-            scene = replace(scene, model_file=self._composed_scene.model_file, entity_assets=())
         if isinstance(scene, SceneCfg):
             require_scene_composition_support(scene, self.backend_type)
+            self._deformable_meshes = scene.deformable_meshes
+            if len(scene.deformable_meshes) > 1 and (
+                scene.entity_assets or Path(scene.model_file).suffix.lower() == ".xml"
+            ):
+                raise NotImplementedError("EnJade MJCF accepts one deformable mesh")
+        if isinstance(scene, SceneCfg) and not scene.model_file and scene.entity_assets:
+            if any(entity.self_collision for entity in scene.entity_assets):
+                if enjade_self_collision is False:
+                    raise ValueError("enjade_self_collision conflicts with scene self_collision")
+                enjade_self_collision = True
+            from unisim.scene.mjcf_compiler import compose_scene
+
+            # The supported composition has one articulation. Its collision
+            # request is applied by the native loader after MJCF composition.
+            self._composed_scene = compose_scene(
+                scene,
+                num_envs,
+                float(sim_dt or 0.01),
+                allow_self_collision=enjade_self_collision is True,
+            )
+            scene = replace(scene, model_file=self._composed_scene.model_file, entity_assets=())
+        if isinstance(scene, SceneCfg):
             suffix = Path(scene.model_file).suffix.lower()
             if suffix not in {".urdf", ".xml", ".npz"}:
                 raise ValueError(
@@ -127,14 +160,10 @@ class EnJadeBackend(SimBackend):
                 raise NotImplementedError(
                     "enjade supports one URDF, MJCF or native model without scene overrides"
                 )
-            # An MJCF keyframe is the task's initial pose; the bridge maps it
-            # onto URDFCfg.joint_positions. URDF-only scenes have no keyframes.
             if scene.default_keyframe_name is not None and suffix != ".xml":
                 raise NotImplementedError(
                     "enjade keyframes are only available through MJCF scene bridging"
                 )
-            # The MJCF bridge is fixed-base only; ``scene.entities`` is a UniLab
-            # joint/actuator declaration that EnJade reads from the URDF itself.
             if suffix == ".xml" and enjade_fixed_base is False:
                 raise NotImplementedError(
                     "EnJade MJCF bridging supports fixed-base articulations only"
@@ -170,8 +199,11 @@ class EnJadeBackend(SimBackend):
         self._keyframe_name: str | None = (
             scene.default_keyframe_name if isinstance(scene, SceneCfg) else None
         )
-        # MJCF scenes are exported to URDF in an owned scratch directory that
-        # lives as long as the backend; closed with the backend.
+        self._ctrl_range: np.ndarray | None = None
+        self._joint_range: np.ndarray | None = None
+        self._site_ids: dict[str, int] = {}
+        self._fixed_poses: dict[str, np.ndarray] = {}
+        self._default_mounts: dict[str, np.ndarray] = {}
         self._closed = False
         # Long-lived buffers must remain writable when rollout and reset
         # alternate between inference mode and normal Torch execution.
@@ -179,9 +211,20 @@ class EnJadeBackend(SimBackend):
             cfg = simulation_config(
                 sdk, enjade_simulation_cfg, sim_dt, enjade_sweeps, enjade_solver_inner
             )
+            mjcf = None
             if isinstance(scene, SceneCfg) and Path(scene.model_file).suffix.lower() == ".xml":
                 # Sites become EnJade link sensors before the articulation binds them.
-                enjade_sensors = mjcf_site_sensors(scene.model_file, enjade_sensors)
+                mjcf = (
+                    self._composed_scene.model
+                    if self._composed_scene is not None
+                    else read_mjcf(scene.model_file)
+                )
+                self._fixed_poses = mjcf_static_poses(mjcf)
+                if self._composed_scene is not None:
+                    for entity in self._composed_scene.layout.entities:
+                        body = mjcf.body(f"{entity.name}/{entity.root_body}")
+                        self._default_mounts[entity.name] = np.r_[body.pos, body.quat]
+                enjade_sensors = mjcf_site_sensors(mjcf, enjade_sensors)
             source, self._file, root = resolve_source(
                 sdk,
                 scene,
@@ -190,7 +233,13 @@ class EnJadeBackend(SimBackend):
                 enjade_base_quaternion,
                 enjade_cloth,
                 enjade_planes,
-                None,
+                mjcf=mjcf,
+                analytic=enjade_analytic,
+                analytic_static_boxes=enjade_analytic_static_boxes,
+                affine_stiffness=enjade_affine_stiffness,
+                self_collision=enjade_self_collision,
+                position_control=enjade_control_mode == "position",
+                ignore_armature=enjade_ignore_armature,
             )
             self._floating = root is not None
             if self._floating and not enjade_joint_io:
@@ -242,6 +291,28 @@ class EnJadeBackend(SimBackend):
                 self._names = tuple(self.model.joint_names)
                 if not self._names or len(self._names) != len(self.model.joints):
                     raise ValueError("enjade requires named moving joints")
+                self._body_ids = self._build_body_ids()
+                if mjcf is not None:
+                    self._site_ids = {
+                        mjcf.site(i).name: i for i in range(mjcf.nsite) if mjcf.site(i).name
+                    }
+                    joints = [mjcf.joint(name).id for name in self._names]
+                    self._joint_range = np.where(
+                        mjcf.jnt_limited[joints, None], mjcf.jnt_range[joints], [-np.inf, np.inf]
+                    ).astype(np.float32)
+                if mjcf is not None and mjcf.nu:
+                    ids = {mjcf.joint(j).name: i for i, j in enumerate(mjcf.actuator_trnid[:, 0])}
+                    order = [ids[name] for name in self._names]
+                    self._public_actuator_names = tuple(
+                        mjcf.actuator(i).name or name
+                        for i, name in zip(order, self._names, strict=True)
+                    )
+                    if enjade_control_mode == "position":
+                        self._ctrl_range = np.where(
+                            mjcf.actuator_ctrllimited[order, None],
+                            mjcf.actuator_ctrlrange[order],
+                            [-np.inf, np.inf],
+                        ).astype(np.float32)
                 for world in self._sim.worlds:
                     control = world.joint_control
                     if enjade_control_mode == "effort":
@@ -290,9 +361,9 @@ class EnJadeBackend(SimBackend):
                     self._io,
                     root,
                     enjade_sensors,
-                    static_root=self._static_root_name(scene),
-                    static_names=self._static_composed_body_names(),
+                    static_poses=self._fixed_poses,
                 )
+                self._derived_deformable_sensors = self._art.sensors.nodal
                 self._default = self._art.home
                 if body_state_required or tracked_body_names is not None:
                     self.get_tracked_body_views()
@@ -345,6 +416,7 @@ class EnJadeBackend(SimBackend):
                     if name not in {"gravity", "dt", "actuator_mapping"}
                 ),
             ),
+            profile=scene.capability_profile if isinstance(scene, SceneCfg) else "default",
         )
 
     def _check_open(self) -> None:
@@ -370,6 +442,7 @@ class EnJadeBackend(SimBackend):
             self._closed = True
             if getattr(self._sim, "viewer", None) is not None:
                 self._sim.close_viewer()
+            self._derived_deformable_sensors = None
             self._art = None
             del self._io, self._run, self._sim
         if self._composed_scene is not None:
@@ -396,13 +469,17 @@ class EnJadeBackend(SimBackend):
         # A prismatic mount has no public root columns; its root state is the
         # fixed world mount, while the lift joint is in owner.joints.
         roots = np.zeros((self._count, 13), dtype=np.float32)
-        roots[:, 3] = 1.0
+        roots[:, :7] = self._default_mounts[owner.name]
         return entity_state_snapshot(owner, qpos[rows], qvel[rows], roots[rows])
 
     @property
     def model(self) -> Any:
         self._check_open()
         return self._sim.worlds[0].model
+
+    @property
+    def publishes_simulation_errors(self) -> bool:
+        return self._recover_world_errors
 
     @property
     def num_envs(self) -> int:
@@ -441,6 +518,7 @@ class EnJadeBackend(SimBackend):
             reset_randomization=enabled,
             device_reset_randomization=enabled,
             packed_reset=enabled,
+            packed_scene_reset=enabled and bool(self._io.cloth),
             packed_reset_fields=self.get_dr_capabilities().supported_reset_terms,
             selected_reset_publication=SelectedResetPublication.AUTHORITATIVE_VIEWS
             if enabled
@@ -449,7 +527,7 @@ class EnJadeBackend(SimBackend):
             data_plane=TensorDataPlane.DIRECT,
             torch_devices=("cuda",),
             state_views=True,
-            stepping=True,
+            stepping=not self._trajectory,
             state_fields=frozenset({"qpos", "qvel", "ctrl"}),
             stream_event_ownership="Caller Torch stream and EnJade run synchronized before return",
         )
@@ -458,8 +536,10 @@ class EnJadeBackend(SimBackend):
         """Stage joint, root and randomized field writes on the simulation device."""
         from unisim.backend.packed_reset import PackedResetTransaction
 
-        self.get_state_views((), device)
-        return PackedResetTransaction(self, device=self._io.device)
+        self._require_device(device)
+        return PackedResetTransaction(
+            self, device=self._io.device, committed_fields=self._articulation().current
+        )
 
     def get_public_state_widths(self) -> PublicStateWidths:
         return PublicStateWidths(len(self._default), self.num_dof_vel + 6 * self._floating)
@@ -493,63 +573,47 @@ class EnJadeBackend(SimBackend):
         return self.get_joint_state_qvel_indices(names)
 
     def get_actuator_ctrl_range(self) -> np.ndarray:
+        if self._ctrl_range is not None:
+            return self._ctrl_range.copy()
         return np.tile(np.array([-np.inf, np.inf], dtype=np.float32), (self.num_actuators, 1))
 
     def get_joint_range(self, *, names: Sequence[str] | None = None) -> np.ndarray | None:
         if names is None:
-            return None
-        available = set(self._names)
+            return None if self._joint_range is None else self._joint_range.copy()
+        indices = self.get_joint_dof_pos_indices(names)
+        if self._joint_range is not None:
+            return self._joint_range[indices]
+        return np.full((len(indices), 2), [-np.inf, np.inf], dtype=np.float32)
+
+    def _build_body_ids(self) -> dict[str, int]:
+        model = self.model
+        ids = {name: model.body_id(name) for name in model.body_names}
+        # Preserve native indices used by contact reports. Composed scenes
+        # additionally need distinct layout ids for merged link frames.
+        next_id = len(model.bodies)
         if self._composed_scene is not None:
-            available.update(
-                joint.name.split("/", 1)[-1]
-                for entity in self._composed_scene.layout.entities
-                for joint in entity.joints
-            )
-        resolved: list[str] = []
-        for name in names:
-            local = str(name).split("/", 1)[-1]
-            if local not in available:
-                raise KeyError(f"Unknown EnJade joint {name!r}")
-            resolved.append(local)
-        # EnJade's URDF loader does not publish scalar joint limits on its
-        # public model. Return the contract's unlimited sentinel; task action
-        # clips remain the authoritative policy bounds.
-        return np.full((len(resolved), 2), [-np.inf, np.inf], dtype=np.float32)
+            native = {body.name for body in model.bodies}
+            for name in ids:
+                if name not in native:
+                    ids[name] = next_id
+                    next_id += 1
+        for name in self._fixed_poses:
+            if name not in ids:
+                ids[name] = next_id
+                next_id += 1
+        return ids
 
     def get_body_ids(self, names: Sequence[str]) -> np.ndarray:
-        # The fixed-base root link has no EnJade body; it resolves to a stable
-        # sentinel that tracked views serve as a constant pose row.
-        nbody = len(self.model.body_names)
-        static_names = tuple(self._static_composed_body_names())
-        static_ids = {name: nbody + index for index, name in enumerate(static_names)}
-        next_static = nbody + len(static_ids)
-        exact_native = set(self.model.body_names)
-        result = []
-        for name in names:
-            if name in static_ids:
-                result.append(static_ids[name])
-            elif name not in exact_native:
-                result.append(next_static)
-                next_static += 1
-            else:
-                native_id = self.model.body_id(name)
-                if native_id in result:
-                    native_id = next_static
-                    next_static += 1
-                result.append(native_id)
-        return np.asarray(result, dtype=np.int32)
+        try:
+            return np.asarray([self._body_ids[name] for name in names], dtype=np.int32)
+        except KeyError as exc:
+            raise ValueError(f"Unknown EnJade body {exc.args[0]!r}") from exc
 
     def get_site_ids(self, names: Sequence[str]) -> np.ndarray:
-        # EnJade has no native site object: MJCF sites were bound as ``position``
-        # link sensors, so a site resolves to a stable id drawn from the sensor
-        # namespace. UniLab only validates the id; the data path is the sensor.
-        sensors = self._art.sensors.views if self._art is not None else {}
-        resolved = []
-        for name in names:
-            if name not in sensors:
-                raise KeyError(f"Unknown EnJade site {name!r}; bound sites: {sorted(sensors)}")
-            resolved.append(sorted(sensors).index(name))
-        return np.asarray(resolved, dtype=np.int32)
+        try:
+            return np.asarray([self._site_ids[name] for name in names], dtype=np.int32)
+        except KeyError as exc:
+            raise ValueError(f"Unknown EnJade site {exc.args[0]!r}") from exc
 
     def get_keyframe_qpos(self, name: str) -> np.ndarray:
         # A native MJCF keyframe became the initial joint positions, so the
@@ -574,19 +638,13 @@ class EnJadeBackend(SimBackend):
 
     def get_capabilities(self, *, profile: str = "default") -> CapabilityReport:
         report = super().get_capabilities(profile=profile)
-        if profile != "default":
+        if report.scope.profile != self.get_import_report().profile:
             return report
         flags = {
             "root.fixed": not self._floating,
             "root.free": self._floating,
             "contact.query": self._art is not None and self._contact_supported,
             "reset.state": self._art is not None,
-            "tensor.tracked_body_views": self._art is not None,
-            "tensor.sensor_views": self._art is not None,
-            "tensor.selected_reset": self._art is not None,
-            "tensor.selected_reset_publication": self._art is not None,
-            "tensor.reset_randomization": self._art is not None,
-            "tensor.device_reset_randomization": self._art is not None,
         }
         if self._compiled:
             flags["asset.urdf"] = False
@@ -623,17 +681,20 @@ class EnJadeBackend(SimBackend):
         return RootStateLayout(tuple(range(7)), tuple(range(6)))
 
     def get_reset_term_default(self, term: str) -> np.ndarray:
-        values = self._articulation().current
+        values = self._articulation().defaults
         if term not in values:
             raise NotImplementedError(f"Unsupported EnJade reset term {term}")
-        result = values[term].cpu().numpy()
+        return values[term][0].cpu().numpy().copy()
+
+    def _current_term(self, term: str) -> np.ndarray:
+        result = self._articulation().current[term].cpu().numpy()
         return result[0].copy() if np.all(result == result[:1]) else result.copy()
 
     def get_gravity(self) -> np.ndarray:
-        return self.get_reset_term_default("gravity")
+        return self._current_term("gravity")
 
     def get_body_mass(self) -> np.ndarray:
-        return self.get_reset_term_default("body_mass")
+        return self._current_term("body_mass")
 
     def get_geom_names(self) -> tuple[str, ...]:
         return self._articulation().names
@@ -644,7 +705,7 @@ class EnJadeBackend(SimBackend):
     def get_tracked_body_views(
         self, body_names: Sequence[str] | None = None, device: Any = None
     ) -> TrackedBodyStateViews:
-        self.get_state_views((), device)
+        self._require_device(device)
         art = self._articulation()
         if isinstance(body_names, (str, bytes)):
             raise TypeError("Expected a sequence of body names")
@@ -653,26 +714,23 @@ class EnJadeBackend(SimBackend):
             return art.tracked(names)
 
     def get_sensor_view(self, name: str, device: Any = None) -> Any:
-        if self._art is not None and name in self._art.sensors.views:
-            self.get_state_views((), device)
-            return self._art.sensors.views[name]
+        self._require_device(device)
+        if self._art is not None:
+            sensors = self._art.sensors
+            # Explicitly configured summaries already run in the articulation graph.
+            view = sensors.views.get(name)
+            if view is not None:
+                return view
         derived = self._derived_deformable_sensor(name)
         if derived is not None:
-            self.get_state_views((), device)
             return derived
-        for prefix, field in (
-            ("track_pos_w_", "pos_w"),
-            ("track_quat_w_", "quat_w"),
-            ("track_linvel_w_", "lin_vel_w"),
-            ("track_angvel_w_", "ang_vel_w"),
-        ):
-            if name.startswith(prefix):
-                body_name = name[len(prefix) :]
-                if self._art is not None and body_name not in self._art.links:
-                    matches = [link for link in self._art.links if link.endswith("/" + body_name)]
-                    if len(matches) == 1:
-                        body_name = matches[0]
-                return getattr(self.get_tracked_body_views((body_name,), device), field)[:, 0]
+        body_field, body_name = parse_tracked_body_sensor(name)
+        if body_field is not None:
+            if self._art is not None and body_name not in self._art.links:
+                matches = [link for link in self._art.links if link.endswith("/" + body_name)]
+                if len(matches) == 1:
+                    body_name = matches[0]
+            return getattr(self.get_tracked_body_views((body_name,), device), body_field)[:, 0]
         raise KeyError(f"Unknown EnJade sensor {name}")
 
     def get_sensor_names(self) -> tuple[str, ...]:
@@ -685,21 +743,14 @@ class EnJadeBackend(SimBackend):
         local_names = tuple(self._art.links) if self._art is not None else ()
         tracked_names = tuple(dict.fromkeys((*tracked_names, *local_names)))
         tracked = tuple(
-            f"track_{field}_{name}"
-            for name in tracked_names
-            for field in ("pos_w", "quat_w", "linvel_w", "angvel_w")
+            f"{prefix}{name}" for name in tracked_names for prefix in TRACKED_BODY_SENSOR_FIELDS
         )
         return (*authored, *tracked, *self._derived_deformable_sensor_names())
-
-    def _bind_sensor_data_reader(self, names: tuple[str, ...]) -> SensorReadFn:
-        # SensorView validates host snapshots. Tensor consumers read the live views directly.
-        views = tuple(self.get_sensor_view(name) for name in names)
-        return lambda: self._torch.cat(views, dim=1).detach().cpu().numpy()
 
     def get_contact_wrench_views(
         self, geom_body: Any = None, device: Any = None
     ) -> ContactWrenchViews:
-        self.get_state_views((), device)
+        self._require_device(device)
         if not self._contact_supported:
             raise NotImplementedError("EnJade contact wrenches require uncompressed mesh contacts")
         with self._torch.cuda.device(0), self._torch.inference_mode(False), self._torch.no_grad():
@@ -733,9 +784,7 @@ class EnJadeBackend(SimBackend):
             art.write(ids, qpos, qvel, randomization, masked)
             self._finish()
 
-    def get_state_views(
-        self, fields: tuple[str, ...] | str | None = None, device: Any | None = None
-    ) -> Mapping[str, Any]:
+    def _require_device(self, device: Any | None) -> None:
         self._check_open()
         if device is not None:
             target = self._torch.device(device)
@@ -743,6 +792,11 @@ class EnJadeBackend(SimBackend):
                 target = self._torch.device("cuda", self._torch.cuda.current_device())
             if target != self._io.device:
                 raise ValueError(f"Expected {self._io.device}")
+
+    def get_state_views(
+        self, fields: tuple[str, ...] | str | None = None, device: Any | None = None
+    ) -> Mapping[str, Any]:
+        self._require_device(device)
         selected = (fields,) if isinstance(fields, str) else fields
         views = self._art.views if self._art is not None else self._io.views
         if selected is None:
@@ -755,20 +809,9 @@ class EnJadeBackend(SimBackend):
         self._check_open()
         return tuple(self._io.cloth)
 
-    def get_deformable_capabilities(self) -> CapabilityReport:
-        if self.get_deformable_names():
-            return get_deformable_capabilities(self.backend_type, profile="coupled")
-        return super().get_deformable_capabilities()
-
     def get_deformable_views(self, name: str, device: Any | None = None) -> Mapping[str, Any]:
         """Return live CUDA positions and velocities of a named cloth or solid."""
-        self._check_open()
-        if device is not None:
-            target = self._torch.device(device)
-            if target.type == "cuda" and target.index is None:
-                target = self._torch.device("cuda", self._torch.cuda.current_device())
-            if target != self._io.device:
-                raise ValueError(f"Expected {self._io.device}")
+        self._require_device(device)
         return dict(self._io.cloth[name])
 
     def _finish(self, *, stepping: bool = False) -> dict | None:
@@ -801,7 +844,7 @@ class EnJadeBackend(SimBackend):
         self._io.refresh()
         if self._art is not None:
             self._art.refresh()
-        self._mark_derived_deformable_sensors_stale()
+        self._publish_deformable_sensors()
         return None
 
     def set_pre_step_control(self, fn: PreStepControlFn | None) -> None:
@@ -902,31 +945,6 @@ class EnJadeBackend(SimBackend):
             self._finish()
             if self._art is not None:
                 self._art.restore(mask)
-
-    def _static_root_name(self, scene: SceneCfg) -> str | None:
-        """The fixed-base root link that EnJade's URDF loader merges away, if any."""
-        if self._floating or not isinstance(scene, SceneCfg):
-            return None
-        path = str(scene.model_file)
-        if not path.lower().endswith(".xml"):
-            return None
-        import mujoco
-
-        spec = mujoco.MjSpec.from_file(path)
-        bodies = spec.worldbody.bodies
-        return bodies[0].name if bodies else None
-
-    def _static_composed_body_names(self) -> tuple[str, ...]:
-        if self._composed_scene is None:
-            return ()
-        native = set(self._sim.worlds[0].model.body_names) if self._sim is not None else set()
-        # Layout body names are local; UniLab's mapped selectors are qualified.
-        return tuple(
-            f"{entity.name}/{name}"
-            for entity in self._composed_scene.layout.entities
-            for name in entity.body_names
-            if f"{entity.name}/{name}" not in native
-        )
 
     def _host_reset_default(self, env_ids: np.ndarray | None = None) -> None:
         self.reset_default(env_ids)

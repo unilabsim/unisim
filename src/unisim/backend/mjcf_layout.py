@@ -77,12 +77,28 @@ def extract_mjcf_joint_layout(model_file: str) -> tuple[MjcfJointLayoutEntry, ..
     """
     model_path = Path(model_file).resolve()
     root = ET.parse(model_path).getroot()
-    default_joint_types: dict[str, str] = {}
-    for element in root.iter("default"):
-        classname = element.get("class")
-        joint = next((child for child in element if child.tag == "joint"), None)
-        if classname and joint is not None and joint.get("type"):
-            default_joint_types[classname] = joint.get("type") or "hinge"
+    default_joint_types = {"main": "hinge"}
+
+    def read_defaults(
+        node: ET.Element, directory: Path, stack: tuple[Path, ...], inherited: str
+    ) -> None:
+        children = list(_iter_mjcf_children(node, directory, stack))
+        classname = node.get("class", "main")
+        kind = (
+            next(
+                (c.get("type") for c, _, _ in children if c.tag == "joint" and c.get("type")),
+                None,
+            )
+            or inherited
+        )
+        default_joint_types[classname] = kind
+        for child, folder, chain in children:
+            if child.tag == "default":
+                read_defaults(child, folder, chain, kind)
+
+    for node, directory, stack in _iter_mjcf_children(root, model_path.parent, (model_path,)):
+        if node.tag == "default":
+            read_defaults(node, directory, stack, default_joint_types["main"])
     # MuJoCo merges every <worldbody> section — including those inlined from
     # <include> files — into one tree, so joints from all of them participate
     # in document order; stopping at the first section would drop included
@@ -102,11 +118,13 @@ def extract_mjcf_joint_layout(model_file: str) -> tuple[MjcfJointLayoutEntry, ..
     qpos_address = 0
     qvel_address = 0
 
-    def walk(parent: ET.Element, base_dir: Path, include_stack: tuple[Path, ...]) -> None:
+    def walk(
+        parent: ET.Element, base_dir: Path, include_stack: tuple[Path, ...], inherited: str = "main"
+    ) -> None:
         nonlocal qpos_address, qvel_address
         for body, body_dir, body_stack in _iter_mjcf_children(parent, base_dir, include_stack):
             if body.tag == "frame":
-                walk(body, body_dir, body_stack)
+                walk(body, body_dir, body_stack, body.get("childclass", inherited))
                 continue
             if body.tag != "body":
                 continue
@@ -119,8 +137,10 @@ def extract_mjcf_joint_layout(model_file: str) -> tuple[MjcfJointLayoutEntry, ..
                 else:
                     explicit_kind = joint.get("type")
                     if explicit_kind is None:
-                        classname = joint.get("class") or body.get("childclass") or ""
-                        kind = default_joint_types.get(classname, "hinge")
+                        classname = joint.get("class") or body.get("childclass", inherited)
+                        if classname not in default_joint_types:
+                            raise ValueError(f"Unknown MJCF joint class {classname!r}")
+                        kind = default_joint_types[classname]
                     else:
                         kind = explicit_kind
                 if kind not in _MJCF_JOINT_DOF_WIDTHS:
@@ -150,7 +170,7 @@ def extract_mjcf_joint_layout(model_file: str) -> tuple[MjcfJointLayoutEntry, ..
                 )
                 qpos_address += num_dof_pos
                 qvel_address += num_dof_vel
-            walk(body, body_dir, body_stack)
+            walk(body, body_dir, body_stack, body.get("childclass", inherited))
 
     for worldbody in worldbodies:
         walk(*worldbody)

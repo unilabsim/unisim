@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from time import perf_counter
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from unisim.backend.base import HostBridgeTransferPlan, TensorIOSpec
@@ -29,11 +30,17 @@ class LibuipcHostBridgeTransferPlan(HostBridgeTransferPlan):
             "ctrl",
         }:
             raise ValueError("libuipc packed reads require qpos/qvel, optionally ctrl")
-        if spec.sensor_names or spec.body_names:
-            raise NotImplementedError("libuipc packed sensor/body views are not yet supported")
+        if spec.body_names:
+            raise NotImplementedError("libuipc packed body blocks are not yet supported")
         self._backend = backend
         self._spec = spec
         self.device = backend._require_device(spec.device)
+        packet = backend._state_buffers(spec.state_fields)
+        for name in spec.sensor_names:
+            if name in packet:
+                raise ValueError(f"libuipc sensor shadows packed state field {name!r}")
+            packet[name] = backend.get_sensor_view(name, device=self.device)
+        self._packet = MappingProxyType(packet)
         self.last_timing: dict[str, float] = {}
         self._closed = False
         self._initial_stats = dict(backend._stats)
@@ -68,7 +75,7 @@ class LibuipcHostBridgeTransferPlan(HostBridgeTransferPlan):
 
     def read_state_sensors(self) -> Mapping[str, Any]:
         self._require_open()
-        return self._backend.get_state_views(self._spec.state_fields, self.device)
+        return self._packet
 
     def apply_reset(
         self, env_indices: Any, qpos: Any, qvel: Any, randomization: Any = None

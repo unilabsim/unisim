@@ -76,14 +76,9 @@ class NoSDKs(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, NoSDKs())
 from unisim import ADAPTER_SPECS, CapabilityReport, FakeBackend, get_adapter_capabilities
-from unisim import DEFORMABLE_BACKEND_SPECS, get_deformable_capabilities
-for spec in DEFORMABLE_BACKEND_SPECS:
-    report = get_deformable_capabilities(spec.name)
-    assert isinstance(report, CapabilityReport)
-    assert not any(item.runtime_verified(report.scope) for item in report.declarations)
 from unisim.capabilities.inventory import get_tensor_platform_profiles
 for spec in ADAPTER_SPECS:
-    for profile in ('default', 'unrecorded-profile'):
+    for profile in ('default', 'deformable', 'coupled', 'unrecorded-profile'):
         report = get_adapter_capabilities(spec.name, profile=profile)
         assert isinstance(report, CapabilityReport)
         assert all(not item.runtime_verified(report.scope) for item in report.declarations)

@@ -2,6 +2,8 @@
 
 [English](../en/enjade.md) | [中文](enjade.md)
 
+导入时可用 `enjade_affine_stiffness` 指定正的仿射刚度。MJCF 场景可用 `enjade_analytic_static_boxes` 独立设置静态盒子的碰撞表示，省略时沿用机器人配置。两种表示都保留有限尺寸。
+
 ## 安装
 
 使用 Linux、NVIDIA GPU、CUDA 版 Torch 和针对可见 GPU 架构编译的 EnJade。适配器面向 EnJade 0.1.0（产物 ABI 5），需要批量关节读写、掩码重置和接触力核函数。请从同一份源码构建原生产物和 Python 包。请按 EnJade 构建指南安装引擎和机器人依赖。编译需要 Python 3.13、CUDA Toolkit 13+、Clang 22+、CMake 和 Ninja。`enjade` 是标识外部运行环境的空 extra，不会安装 SDK 或 Torch。
@@ -12,6 +14,12 @@
 python -m pip install -e '.[enjade]' '../enjade[robot]'
 python scripts/diagnostics/check_support.py --runtime enjade
 ```
+
+## 导入 MJCF
+
+可使用固定基座的 MJCF 关节机构或装在滑轨上的机器人。原生 MJCF 加载器读取安装位姿和关节关键帧。位置控制要求每个关节对应一个单位传动比的位置伺服器，读取 MJCF 的增益和控制范围。显式设置的 `enjade_kp` 和 `enjade_kd` 可覆盖对应增益。原生关节控制器不执行 MJCF 的输出力限制。命名站点和以世界坐标系为参考的站点 `framepos` 传感器均可读出位置。同名站点和位置传感器必须引用同一个站点。
+
+MJCF 路径支持一个三角形壳体。机器人以外的静态平面和盒体保留世界位姿，盒体保留有限尺寸。未声明地面时不会自动添加地面。可通过 `enjade_planes` 补充原生平面。对 MJCF 和 URDF，可使用布尔参数 `enjade_analytic` 和 `enjade_self_collision` 选择解析几何碰撞和机器人自碰撞。省略参数时采用原生加载器默认值。关闭机器人自碰撞不会禁用与地面或软体的接触。
 
 ## 运行批量仿真
 
@@ -82,7 +90,7 @@ backend.close()
 
 使用 `enjade_joint_io=False` 的固定基座编译模型也支持仿射刚体。可选的 `enjade_model_variant(index, model)` 在捕获前修改各环境的独立模型副本，须保持状态布局。`enjade_cache_capacity` 设置搜索缓存容量。位置模式下，`step_joint_commands` 接收形状为 [环境数, 关节数, 5] 的连续 CUDA float32 指令，依次为位置、速度、前馈、kp、kd。可用主机布尔序列 `active` 暂停未选中的环境。`get_native_state()` 在 CUDA 上生成 position_data、body_pose 和 joint_state 的快照。
 
-在位置模式和 `enjade_joint_io=False` 下，通过 `enjade_controller` 传入 EnJade 设备端控制器，并指定正整数 `enjade_record_frames`。控制器负责生成指令。使用 `step_trajectory(nsteps, active=...)` 推进，使用 `get_trajectory_records()` 借用原生记录。各环境只有截至最后完成帧的记录有效，重置或关闭前请先复制。错误处理与张量步进一致。
+在位置模式和 `enjade_joint_io=False` 下，通过 `enjade_controller` 传入 EnJade 设备端控制器，并指定正整数 `enjade_record_frames`。控制器负责生成指令。使用 `step_trajectory(nsteps, active=...)` 推进，使用 `get_trajectory_records()` 借用原生记录。各环境只有截至最后完成帧的记录有效，重置或关闭前请先复制。错误处理与张量步进一致。绑定控制器时，`get_tensor_capabilities().stepping` 为 `False`，`step_tensor` 拒绝外部控制。
 
 ## 控制与状态
 

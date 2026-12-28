@@ -53,15 +53,6 @@ def adapter_spec(name: str) -> AdapterSpec:
     raise KeyError(f"unknown UniSim adapter: {name!r}")
 
 
-# Deformable profiles share the same runtime identities as the rigid adapters.
-DEFORMABLE_BACKEND_SPECS: tuple[AdapterSpec, ...] = (
-    adapter_spec("newton"),
-    adapter_spec("isaacsim"),
-    adapter_spec("libuipc"),
-    adapter_spec("superdex"),
-)
-
-
 @dataclass(frozen=True, slots=True)
 class PluginSpec:
     """Declared package identity of one plugin.
@@ -178,7 +169,6 @@ REFERENCE_PLUGIN = "fake"
 
 __all__ = [
     "ADAPTER_SPECS",
-    "DEFORMABLE_BACKEND_SPECS",
     "PERCEPTION_CONTRACT_VERSION",
     "PERCEPTION_CONTRACT_VERSION_ATTRIBUTE",
     "REFERENCE_PLUGIN",

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from numbers import Real
 from typing import Any
 
 import numpy as np
 
-from unisim.scene.entities import _entity_name, _vector
+from unisim.scene.entities import _entity_name
 
 
 def _positive(value: float, name: str) -> float:
@@ -39,9 +40,13 @@ class DeformableMesh:
     poisson_ratio: float = 0.3
     density: float = 1000.0
     thickness: float | None = None
+    # Optional collision radius in metres for adapters with a contact offset.
+    flex_radius: float | None = None
 
     def __post_init__(self) -> None:
         _entity_name(self.name)
+        if self.flex_radius is not None:
+            object.__setattr__(self, "flex_radius", _positive(self.flex_radius, "flex_radius"))
         vertices = np.asarray(self.vertices)
         elements = np.asarray(self.elements)
         if vertices.ndim != 2 or vertices.shape[1] != 3 or vertices.dtype.kind not in "fi":
@@ -104,6 +109,7 @@ class DeformableMesh:
             self.poisson_ratio,
             self.density,
             self.thickness,
+            self.flex_radius,
         )
 
     @property
@@ -120,32 +126,19 @@ class DeformableMesh:
         )
 
 
-@dataclass(frozen=True)
-class DeformableSceneCfg:
-    """Replicated deformable meshes, gravity, and an optional z=0 ground plane."""
-
-    meshes: tuple[DeformableMesh, ...]
-    gravity: float = -9.81
-    ground: bool = True
-
-    def __post_init__(self) -> None:
-        validate_deformable_meshes(self.meshes, allow_empty=False)
-        if isinstance(self.gravity, (bool, np.bool_)) or not isinstance(self.gravity, Real):
-            raise TypeError("gravity must be a real number")
-        gravity = _vector((0.0, 0.0, self.gravity), 3, "gravity")[-1]
-        object.__setattr__(self, "gravity", gravity)
-        if not isinstance(self.ground, bool):
-            raise TypeError("ground must be bool")
+def common_flex_radius(meshes: Iterable[DeformableMesh], backend: str) -> float | None:
+    """Resolve the collision offset for a solver with one global setting."""
+    radii = {mesh.flex_radius for mesh in meshes}
+    if len(radii) > 1:
+        raise NotImplementedError(f"{backend} requires one common flex_radius for all meshes")
+    return next(iter(radii), None)
 
 
-def validate_deformable_meshes(meshes: tuple[DeformableMesh, ...], *, allow_empty: bool) -> None:
-    """Validate names and types shared by standalone and coupled scenes."""
-    if (
-        not isinstance(meshes, tuple)
-        or (not allow_empty and not meshes)
-        or any(not isinstance(mesh, DeformableMesh) for mesh in meshes)
+def validate_deformable_meshes(meshes: tuple[DeformableMesh, ...]) -> None:
+    """Validate declared mesh names and types."""
+    if not isinstance(meshes, tuple) or any(
+        not isinstance(mesh, DeformableMesh) for mesh in meshes
     ):
-        expected = "a tuple" if allow_empty else "a nonempty tuple"
-        raise TypeError(f"meshes must be {expected} of DeformableMesh")
+        raise TypeError("meshes must be a tuple of DeformableMesh")
     if len({mesh.name for mesh in meshes}) != len(meshes):
         raise ValueError("deformable mesh names must be unique")

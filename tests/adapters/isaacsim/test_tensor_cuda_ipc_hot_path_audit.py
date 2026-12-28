@@ -160,12 +160,19 @@ def test_isaacsim_tensor_commands_are_metadata_only_and_bounded() -> None:
     assert step_payload == {"nsteps"}
     assert reset_payload == {"count", "sequence", "has_randomization", "randomization_terms"}
 
-    deformable_rows = _method(_BACKEND_SOURCE, "IsaacSimBackend", "_deformable_commit_rows")
-    assert _attribute_count(deformable_rows, "_validate_cuda_reset_row_values") == 1
+    validate = _method(_BACKEND_SOURCE, "IsaacSimBackend", "_validate_deformable_indices")
+    assert _attribute_count(validate, "_validate_cuda_reset_row_values") == 1
+    rows = _method(_BACKEND_SOURCE, "IsaacSimBackend", "_deformable_rows")
+    assert _attribute_count(rows, "_validate_deformable_indices") == 1
+    publish = _method(_BACKEND_SOURCE, "IsaacSimBackend", "_commit_deformable_rows")
+    assert _request_calls(publish) == 1
+    assert _request_payload_keys(publish) == {"count", "name"}
+    for operation in (rows, validate, publish):
+        assert not _attribute_names(operation) & {"cpu", "numpy", "tolist", "synchronize", "item"}
     for method_name in ("set_deformable_state_tensor", "reset_deformables_tensor"):
         commit = _method(_BACKEND_SOURCE, "IsaacSimBackend", method_name)
-        assert _request_calls(commit) == 1
-        assert _request_payload_keys(commit) == {"count", "name"}
-        assert _attribute_count(commit, "_deformable_commit_rows") == 1
+        assert _request_calls(commit) == 0
+        assert _attribute_count(commit, "_deformable_rows") == 1
+        assert _attribute_count(commit, "_commit_deformable_rows") == 1
         assert not _attribute_names(commit) & {"cpu", "numpy", "tolist", "synchronize"}
         assert _attribute_count(commit, "item") == int(method_name == "set_deformable_state_tensor")

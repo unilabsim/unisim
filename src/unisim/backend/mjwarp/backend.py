@@ -67,7 +67,6 @@ from unisim.backend.graph_capture import (
     warp_stream_from_torch,
 )
 from unisim.backend.model_index import CompiledModelIndex
-from unisim.capabilities.deformables import get_deformable_capabilities
 from unisim.capabilities.inspection import (
     ConfigurationField,
     ConfigurationProvenance,
@@ -117,7 +116,6 @@ from unisim.perception.ray_query import (
     RaySceneDescription,
 )
 from unisim.scene import SceneCfg, require_scene_composition_support
-from unisim.scene.deformables import DeformableMesh
 from unisim.scene.entities import SceneResetRequest
 from unisim.scene.entity_state import (
     entity_state_snapshot,
@@ -549,11 +547,6 @@ class MjwarpBackend(RenderProjection, SimBackend):
     ) -> None:
         self._floating_root_servos: dict[str, MjwarpFloatingRootServo] = {}
         require_scene_composition_support(scene, "mjwarp")
-        # Portable FEM meshes become MuJoCo flex objects at model compile time.
-        self._deformable_meshes: tuple[DeformableMesh, ...] = tuple(scene.deformable_meshes)
-        self._deformable_vertex_bodies: dict[str, list[int]] = {}
-        self._deformable_qpos_adr: dict[str, Any] = {}
-        self._deformable_qvel_adr: dict[str, Any] = {}
         if unexpected_kwargs:
             names = ", ".join(sorted(unexpected_kwargs))
             raise TypeError(f"MjwarpBackend does not accept backend options: {names}")
@@ -757,38 +750,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
             )
         if self._fixed_variant_realization is None:
             try:
-                if self._deformable_meshes:
-                    spec = deps.mujoco.MjSpec.from_file(scene_context.source_model_file)
-                    from unisim.backend.mujoco.deformable import inject_deformables
-
-                    vertex_bodies = inject_deformables(spec, self._deformable_meshes)
-                    self._cpu_model = spec.compile()
-                    self._deformable_vertex_bodies = {
-                        name: [
-                            deps.mujoco.mj_name2id(
-                                self._cpu_model, deps.mujoco.mjtObj.mjOBJ_BODY, body
-                            )
-                            for body in bodies
-                        ]
-                        for name, bodies in vertex_bodies.items()
-                    }
-                    for name, bodies in vertex_bodies.items():
-                        joint_ids = [
-                            deps.mujoco.mj_name2id(
-                                self._cpu_model, deps.mujoco.mjtObj.mjOBJ_JOINT, body
-                            )
-                            for body in bodies
-                        ]
-                        self._deformable_qpos_adr[name] = np.array(
-                            [self._cpu_model.jnt_qposadr[j] for j in joint_ids]
-                        )
-                        self._deformable_qvel_adr[name] = np.array(
-                            [self._cpu_model.jnt_dofadr[j] for j in joint_ids]
-                        )
-                else:
-                    self._cpu_model = deps.mujoco.MjModel.from_xml_path(
-                        scene_context.source_model_file
-                    )
+                self._cpu_model = deps.mujoco.MjModel.from_xml_path(scene_context.source_model_file)
             finally:
                 # The materialized source (fragment merge and/or injected tracking
                 # sensors) is only needed to compile the model; release the
@@ -1039,18 +1001,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
 
         assert self._composed_scene is not None
         layout = compile_scene_layout(self._cpu_model, scene.entity_assets)
-        if self._deformable_meshes:
-            # Flex vertices are injected after the portable composition pass
-            # and own additional qpos/qvel/body columns outside every entity.
-            # The entity topology and public addresses must remain identical,
-            # while the compiled dimensions grow by the external flex columns.
-            if self._composed_scene.layout.entities != layout.entities:
-                raise ValueError(
-                    "scene entity layouts differ after portable flex injection"
-                )
-            self._composed_scene = replace(self._composed_scene, layout=layout)
-        else:
-            self._composed_scene.layout.require_same_layout(layout)
+        self._composed_scene.layout.require_same_layout(layout)
         self._entity_layout = layout
         self._compiled_index.validate_entity_layout(layout)
         self._entity_reset_impacts = bind_reset_impacts(
@@ -1083,14 +1034,7 @@ class MjwarpBackend(RenderProjection, SimBackend):
         for file in files:
             model = self._mujoco.MjModel.from_xml_path(file)
             file_layout = compile_scene_layout(model, scene.entity_assets)
-            if self._deformable_meshes:
-                # The source file is the pre-injection model; its dimensions do
-                # not include the externally owned flex vertex bodies. Entity
-                # topology must still agree, while the compiled injected model
-                # carries the final qpos/qvel/body dimensions.
-                if file_layout.entities != layout.entities:
-                    raise ValueError("source and injected entity layouts differ")
-            elif uniform:
+            if uniform:
                 core_layout.require_same_layout(_layout_without_geoms(file_layout))
             else:
                 layout.require_same_layout(file_layout)
@@ -3533,151 +3477,10 @@ class MjwarpBackend(RenderProjection, SimBackend):
     def get_public_state_widths(self) -> PublicStateWidths:
         return PublicStateWidths(nq=self._nq, nv=self._nv)
 
-    # ------------------------------------------------------------------ #
-    # Portable FEM meshes (MuJoCo flex)                                  #
-    # ------------------------------------------------------------------ #
-
-    def _deformable_vertex_rows(self, name: str) -> slice:
-        meshes = self._deformable_meshes
-        offset = 0
-        for mesh in meshes:
-            count = len(mesh.vertices)
-            if mesh.name == name:
-                return slice(offset, offset + count)
-            offset += count
-        raise KeyError(f"unknown mjwarp deformable {name!r}")
-
-    def get_deformable_capabilities(self, *, profile: str = "default") -> Any:
-        selected = "coupled" if profile == "default" else profile
-        return get_deformable_capabilities("mjwarp", profile=selected)
-
-    def get_deformable_names(self) -> tuple[str, ...]:
-        return tuple(mesh.name for mesh in self._deformable_meshes)
-
-    def get_deformable_views(self, name: str, device: Any | None = None) -> Mapping[str, Any]:
-        """Return live device-resident Torch views of the flex vertex state.
-
-        ``flexvert_xpos`` is a stable MJWarp field exposed through DLPack, so
-        positions alias solver memory. MJWarp publishes no ``flexvert_xvel``;
-        every vertex is a free joint, so velocities are the first three ``qvel``
-        columns of each vertex joint, selected from the live ``qvel`` view.
-        """
-        import torch
-
-        self._require_entity_healthy()
-        part = self._deformable_vertex_rows(name)
-        reference = self._stable_tensor_field_view("qpos")
-        if device is not None:
-            target = torch.device(device)
-            if target != reference.device:
-                raise ValueError(
-                    f"mjwarp deformable views live on {reference.device}, requested {target}"
-                )
-        xpos = self._stable_tensor_field_view("flexvert_xpos")
-        qvel = self._stable_tensor_field_view("qvel")
-        index = torch.as_tensor(self._deformable_qvel_adr[name], device=qvel.device)
-        velocities = qvel[:, index[:, None] + torch.arange(3, device=qvel.device)]
-        return {"positions": xpos[:, part], "velocities": velocities}
-
-    def set_deformable_state_tensor(
-        self, name: str, env_indices: Any, positions: Any, velocities: Any
-    ) -> None:
-        """Commit selected nodal rows by writing the vertex free joints on device."""
-        import torch
-
-        self._require_entity_healthy()
-        part = self._deformable_vertex_rows(name)
-        rows = torch.as_tensor(
-            env_indices if env_indices is not None else torch.arange(self.num_envs),
-            device=self._stable_tensor_field_view("qpos").device,
-        )
-        if rows.dtype == torch.bool:
-            rows = torch.flatnonzero(rows)
-        rows = rows.to(torch.int64)
-        count = int(rows.shape[0])
-        expected = (count, part.stop - part.start, 3)
-        for tensor, label in ((positions, "positions"), (velocities, "velocities")):
-            self._validate_torch_operand(f"deformable {name} {label}", tensor, shape=expected)
-        if count == 0:
-            return
-        device = rows.device
-        positions = torch.as_tensor(positions, device=device)
-        velocities = torch.as_tensor(velocities, device=device)
-        qpos = self._stable_tensor_field_view("qpos")
-        qvel = self._stable_tensor_field_view("qvel")
-        qadr = torch.as_tensor(self._deformable_qpos_adr[name], device=device)
-        dadr = torch.as_tensor(self._deformable_qvel_adr[name], device=device)
-        try:
-            for vertex in range(qadr.shape[0]):
-                offset = int(qadr[vertex])
-                qpos[rows, offset] = positions[:, vertex, 0]
-                qpos[rows, offset + 1] = positions[:, vertex, 1]
-                qpos[rows, offset + 2] = positions[:, vertex, 2]
-                qpos[rows, offset + 3 : offset + 7] = torch.tensor(
-                    [1.0, 0.0, 0.0, 0.0], device=device
-                )
-                qvel[rows, dadr[vertex] : dadr[vertex] + 3] = velocities[:, vertex]
-                qvel[rows, dadr[vertex] + 3 : dadr[vertex] + 6] = 0.0
-            # Vertex bodies moved, so their world poses and the derived flex
-            # vertex positions must be recomputed before the views are served.
-            # ``flexvert_xpos`` has no masked refresh, so a deformable commit
-            # runs the whole-batch forward; commits happen at reset boundaries,
-            # not on the control hot path.
-            self._mujoco_warp.forward(self._device_model, self._device_data)
-            self._tensor_state_stale = True
-            self._tensor_body_state_stale = True
-            self._mark_derived_deformable_sensors_stale()
-            self.publish_tensor_views()
-        except BaseException:
-            self._entity_faulted = True
-            raise
-
-    def set_deformable_force_tensor(self, name: str, forces: Any) -> None:
-        """Set persistent world-frame nodal forces on the vertex bodies' ``xfrc_applied``."""
-        import torch
-
-        self._require_entity_healthy()
-        if name not in self._deformable_vertex_bodies:
-            raise KeyError(f"unknown mjwarp deformable {name!r}")
-        body_ids = self._deformable_vertex_bodies[name]
-        expected = (self.num_envs, len(body_ids), 3)
-        self._validate_torch_operand(f"deformable {name} forces", forces, shape=expected)
-        device = self._persistent_body_f.device
-        values = torch.as_tensor(forces, device=device, dtype=torch.float32)
-        # The persistent body-force channel is re-published to ``xfrc_applied``
-        # at every step, so a scatter into it is persistent by construction.
-        for index, body_id in enumerate(body_ids):
-            self._persistent_body_f[:, body_id, :3] = values[:, index]
-            self._persistent_body_f[:, body_id, 3:] = 0.0
-        self._mark_derived_deformable_sensors_stale()
-
-    def reset_deformables_tensor(self, env_indices: Any | None = None) -> None:
-        """Restore rest positions and zero nodal velocities for selected rows."""
-        import torch
-
-        rows = env_indices
-        for mesh in self._deformable_meshes:
-            device = self._stable_tensor_field_view("qpos").device
-            if rows is None:
-                count = self.num_envs
-                selected = None
-            else:
-                selected_t = torch.as_tensor(rows, device=device)
-                if selected_t.dtype == torch.bool:
-                    selected_t = torch.flatnonzero(selected_t)
-                selected = selected_t.to(torch.int64)
-                count = int(selected.shape[0])
-            rest = torch.tensor(np.asarray(mesh.vertices), dtype=torch.float32, device=device)
-            positions = rest.unsqueeze(0).expand(count, *rest.shape).contiguous()
-            self.set_deformable_state_tensor(
-                mesh.name, selected, positions, torch.zeros_like(positions)
-            )
-
     def get_sensor_names(self) -> tuple[str, ...]:
         """Return every public named sensor in lexicographic order, matching MuJoCo."""
         names = set(self._sensor_slots)
         names.update(getattr(self, "_tracked_sensor_virtual_slots", ()))
-        names.update(self._derived_deformable_sensor_names())
         return tuple(sorted(names))
 
     def get_sensor_inventory(self) -> tuple[SensorDescriptor, ...]:
@@ -3875,11 +3678,6 @@ class MjwarpBackend(RenderProjection, SimBackend):
 
         self._require_entity_healthy()
         reference = self._stable_tensor_field_view("qpos")
-        derived = self._derived_deformable_sensor(name)
-        if derived is not None:
-            if device is not None and torch.device(device) != reference.device:
-                raise ValueError(f"mjwarp deformable sensor views live on {reference.device}")
-            return derived
         if device is not None:
             target = torch.device(device)
             if target.type != reference.device.type or target.index not in (
@@ -8053,18 +7851,6 @@ class MjwarpBackend(RenderProjection, SimBackend):
     def _bind_sensor_data_reader(self, names: tuple[str, ...]) -> Callable[[], np.ndarray]:
         """Capture numeric host-cache slots for a zero-metadata hot-path view."""
         virtual_slots = getattr(self, "_tracked_sensor_virtual_slots", {})
-        from unisim.backend.deformable import parse_derived_deformable_sensor
-
-        if any(parse_derived_deformable_sensor(name) is not None for name in names):
-            # Derived deformable sensors live on device; bind them through the
-            # tensor reader rather than the host sensor slots.
-            import torch
-
-            def read_derived() -> np.ndarray:
-                values = [self.get_sensor_view(name) for name in names]
-                return torch.cat(values, dim=-1).cpu().numpy()
-
-            return read_derived
         specs: list[tuple[str, Any]] = []
         has_virtual = False
         has_authored = False

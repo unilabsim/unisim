@@ -137,6 +137,7 @@ class SceneSourceProvenance:
     initial_quaternion: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
     mirror_of: str | None = None
     variant: int | None = None
+    mount_digest: str | None = None
 
     def __post_init__(self) -> None:
         if any(
@@ -152,6 +153,8 @@ class SceneSourceProvenance:
             raise ValueError("scene source mirror_of must be None or a non-empty string")
         if not _IDENTITY_RE.fullmatch(self.source_digest):
             raise ValueError("scene source digest must be 64 hexadecimal characters")
+        if self.mount_digest is not None and not _IDENTITY_RE.fullmatch(self.mount_digest):
+            raise ValueError("mount digest must be 64 hexadecimal characters")
         if self.entity_kind not in {"articulation", "rigid"}:
             raise ValueError("invalid scene source entity kind")
         if self.root_mode not in {"fixed", "floating", "kinematic", "prismatic"}:
@@ -184,6 +187,7 @@ class SceneSourceProvenance:
             self.initial_position,
             self.initial_quaternion,
             tuple(sorted(resource.identity_payload() for resource in self.resources)),
+            *((self.mount_digest,) if self.mount_digest is not None else ()),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -200,6 +204,7 @@ class SceneSourceProvenance:
             "initial_quaternion": list(self.initial_quaternion),
             "mirror_of": self.mirror_of,
             "variant": self.variant,
+            **({"mount_digest": self.mount_digest} if self.mount_digest is not None else {}),
         }
 
     @classmethod

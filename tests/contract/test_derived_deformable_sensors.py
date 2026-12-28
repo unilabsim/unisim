@@ -52,11 +52,14 @@ class _CoupledFake(FakeBackend):
     def get_deformable_views(self, name: str, device: Any | None = None) -> Mapping[str, Any]:
         return self._views[name]
 
+    def get_sensor_names(self) -> tuple[str, ...]:
+        return self._derived_deformable_sensor_names()
+
     def advance(self, dz: float) -> None:
         """Stand-in step: move the cloth and mark derived summaries stale."""
         self._views["cloth"]["positions"][..., 2] += dz
         self.steps += 1
-        self._mark_derived_deformable_sensors_stale()
+        self._publish_deformable_sensors()
 
 
 def test_parse_rejects_malformed_and_foreign_names():
@@ -65,7 +68,9 @@ def test_parse_rejects_malformed_and_foreign_names():
     assert parse_derived_deformable_sensor("deformable:") is None
     assert parse_derived_deformable_sensor("deformable:a:b") is None
     assert parse_derived_deformable_sensor("vertex:cloth") is None
-    assert parse_derived_deformable_sensor("vertex:cloth:x") is None
+    for suffix in ("x", "01", "²", "０", "-1", "a:1", "9" * 5000):
+        assert parse_derived_deformable_sensor("vertex:cloth:" + suffix) is None
+    assert parse_derived_deformable_sensor("vertex:cloth:0") == ("vertex", "cloth", 0)
     assert parse_derived_deformable_sensor("track_pos_w_pelvis") is None
 
 
@@ -128,10 +133,59 @@ def test_unrelated_and_unknown_names_fall_through():
 
 def test_sensor_names_and_inventory_include_derived_namespace():
     backend = _CoupledFake()
-    names = backend._derived_deformable_sensor_names()
+    names = backend.get_sensor_names()
+    assert tuple(item.name for item in backend.get_sensor_inventory()) == names
     assert names[0] == "deformable:cloth" and "vertex:ball:3" in names
     backend.get_sensor_view("deformable:ball")
     assert backend._derived_deformable_sensor_names() == names
+
+
+@pytest.mark.parametrize("fault", [None, "write", "step", "reset"])
+def test_conformance_detects_stale_publication_and_cross_row_reset(fault):
+    from unisim import assert_deformable_backend_conformance
+    from unisim.backend.base import (
+        TensorDataPlane,
+        TensorExecution,
+        TensorLifecycleCapabilities,
+        TensorProcessTopology,
+    )
+
+    class PublicationProbe(_CoupledFake):
+        backend_type = "libuipc"
+
+        def get_tensor_capabilities(self):
+            return TensorLifecycleCapabilities(
+                execution=TensorExecution.HOST_BRIDGE,
+                process_topology=TensorProcessTopology.IN_PROCESS,
+                data_plane=TensorDataPlane.HOST_BRIDGE,
+                stream_event_ownership="Synchronous test backend",
+                stepping=True,
+                torch_devices=("cpu",),
+            )
+
+        def set_deformable_state_tensor(self, name, env_indices, positions, velocities):
+            if fault != "write":
+                self._views[name]["positions"][env_indices] = positions
+                self._views[name]["velocities"][env_indices] = velocities
+                self._publish_deformable_sensors()
+
+        def reset_deformables_tensor(self, env_indices=None):
+            rows = slice(None) if env_indices is None or fault == "reset" else env_indices
+            for views in self._views.values():
+                for view in views.values():
+                    view[rows] = 0
+            self._publish_deformable_sensors()
+
+        def step_tensor(self, ctrl, nsteps=1):
+            self._views["cloth"]["positions"][..., 2] += 0.02
+            if fault != "step":
+                self._publish_deformable_sensors()
+
+    if fault is None:
+        assert_deformable_backend_conformance(PublicationProbe())
+    else:
+        with pytest.raises(AssertionError):
+            assert_deformable_backend_conformance(PublicationProbe())
 
 
 def test_backend_without_deformables_exposes_nothing_derived():
@@ -146,6 +200,7 @@ def test_backend_without_deformables_exposes_nothing_derived():
 
 def test_numpy_views_are_rejected_with_an_actionable_error():
     _torch()
+
     class _NumpyViews(_CoupledFake):
         def get_deformable_views(self, name: str, device: Any | None = None) -> Mapping[str, Any]:
             return {"positions": np.zeros((2, 3, 3)), "velocities": np.zeros((2, 3, 3))}
@@ -153,3 +208,37 @@ def test_numpy_views_are_rejected_with_an_actionable_error():
     numpy_backend = _NumpyViews()
     with pytest.raises(TypeError, match="positions"):
         numpy_backend.get_sensor_view("deformable:cloth")
+
+
+def test_tracked_field_names_preserve_entity_and_do_not_claim_mesh_names():
+    from unisim.backend.base import parse_tracked_body_sensor
+
+    for token, field in (
+        ("pos", "pos_w"),
+        ("quat", "quat_w"),
+        ("linvel", "lin_vel_w"),
+        ("angvel", "ang_vel_w"),
+    ):
+        assert parse_tracked_body_sensor(f"track_{token}_w_arm/tip") == (field, "arm/tip")
+    for name in ("deformable:arm", "vertex:arm:1", "track_other_w_arm"):
+        assert parse_tracked_body_sensor(name) == (None, name)
+
+
+def test_graph_bound_and_late_bound_summaries_share_one_cache():
+    from unisim.backend.deformable import DerivedDeformableSensors
+
+    torch = _torch()
+    sources = {
+        name: {"positions": torch.ones(1, 3, 3), "velocities": torch.zeros(1, 3, 3)}
+        for name in ("a", "b")
+    }
+    sensors = DerivedDeformableSensors(sources, torch.device("cpu"))
+    captured = sensors.resolve("deformable:a")
+    sensors.mark_captured()
+    late = sensors.resolve("deformable:b")
+    sources["a"]["positions"].fill_(2)
+    sources["b"]["positions"].fill_(3)
+    sensors.refresh()
+    assert sensors.resolve("deformable:a") is captured
+    assert captured[0, 0] == 1
+    assert late[0, 0] == 3

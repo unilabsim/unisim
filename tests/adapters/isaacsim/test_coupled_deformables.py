@@ -20,6 +20,19 @@ from unisim.scene.entities import SceneEntitySpec
 def test_deformable_arena_extends_aligned_rigid_layout() -> None:
     rigid = IsaacSimCudaArenaLayout.create(3, 7, 6, 5, 4)
     layout = IsaacSimCudaArenaLayout.create(3, 7, 6, 5, 4, 9)
+    assert rigid.schema_version == 4
+    assert layout.schema_version == 5
+    assert layout.to_wire().keys() - rigid.to_wire().keys() == {
+        "nnode",
+        "nodal_positions_offset",
+        "nodal_velocities_offset",
+        "reset_nodal_positions_offset",
+        "reset_nodal_velocities_offset",
+    }
+    with pytest.raises(ValueError, match="not canonical"):
+        IsaacSimCudaArenaLayout.from_wire({**rigid.to_wire(), "nnode": 0})
+    with pytest.raises(ValueError, match="malformed"):
+        IsaacSimCudaArenaLayout.from_wire({**rigid.to_wire(), "qpos_offset": False})
     assert layout.nodal_positions_offset == rigid.size_bytes
     for name in (
         "nodal_positions",
@@ -74,6 +87,16 @@ def test_coupled_deformable_requires_mapped_cuda_ipc(tmp_path: Path) -> None:
         IsaacSimBackend(_scene(tmp_path), 2, 0.002)
 
 
+def test_deformable_radius_crosses_worker_boundary(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from unisim.backend.isaacsim.deformable import deformable_mesh_payload
+
+    solid, shell = _scene(tmp_path).deformable_meshes
+    payload = deformable_mesh_payload((solid, replace(shell, flex_radius=0.0005)))
+    assert [mesh["flex_radius"] for mesh in payload] == [None, 0.0005]
+
+
 @pytest.mark.skipif(
     os.environ.get("UNISIM_TEST_ISAACSIM_TENSOR_NATIVE") != "1",
     reason="requires real IsaacSim mapped tensor runtime",
@@ -102,6 +125,9 @@ def test_native_rigid_deformable_cuda_lifecycle(tmp_path: Path) -> None:
         velocity = torch.zeros_like(rest)[None]
         velocity[:, :, 2] = -1
         backend.set_deformable_state_tensor("solid", rows, rest[None], velocity)
+        assert "deformable:solid" in backend.get_sensor_names()
+        summary = backend.get_sensor_view("deformable:solid")
+        torch.testing.assert_close(summary[1, 3:6], velocity[0].mean(0))
         torch.testing.assert_close(solid["velocities"][1], velocity[0])
         torch.testing.assert_close(solid["velocities"][0], torch.zeros_like(rest))
         backend.step_tensor(ctrl, 50)
@@ -117,6 +143,7 @@ def test_native_rigid_deformable_cuda_lifecycle(tmp_path: Path) -> None:
             rows, rigid["qpos"][rows].contiguous(), rigid["qvel"][rows].contiguous()
         )
         torch.testing.assert_close(solid["positions"][1], rest)
+        torch.testing.assert_close(summary[1, 3:6], torch.zeros_like(velocity[0, 0]))
         torch.testing.assert_close(solid["velocities"][1], torch.zeros_like(rest))
         torch.testing.assert_close(solid["positions"][0], before)
         backend.set_deformable_state_tensor("shell", rows, shell_rest[None] + 0.02, velocity)

@@ -61,7 +61,7 @@ backend.step(ctrl)         # 热路径：校验数组和缓存句柄
 - [感知 co-design](docs/zh/perception-codesign.md) — render 与 ray 共用一条 body-pose plane、capability 协商与参考消费者；决策见其 [ADR](docs/zh/adr-perception-codesign.md)
 - [发布手册](docs/zh/release.md) — TestPyPI 检查与自动化生产发布
 - [EnJade CUDA 后端](docs/zh/enjade.md) — 需单独安装匹配 GPU 的 SDK
-- [FEM 软体仿真](docs/zh/deformable-simulation.md) — Newton、Isaac Sim 和 libuipc 刚柔耦合训练，以及独立软体仿真
+- [FEM 软体仿真](docs/zh/deformable-simulation.md) — Newton、Isaac Sim、libuipc 和 EnJade 刚柔耦合训练
 - [SuperDex CPU 配置](docs/zh/superdex.md) — 实验性适配器与原生资产细节
 
 ## 开发

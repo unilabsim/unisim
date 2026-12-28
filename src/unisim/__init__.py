@@ -33,7 +33,6 @@ from .backend.base import (
     validate_debug_overlays,
     validate_torch_device,
 )
-from .backend.deformable import DeformableBackend, DeformableState
 from .backend.fake import FakeBackend
 from .backend.floating_root_servo import FloatingRootServoGainRandomization
 from .backend.packed_reset import (
@@ -55,7 +54,6 @@ from .capabilities import (
     SemanticValidationError,
     SupportLevel,
     get_adapter_capabilities,
-    get_deformable_capabilities,
     validate_semantic_requirements,
 )
 from .conformance import (
@@ -76,13 +74,11 @@ from .errors import (
 from .factory import (
     create_backend,
     create_batch_renderer,
-    create_deformable_backend,
     create_ray_caster,
     create_tactile_sensor,
 )
 from .manifest import (
     ADAPTER_SPECS,
-    DEFORMABLE_BACKEND_SPECS,
     PERCEPTION_CONTRACT_VERSION,
     PERCEPTION_CONTRACT_VERSION_ATTRIBUTE,
     AdapterSpec,
@@ -134,7 +130,7 @@ from .perception import (
     require_ray_trace_query,
     require_render_scene_support,
 )
-from .scene.deformables import DeformableMesh, DeformableSceneCfg
+from .scene.deformables import DeformableMesh
 from .scene.entities import (
     EntityInitialState,
     EntityStatePatch,
@@ -172,7 +168,6 @@ __all__ = [
     "CapabilityScope",
     "SupportLevel",
     "get_adapter_capabilities",
-    "get_deformable_capabilities",
     "SemanticRequirements",
     "SemanticValidationError",
     "validate_semantic_requirements",
@@ -186,17 +181,8 @@ __all__ = [
     "BodyPairContactBatch",
     "ContactWrenchViews",
     "ADAPTER_SPECS",
-    "DEFORMABLE_BACKEND_SPECS",
-    "DeformableBackend",
-    "NewtonDeformableBackend",
-    "IsaacSimDeformableBackend",
-    "LibuipcDeformableBackend",
-    "SuperdexDeformableBackend",
     "LibuipcBackend",
     "DeformableMesh",
-    "DeformableSceneCfg",
-    "DeformableState",
-    "create_deformable_backend",
     "AdapterSpec",
     "CameraCfg",
     "DebugOverlayGetter",
@@ -310,10 +296,6 @@ def __getattr__(name: str):
         "EnJadeBackend": (".backend.enjade", "EnJadeBackend"),
         "MjwarpNativeHandles": (".backend.mjwarp", "MjwarpNativeHandles"),
         "NewtonBackend": (".backend.newton", "NewtonBackend"),
-        "NewtonDeformableBackend": (".backend.newton.deformable", "NewtonDeformableBackend"),
-        "IsaacSimDeformableBackend": (".backend.isaacsim.deformable", "IsaacSimDeformableBackend"),
-        "LibuipcDeformableBackend": (".backend.libuipc.deformable", "LibuipcDeformableBackend"),
-        "SuperdexDeformableBackend": (".backend.superdex.deformable", "SuperdexDeformableBackend"),
         "LibuipcBackend": (".backend.libuipc.backend", "LibuipcBackend"),
         "EnJadeDependencyError": (".backend.enjade", "EnJadeDependencyError"),
         "NewtonDependencyError": (".backend.newton", "NewtonDependencyError"),

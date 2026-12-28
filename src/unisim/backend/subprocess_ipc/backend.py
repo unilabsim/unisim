@@ -1049,6 +1049,8 @@ class MjcfSubprocessBackend(SimBackend):
                 env=env,
             )
         except OSError as exc:
+            self._stderr_file.close()
+            self._stderr_file = None
             raise self._worker_error(
                 f"failed to spawn {self._BACKEND_LABEL} worker {command}: {exc}"
             ) from exc

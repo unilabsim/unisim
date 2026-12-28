@@ -8,8 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from unisim.backend.deformable import DeformableState
-from unisim.scene.deformables import DeformableMesh
+from unisim.scene.deformables import DeformableMesh, common_flex_radius
 
 
 @dataclass
@@ -74,16 +73,21 @@ class FemBatch:
         }
         self._slots: dict[str, list[Any]] = {name: [] for name in self.meshes}
         self.accessor: Any = None
-        self._all_state: _StateBinding | None = None
         self._patches: dict[str, list[_StateBinding]] = {}
         self._force_bindings: dict[str, list[_ForceBinding]] = {}
         self.indices: dict[str, np.ndarray] = {}
-        self._tensor_indices: dict[str, Any] = {}
+        self.tensor_indices: dict[str, Any] = {}
         self._device_views: dict[str, dict[str, Any]] = {}
         self._raw_positions: Any = None
         self._raw_velocities: Any = None
         self._position_buffer: Any = None
         self._velocity_buffer: Any = None
+
+    def configure_contact(self, config: dict[str, Any]) -> None:
+        """Use a shared explicit mesh margin as the world-wide IPC barrier distance."""
+        radius = common_flex_radius(self.meshes.values(), "libuipc")
+        if radius is not None:
+            config["contact"]["d_hat"] = radius
 
     def add_world(self, scene: Any, group: Any, row: int) -> None:
         for name, template in self._templates.items():
@@ -113,8 +117,8 @@ class FemBatch:
         vertex_count = sum(len(mesh.vertices) for mesh in self.meshes.values()) * self.num_envs
         if self.accessor.vertex_count() != vertex_count:
             raise RuntimeError("libuipc changed the total deformable vertex count")
-        self._all_state = self._bind_state(0, vertex_count)
-        self.accessor.copy_to(self._all_state.geometry)
+        initial = self._bind_state(0, vertex_count)
+        self.accessor.copy_to(initial.geometry)
         for name, mesh in self.meshes.items():
             self._patches[name] = []
             self._force_bindings[name] = []
@@ -129,7 +133,7 @@ class FemBatch:
                         f"libuipc returned an invalid FEM vertex offset for {name!r}"
                     )
                 part = np.arange(start, start + len(mesh.vertices), dtype=np.int64)
-                if not np.allclose(self._all_state.positions[part], mesh.vertices):
+                if not np.allclose(initial.positions[part], mesh.vertices):
                     raise RuntimeError(f"libuipc changed the nodal ordering of {name!r}")
                 indices.append(part)
                 self._patches[name].append(self._bind_state(start, len(mesh.vertices)))
@@ -144,15 +148,6 @@ class FemBatch:
         addresses = np.concatenate([indices.ravel() for indices in self.indices.values()])
         if not np.array_equal(np.sort(addresses), np.arange(vertex_count)):
             raise RuntimeError("libuipc returned overlapping or incomplete vertex ranges")
-
-    def read(self, name: str) -> DeformableState:
-        assert self._all_state is not None
-        self.accessor.copy_to(self._all_state.geometry)
-        indices = self.indices[name]
-        return DeformableState(
-            self._all_state.positions[indices].astype(np.float32),
-            self._all_state.velocities[indices].astype(np.float32),
-        )
 
     def bind_device(self, device: Any) -> None:
         if not self.meshes or self._raw_positions is not None:
@@ -172,7 +167,7 @@ class FemBatch:
                 self._raw_velocities.data_ptr(), 0, count, vector_bytes, vector_bytes, "cuda"
             )
             for name, indices in self.indices.items():
-                self._tensor_indices[name] = torch.as_tensor(indices, device=device)
+                self.tensor_indices[name] = torch.as_tensor(indices, device=device)
                 shape = (self.num_envs, len(self.meshes[name].vertices), 3)
                 self._device_views[name] = {
                     "positions": torch.empty(shape, dtype=torch.float32, device=device),
@@ -193,7 +188,7 @@ class FemBatch:
             self.accessor.copy_velocity_to(self._velocity_buffer)
             torch.cuda.synchronize(device)
             for name, views in self._device_views.items():
-                indices = self._tensor_indices[name]
+                indices = self.tensor_indices[name]
                 views["positions"].copy_(self._raw_positions[indices])
                 views["velocities"].copy_(self._raw_velocities[indices])
 
@@ -206,28 +201,29 @@ class FemBatch:
             binding.forces[:] = force
             binding.enabled[:] = np.any(force != 0, axis=-1)
 
-    def write(self, rows: np.ndarray, states: Mapping[str, DeformableState]) -> None:
-        for name, state in states.items():
-            for index, row in enumerate(rows):
-                patch = self._patches[name][int(row)]
-                patch.positions[:] = state.positions[index]
-                patch.velocities[:] = state.velocities[index]
-                self.accessor.copy_from(patch.geometry)
+    def write(
+        self, name: str, rows: np.ndarray, positions: np.ndarray, velocities: np.ndarray
+    ) -> None:
+        for index, row in enumerate(rows):
+            patch = self._patches[name][int(row)]
+            patch.positions[:] = positions[index]
+            patch.velocities[:] = velocities[index]
+            self.accessor.copy_from(patch.geometry)
 
     def reset(self, rows: np.ndarray) -> None:
-        states = {}
         for name, mesh in self.meshes.items():
-            positions = np.broadcast_to(mesh.vertices, (len(rows), *mesh.vertices.shape))
-            states[name] = DeformableState(positions, np.zeros_like(positions))
-        self.write(rows, states)
+            shape = (len(rows), *mesh.vertices.shape)
+            self.write(
+                name, rows, np.broadcast_to(mesh.vertices, shape), np.zeros(shape, dtype=np.float32)
+            )
 
     def close(self) -> None:
         self._device_views.clear()
-        self._tensor_indices.clear()
+        self.tensor_indices.clear()
         self._raw_positions = self._raw_velocities = None
         self._position_buffer = self._velocity_buffer = None
         self._patches.clear()
         self._force_bindings.clear()
         self._slots.clear()
-        self._all_state = self.accessor = None
+        self.accessor = None
         self._templates.clear()

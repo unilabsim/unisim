@@ -2,49 +2,178 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from os import PathLike
+import warnings
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from unisim.backend.mjcf_sites import world_site_positions
 from unisim.scene.config import SceneCfg
 from unisim.scene.deformables import DeformableMesh
 
 
-@dataclass(frozen=True)
-class MjcfSiteSensor:
-    name: str
-    body: str
-    offset: tuple[float, float, float]
-
-
-def collect_mjcf_site_sensors(path: str) -> list[MjcfSiteSensor]:
-    """Collect named MJCF sites for EnJade link-position sensor binding."""
+def read_mjcf(path: str) -> Any:
+    """Compile only on the cold path to resolve defaults, frames and actuator metadata."""
     import mujoco
 
-    spec = mujoco.MjSpec.from_file(path)
-    if not spec.worldbody.bodies:
-        return []
-    sites: list[MjcfSiteSensor] = []
+    return mujoco.MjModel.from_xml_path(path)
 
-    def walk(body: Any) -> None:
-        for site in body.sites:
-            if site.name:
-                sites.append(
-                    MjcfSiteSensor(
-                        site.name,
-                        body.name,
-                        (float(site.pos[0]), float(site.pos[1]), float(site.pos[2])),
-                    )
-                )
-        for child in body.bodies:
-            walk(child)
 
-    for body in spec.worldbody.bodies:
-        walk(body)
-    return sites
+def mjcf_root(model: Any) -> int:
+    """Find the unique top-level subtree containing the robot joints."""
+    roots = set(model.body_rootid[model.jnt_bodyid].tolist())
+    if len(roots) != 1:
+        raise NotImplementedError("EnJade MJCF requires one articulated root")
+    return int(roots.pop())
+
+
+def mjcf_static_poses(model: Any) -> dict[str, np.ndarray]:
+    """Return fixed world poses, including static links omitted from the native model."""
+    import mujoco
+
+    data = mujoco.MjData(model)
+    mujoco.mj_kinematics(model, data)
+    return {
+        model.body(i).name: np.r_[data.xpos[i], data.xquat[i]]
+        for i in range(model.nbody)
+        if model.body_weldid[i] == 0 and model.body(i).name
+    }
+
+
+def mjcf_site_sensors(model: Any, sensors: Any) -> dict[str, dict[str, Any]]:
+    """Bind named sites and framepos aliases to their compiled local frames."""
+    import mujoco
+
+    merged = {name: dict(value) for name, value in (sensors or {}).items()}
+    sites = world_site_positions(mujoco, model, include_sites=True, require_all=False)
+    for name, (body, offset) in sites.items():
+        merged.setdefault(
+            name,
+            {
+                "kind": "position",
+                "link": model.body(body).name,
+                "offset": offset.tolist(),
+            },
+        )
+    return merged
+
+
+def validate_mjcf_joints(model: Any, *, ignore_armature: bool) -> None:
+    """Reject passive dynamics and joint frames the native parser cannot represent."""
+    import mujoco
+
+    if np.any(model.body_jntnum > 1):
+        raise NotImplementedError("EnJade MJCF supports one scalar joint per body")
+    if np.any(model.jnt_pos[model.jnt_type == mujoco.mjtJoint.mjJNT_HINGE]):
+        raise NotImplementedError("EnJade MJCF requires hinge anchors at the body origin")
+    if np.any(model.qpos0):
+        raise NotImplementedError("EnJade MJCF does not implement nonzero joint references")
+    if np.any(model.jnt_stiffness) or np.any(model.dof_frictionloss):
+        raise NotImplementedError("EnJade MJCF does not implement joint springs or frictionloss")
+    if np.any(model.dof_armature):
+        if not ignore_armature:
+            raise NotImplementedError(
+                "EnJade cannot represent MJCF joint armature. "
+                "Set enjade_ignore_armature=True to explicitly omit reflected inertia."
+            )
+        warnings.warn("EnJade omits nonzero MJCF joint armature", RuntimeWarning, stacklevel=2)
+
+
+def mjcf_drives(model: Any, robot: Any, *, position_control: bool = True) -> None:
+    """Map direct, unit-gear position servos by joint, not XML actuator order."""
+    import mujoco
+
+    if not model.nu:
+        return
+    if (
+        model.nu != model.njnt
+        or np.any(model.actuator_trntype != mujoco.mjtTrn.mjTRN_JOINT)
+        or np.any(model.actuator_gear[:, 0] != 1)
+        or len(set(model.actuator_trnid[:, 0])) != model.nu
+    ):
+        raise NotImplementedError("EnJade MJCF requires one direct unit-gear servo per joint")
+    if not position_control:
+        # Effort commands are generalized joint forces, never actuator targets.
+        return
+    by_name = {joint.name: joint for joint in robot.joints}
+    for i, joint_id in enumerate(model.actuator_trnid[:, 0]):
+        name = model.joint(joint_id).name
+        kp = float(model.actuator_gainprm[i, 0])
+        bias = model.actuator_biasprm[i]
+        if (
+            model.actuator_gaintype[i] != mujoco.mjtGain.mjGAIN_FIXED
+            or model.actuator_biastype[i] != mujoco.mjtBias.mjBIAS_AFFINE
+            or model.actuator_dyntype[i] != mujoco.mjtDyn.mjDYN_NONE
+            or bias[0] != 0
+            or bias[1] != -kp
+            or bias[2] > 0
+        ):
+            raise NotImplementedError(f"Unsupported EnJade MJCF position servo on {name!r}")
+        joint = by_name[name]
+        joint.kp = kp
+        joint.kd += float(-bias[2])
+
+
+def mjcf_environment(model: Any, root: int) -> tuple[list[Any], list[Any]]:
+    """Collect collidable fixed geometry outside the articulation in world space."""
+    import mujoco
+
+    data = mujoco.MjData(model)
+    mujoco.mj_fwdPosition(model, data)
+    planes: list[Any] = []
+    boxes: list[Any] = []
+    for i, body in enumerate(model.geom_bodyid):
+        if model.body_rootid[body] == root or not (
+            model.geom_contype[i] or model.geom_conaffinity[i]
+        ):
+            continue
+        if model.body_mocapid[body] >= 0:
+            raise NotImplementedError("EnJade requires static environment geometry")
+        rotation = data.geom_xmat[i].reshape(3, 3)
+        center = data.geom_xpos[i]
+        if model.geom_type[i] == mujoco.mjtGeom.mjGEOM_PLANE:
+            normal = rotation[:, 2]
+            planes.append((*normal, float(normal @ center)))
+        elif model.geom_type[i] == mujoco.mjtGeom.mjGEOM_BOX:
+            boxes.append((i, center.copy(), rotation.copy(), model.geom_size[i].copy()))
+        else:
+            raise NotImplementedError(
+                f"Unsupported EnJade environment geom {model.geom(i).name!r}: expected plane or box"
+            )
+    return planes, boxes
+
+
+def _attach_boxes(robot: Any, boxes: list[Any], analytic: bool) -> None:
+    """Keep finite colliders finite. Robot self-filtering must not suppress terrain."""
+    from enjade.model.body_model import BodyModel
+    from enjade.model.primitive import Primitive
+
+    for i, center, rotation, size in boxes:
+        name = f"__environment_{i}"
+        if analytic:
+            primitives: tuple[Any, ...] = (Primitive.box(size, rotation=rotation),)
+            points, triangles = (), ()
+        else:
+            import trimesh
+
+            mesh = trimesh.creation.box(extents=2 * size)
+            points, triangles = mesh.vertices @ rotation.T, mesh.faces
+            primitives = ()
+        robot.bodies.append(
+            BodyModel(
+                points,
+                triangles,
+                1.0,
+                np.eye(3),
+                mode="static",
+                name=name,
+                translation=center,
+                primitives=primitives,
+            )
+        )
+        robot.link_frames[name] = (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
 
 
 def simulation_config(
@@ -63,41 +192,35 @@ def simulation_config(
     )
 
 
-def portable_cloth(sdk: Any, meshes: tuple[DeformableMesh, ...], existing: Any) -> dict[str, Any]:
-    """Map portable shell meshes onto native ``enjade.ClothCfg`` entries.
+def _material(sdk: Any, mesh: DeformableMesh) -> Any:
+    params = dict(young=mesh.youngs_modulus, poisson=mesh.poisson_ratio, density=mesh.density)
+    if mesh.is_volume:
+        if not hasattr(sdk, "SolidMaterial"):
+            from .dependencies import EnJadeDependencyError
 
-    Triangle meshes become ``TriangleMeshCfg`` shells carrying the declared
-    SI material. Tetrahedral meshes are refused here: EnJade only authors
-    volumes through ``Model.mesh(tets=...)``, which the ``SceneCfg`` compile
-    path cannot merge with a URDF articulation, so they need a native
-    ``.npz`` model instead. ``existing`` native cloth entries keep their names;
-    a portable mesh with a clashing name is an error rather than a silent
-    override.
-    """
-    cloth: dict[str, Any] = dict(existing or {})
+            raise EnJadeDependencyError("Update EnJade and rebuild its solid mass kernels")
+        return sdk.SolidMaterial(**params)
+    return sdk.ShellMaterial(thickness=mesh.thickness, **params)
+
+
+def portable_meshes(sdk: Any, meshes: tuple[DeformableMesh, ...], existing: Any) -> dict[str, Any]:
+    """Keep native cloth entries and build named FEM assets in declared SI units."""
+    cloth = dict(existing or {})
+    solids = {}
     for mesh in meshes:
-        if mesh.name in cloth:
+        if mesh.name in cloth or mesh.name in solids:
             raise ValueError(f"deformable mesh {mesh.name!r} collides with native enjade_cloth")
-        elements = np.asarray(mesh.elements)
-        if elements.shape[1] == 4:
-            raise NotImplementedError(
-                f"deformable mesh {mesh.name!r} is tetrahedral; EnJade accepts volumes only "
-                "through a native .npz model, not through SceneCfg.deformable_meshes"
+        material = _material(sdk, mesh)
+        if mesh.is_volume:
+            solids[mesh.name] = sdk.SolidCfg(
+                vertices=mesh.vertices, tets=mesh.elements, material=material
             )
-        if mesh.thickness is None:
-            raise ValueError(
-                f"shell mesh {mesh.name!r} declares no thickness; EnJade shells need one"
+        else:
+            cloth[mesh.name] = sdk.ClothCfg(
+                geometry=sdk.TriangleMeshCfg(vertices=mesh.vertices, faces=mesh.elements),
+                material=material,
             )
-        cloth[mesh.name] = sdk.ClothCfg(
-            geometry=sdk.TriangleMeshCfg(vertices=np.asarray(mesh.vertices), faces=elements),
-            material=sdk.ShellMaterial(
-                young=float(mesh.youngs_modulus),
-                poisson=float(mesh.poisson_ratio),
-                thickness=float(mesh.thickness),
-                density=float(mesh.density),
-            ),
-        )
-    return cloth
+    return {"cloth": cloth, "solids": solids} if solids else {"cloth": cloth}
 
 
 def model_root(model: Any) -> int | None:
@@ -134,65 +257,6 @@ def model_root(model: Any) -> int | None:
     return root if model.bodies[root].mode == "dynamic" else None
 
 
-def mjcf_site_sensors(path: str, sensors: Any) -> dict[str, dict[str, Any]]:
-    """Translate named MJCF sites into EnJade position link sensors."""
-    merged: dict[str, dict[str, Any]] = {
-        name: dict(value) for name, value in (sensors or {}).items()
-    }
-    for site in collect_mjcf_site_sensors(path):
-        if site.name not in merged:
-            merged[site.name] = {
-                "kind": "position",
-                "link": site.body,
-                "offset": list(site.offset),
-            }
-    return merged
-
-
-def _tetrahedral_model(sdk: Any, mesh: DeformableMesh) -> Any:
-    """Build one native EnJade Model.mesh from the portable tet declaration."""
-    vertices = np.asarray(mesh.vertices, dtype=np.float32)
-    elements = np.asarray(mesh.elements, dtype=np.int32)
-    corners = vertices[elements]
-    volumes = np.abs(np.linalg.det(corners[:, 1:] - corners[:, :1]) / 6.0)
-    masses = np.zeros(len(vertices), dtype=np.float32)
-    for element, volume in zip(elements, volumes, strict=True):
-        masses[element] += float(mesh.density * volume / 4.0)
-    if not np.isfinite(masses).all() or (masses <= 0).any():
-        raise ValueError(f"tetrahedral mesh {mesh.name!r} has invalid lumped vertex mass")
-    model = sdk.Model.mesh(
-        vertices,
-        tets=elements,
-        mass=masses,
-        solid=(float(mesh.youngs_modulus), float(mesh.poisson_ratio), 0.0),
-        planes=[(0.0, 0.0, 1.0, 0.0)],
-        name=mesh.name,
-    )
-    model._object_ranges = {mesh.name: (0, len(vertices))}
-    return model
-
-
-def _shell_model(sdk: Any, mesh: DeformableMesh) -> Any:
-    """Build a native EnJade shell model without an intermediate URDF."""
-    from enjade.model.materials import ShellMaterial
-
-    if mesh.thickness is None:
-        raise ValueError(f"shell mesh {mesh.name!r} declares no thickness")
-    material = ShellMaterial(
-        young=float(mesh.youngs_modulus),
-        poisson=float(mesh.poisson_ratio),
-        thickness=float(mesh.thickness),
-        density=float(mesh.density),
-    )
-    model = material.create_model(
-        np.asarray(mesh.vertices, dtype=np.float32),
-        np.asarray(mesh.elements, dtype=np.int32),
-        name=mesh.name,
-    )
-    model._object_ranges = {mesh.name: (0, len(mesh.vertices))}
-    return model
-
-
 def _resolve_mjcf_scene(
     sdk: Any,
     scene: SceneCfg,
@@ -201,7 +265,11 @@ def _resolve_mjcf_scene(
     quaternion: Any,
     cloth: Any,
     planes: Any,
-    workspace: str | PathLike[str] | None,
+    model: Any,
+    collision: dict[str, Any],
+    analytic_static_boxes: bool | None,
+    position_control: bool,
+    ignore_armature: bool,
 ) -> tuple[Any, str | None, int | None]:
     """Bridge a UniLab-style MJCF scene fragment onto the native EnJade SceneCfg."""
     if scene.fragment_files:
@@ -213,31 +281,61 @@ def _resolve_mjcf_scene(
         raise NotImplementedError("EnJade MJCF bridging supports fixed-base articulations only")
     from enjade.model.robot import load_mjcf
 
+    if cloth:
+        raise ValueError("Declare MJCF cloth in SceneCfg.deformable_meshes")
+    validate_mjcf_joints(model, ignore_armature=ignore_armature)
+    root = mjcf_root(model)
+    plane_rows, boxes = mjcf_environment(model, root)
+    for plane in (planes or {}).values():
+        plane_rows.append((*plane.normal, plane.offset))
     keyframes = None
     if scene.default_keyframe_name is not None:
-        keyframes = mjcf_keyframe_joint_positions(path, scene.default_keyframe_name)
-    robot_model = load_mjcf(
+        keyframes = mjcf_keyframe_joint_positions(model, scene.default_keyframe_name)
+    # A top-level joint's transform is loaded by the native parser. A fixed
+    # link without a parent joint instead needs the authored mount as base pose.
+    if not model.body_jntnum[root]:
+        if position is None:
+            position = model.body_pos[root]
+        if quaternion is None:
+            quaternion = model.body_quat[root]
+    robot = load_mjcf(
         path,
         fixed_base=True,
         position=(0, 0, 0) if position is None else position,
         quaternion=(1, 0, 0, 0) if quaternion is None else quaternion,
         joint_positions=keyframes,
-        analytic=True,
-        self_collision=False,
+        **collision,
     )
-    if len(scene.deformable_meshes) > 1:
-        raise NotImplementedError("EnJade native MJCF bridge currently accepts one deformable mesh")
+    mjcf_drives(model, robot, position_control=position_control)
+    original_count = len(robot.bodies)
+    if boxes:
+        use_analytic = collision.get("analytic", False)
+        if analytic_static_boxes is not None:
+            use_analytic = analytic_static_boxes
+        _attach_boxes(robot, boxes, use_analytic)
     if scene.deformable_meshes:
-        mesh = scene.deformable_meshes[0]
-        soft_model = _tetrahedral_model(sdk, mesh) if mesh.is_volume else _shell_model(sdk, mesh)
-        return robot_model.to_model(soft_model), path, None
-    return robot_model.to_model(), path, None
+        (mesh,) = scene.deformable_meshes
+        native_planes = {
+            f"plane_{i}": sdk.PlaneCfg(normal=tuple(row[:3]), offset=row[3])
+            for i, row in enumerate(plane_rows)
+        }
+        soft = sdk.SceneCfg(
+            name=mesh.name,
+            planes=native_planes,
+            **portable_meshes(sdk, scene.deformable_meshes, None),
+        ).to_model()
+    else:
+        soft = sdk.Model.mesh([], planes=plane_rows) if plane_rows else None
+    result = robot.to_model(soft)
+    if boxes and not robot.self_collision:
+        excluded = result.data.excluded_body_pairs
+        result.data.excluded_body_pairs = excluded[(excluded < original_count).all(axis=1)]
+    return result, path, None
 
 
-def mjcf_keyframe_joint_positions(path: str, keyframe: str) -> dict[str, float]:
+def mjcf_keyframe_joint_positions(model: Any, keyframe: str) -> dict[str, float]:
     import mujoco
 
-    model = mujoco.MjSpec.from_file(path).compile()
     key_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, keyframe)
     if key_id < 0:
         raise ValueError(f"MJCF scene has no keyframe {keyframe!r}")
@@ -260,14 +358,48 @@ def resolve_source(
     quaternion: Any,
     cloth: Any,
     planes: Any,
-    workspace: str | PathLike[str] | None = None,
+    *,
+    mjcf: Any = None,
+    analytic: bool | None = None,
+    analytic_static_boxes: bool | None = None,
+    affine_stiffness: float | None = None,
+    self_collision: bool | None = None,
+    position_control: bool = True,
+    ignore_armature: bool = False,
 ) -> tuple[Any, str | None, int | None]:
-    path: str | None
+    collision: dict[str, Any] = {}
+    if affine_stiffness is not None:
+        from unisim.scene.deformables import _positive
+
+        collision["stiffness"] = _positive(affine_stiffness, "enjade_affine_stiffness")
+    if analytic_static_boxes is not None and not (
+        isinstance(scene, SceneCfg) and Path(scene.model_file).suffix.lower() == ".xml"
+    ):
+        raise ValueError("Static box representation requires an MJCF scene")
+    if analytic is not None:
+        collision["analytic"] = analytic
+    if self_collision is not None:
+        collision["self_collision"] = self_collision
+    if collision and not (
+        isinstance(scene, SceneCfg) and Path(scene.model_file).suffix.lower() in {".xml", ".urdf"}
+    ):
+        raise ValueError("Set collision options on the native EnJade scene or model")
     if isinstance(scene, SceneCfg):
         path = str(Path(scene.model_file).resolve(strict=True))
         if Path(path).suffix.lower() == ".xml":
             return _resolve_mjcf_scene(
-                sdk, scene, fixed, position, quaternion, cloth, planes, workspace
+                sdk,
+                scene,
+                fixed,
+                position,
+                quaternion,
+                cloth,
+                planes,
+                mjcf if mjcf is not None else read_mjcf(path),
+                collision,
+                analytic_static_boxes,
+                position_control,
+                ignore_armature,
             )
         if Path(path).suffix.lower() == ".npz":
             if scene.deformable_meshes:
@@ -276,7 +408,7 @@ def resolve_source(
                     "SceneCfg.deformable_meshes would duplicate them"
                 )
             model, _, root = resolve_source(
-                sdk, sdk.Model.load(path), fixed, position, quaternion, cloth, planes, workspace
+                sdk, sdk.Model.load(path), fixed, position, quaternion, cloth, planes
             )
             return model, path, root
         if scene.entity_assets:
@@ -286,9 +418,13 @@ def resolve_source(
             fixed_base=True if fixed is None else fixed,
             position=(0, 0, 0) if position is None else position,
             quaternion=(1, 0, 0, 0) if quaternion is None else quaternion,
+            **collision,
         )
-        cloth = portable_cloth(sdk, scene.deformable_meshes, cloth)
-        source = sdk.SceneCfg(robot=robot, cloth=dict(cloth or {}), planes=dict(planes or {}))
+        source = sdk.SceneCfg(
+            robot=robot,
+            planes=dict(planes or {}),
+            **portable_meshes(sdk, scene.deformable_meshes, cloth),
+        )
         return source, path, None if robot.fixed_base else 0
     if not isinstance(scene, (sdk.SceneCfg, sdk.Model)):
         raise TypeError("Expected unisim.SceneCfg, enjade.SceneCfg or enjade.Model")
@@ -296,11 +432,12 @@ def resolve_source(
         raise ValueError("Set base pose, cloth and planes on the native EnJade scene or model")
     if isinstance(scene, sdk.Model):
         root = model_root(scene)
-        return scene, None, root
-    if scene.robot is None:
-        raise ValueError("UniSim requires an articulated robot in enjade.SceneCfg")
-    native_path = str(Path(scene.robot.path).resolve(strict=True))
-    root = None if scene.robot.fixed_base else 0
+        native_path = None
+    else:
+        if scene.robot is None:
+            raise ValueError("UniSim requires an articulated robot in enjade.SceneCfg")
+        native_path = str(Path(scene.robot.path).resolve(strict=True))
+        root = None if scene.robot.fixed_base else 0
     if fixed is not None and fixed != (root is None):
         raise ValueError("enjade_fixed_base conflicts with the native EnJade scene or model")
     return scene, native_path, root

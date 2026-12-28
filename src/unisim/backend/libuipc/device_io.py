@@ -90,10 +90,6 @@ class DeviceIO:
             name: torch.tensor(mesh.vertices.copy(), dtype=torch.float64, device=self.device)
             for name, mesh in self.fem.meshes.items()
         }
-        self.fem_indices = {
-            name: torch.as_tensor(indices, device=self.device)
-            for name, indices in self.fem.indices.items()
-        }
 
     def _buffer(self, tensor: Any) -> Any:
         from uipc.backend import BufferView
@@ -163,7 +159,7 @@ class DeviceIO:
 
     def force(self, name: str, forces: Any) -> None:
         assert self.nodal_force is not None
-        self.force_values[self.fem_indices[name]] = forces.to(self.torch.float64)
+        self.force_values[self.fem.tensor_indices[name]] = forces.to(self.torch.float64)
         native = self.force_values.index_select(0, self.force_indices).contiguous()
         self._sync()
         self.nodal_force.set_forces(self._buffer(native))

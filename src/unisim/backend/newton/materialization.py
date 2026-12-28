@@ -93,9 +93,7 @@ class NewtonModelMetadata:
     @property
     def ball_joint_addresses(self) -> tuple[tuple[int, int], ...]:
         """Return one ``(qpos address, qvel address)`` pair per authored ball joint."""
-        return tuple(
-            zip(self.ball_joint_qpos_adrs, self.ball_joint_qvel_adrs, strict=True)
-        )
+        return tuple(zip(self.ball_joint_qpos_adrs, self.ball_joint_qvel_adrs, strict=True))
 
 
 @dataclass(frozen=True, slots=True)
@@ -422,7 +420,7 @@ def _scan_contact_sensor(mujoco: Any, model: Any, sensor_id: int, name: str) -> 
             )
         if dataspec != _CONTACT_DATASPEC_AGGREGATE or int(model.sensor_dim[sensor_id]) != 7:
             raise NotImplementedError(
-                f'newton body-pair contact sensor {name!r} requires '
+                f"newton body-pair contact sensor {name!r} requires "
                 'data="found force pos" with compiled dimension 7'
             )
         body1_id = int(model.sensor_objid[sensor_id])
@@ -431,11 +429,15 @@ def _scan_contact_sensor(mujoco: Any, model: Any, sensor_id: int, name: str) -> 
             raise NotImplementedError(
                 f"newton body-pair contact sensor {name!r} requires two distinct bodies"
             )
-        body1_name = "world" if body1_id == 0 else mujoco.mj_id2name(
-            model, mujoco.mjtObj.mjOBJ_BODY, body1_id
+        body1_name = (
+            "world"
+            if body1_id == 0
+            else mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, body1_id)
         )
-        body2_name = "world" if body2_id == 0 else mujoco.mj_id2name(
-            model, mujoco.mjtObj.mjOBJ_BODY, body2_id
+        body2_name = (
+            "world"
+            if body2_id == 0
+            else mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, body2_id)
         )
         if not body1_name or not body2_name:
             raise NotImplementedError(

@@ -1,5 +1,6 @@
 """EnJade contract, CUDA transfer and native parity tests."""
 
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,16 +9,19 @@ import pytest
 
 from unisim import (
     CapabilityCondition,
+    DeformableMesh,
     SemanticRequirements,
     SupportLevel,
     create_backend,
     get_adapter_capabilities,
 )
-from unisim.backend.enjade import EnJadeDependencyError, dependencies
+from unisim.backend.enjade import EnJadeBackend, EnJadeDependencyError, dependencies
 from unisim.backend.enjade.tensor_io import TensorIO
 from unisim.conformance import assert_backend_conformance
+from unisim.dr.types import ModelSourceDescriptor
 from unisim.errors import BackendCapability, BackendError
 from unisim.scene import SceneCfg
+from unisim.scene.entities import SceneEntitySpec
 
 
 def test_inventory():
@@ -35,8 +39,54 @@ def test_inventory():
         report.get("root.free", configuration={"enjade_fixed_base": "false"}).support
         is SupportLevel.EXACT
     )
-    for feature in ("asset.mjcf", "entity.multiple"):
-        assert report.get(feature).support is SupportLevel.UNSUPPORTED
+    assert report.get("asset.mjcf").support is SupportLevel.EXACT
+    assert report.get("entity.multiple").support is SupportLevel.UNKNOWN
+    config = {
+        "entity.asset_format": "mjcf",
+        "entity.variant": "none",
+        "entity.topology": "mounted_articulation",
+    }
+    assert report.get("entity.multiple", configuration=config).support is SupportLevel.EXACT
+
+
+@pytest.mark.parametrize("requested", [False, True])
+def test_composed_self_collision_reaches_source_loader(tmp_path, monkeypatch, requested):
+    pytest.importorskip("mujoco")
+    path = tmp_path / "arm.xml"
+    path.write_text(
+        '<mujoco><worldbody><body name="base"><geom size=".01"/>'
+        '<body name="link" pos="0 0 .1"><joint name="hinge"/><geom size=".01"/>'
+        "</body></body></worldbody><actuator>"
+        '<position name="drive" joint="hinge" kp="20"/></actuator></mujoco>'
+    )
+    arm = SceneEntitySpec(
+        "arm", ModelSourceDescriptor(str(path)), root_mode="fixed", self_collision=requested
+    )
+    scene = SceneCfg(entity_assets=(arm,))
+    if requested:
+        with pytest.raises(ValueError, match="enjade_self_collision conflicts"):
+            EnJadeBackend(scene, enjade_self_collision=False)
+
+    # Compile the actual MJCF, stopping at the SDK boundary without a GPU.
+    torch = SimpleNamespace(
+        cuda=SimpleNamespace(device=nullcontext), inference_mode=nullcontext, no_grad=nullcontext
+    )
+    monkeypatch.setattr(dependencies, "load_runtime", lambda **kwargs: (None, torch))
+    monkeypatch.setattr("unisim.backend.enjade.backend.simulation_config", lambda *args: None)
+
+    def inspect_source(*args, **kwargs):
+        assert kwargs["mjcf"].njnt == 1
+        assert kwargs["self_collision"] is (True if requested else None)
+        raise EnJadeDependencyError("reached native loader")
+
+    monkeypatch.setattr("unisim.backend.enjade.backend.resolve_source", inspect_source)
+    backend = object.__new__(EnJadeBackend)
+    try:
+        with pytest.raises(EnJadeDependencyError, match="reached native loader"):
+            backend.__init__(scene)
+    finally:
+        if backend._composed_scene is not None:
+            backend._composed_scene.close()
 
 
 def test_missing_sdk(monkeypatch):
@@ -154,6 +204,20 @@ def test_native_rollout_and_reset(arm, cuda, mode, joint_io):
     backend.reset_default()
     assert (BackendCapability.STATE_WRITE in backend.capability_flags) is joint_io
     assert backend.get_tensor_capabilities().selected_reset is joint_io
+    assert backend.get_tensor_capabilities().stepping
+    capabilities = backend.get_capabilities()
+    for feature in (
+        "deformable.reset.packed",
+        "tensor.tracked_body_views",
+        "tensor.sensor_views",
+        "tensor.selected_reset",
+        "tensor.selected_reset_publication",
+        "tensor.reset_randomization",
+        "tensor.device_reset_randomization",
+    ):
+        assert capabilities.get(feature).support is (
+            SupportLevel.EXACT if joint_io else SupportLevel.UNSUPPORTED
+        )
     assert backend.get_actuator_names() == ("shoulder",)
     state = backend.get_state_views()
     report = {item.field: item.effective for item in backend.get_import_report().fields}
@@ -318,7 +382,8 @@ def test_named_joint_layout_and_packed_reset(floating, cuda):
     transaction.commit_mask(mask)
     t.testing.assert_close(state["qpos"][:, 7], t.tensor([0.0, 0.03], device="cuda"))
     t.testing.assert_close(state["qvel"][:, 6], t.tensor([0.0, -0.1], device="cuda"))
-    np.testing.assert_allclose(b.get_reset_term_default("kp"), [[20.0], [25.0]])
+    np.testing.assert_allclose(b.get_reset_term_default("kp"), [20.0])
+    np.testing.assert_allclose(b._art.current["kp"].cpu().numpy(), [[20.0], [25.0]])
 
 
 def test_native_model_file_link_sensors_and_plane_contact(arm, cuda, tmp_path):
@@ -423,7 +488,8 @@ def test_masked_randomization_and_reset_isolation(floating, cuda):
         kd_mask=t.tensor([False], device="cuda"),
     )
     b.set_state_tensor_mask(mask, q, v, payload, full_refresh=True)
-    np.testing.assert_allclose(b.get_reset_term_default("kp"), [[5.0], [20.0]])
+    np.testing.assert_allclose(b.get_reset_term_default("kp"), [20.0])
+    np.testing.assert_allclose(b._art.current["kp"].cpu().numpy(), [[5.0], [20.0]])
     np.testing.assert_allclose(b.get_reset_term_default("kd"), [1.0])
     np.testing.assert_allclose(b.get_body_mass(), [[2.0, 0.3], [1.0, 0.2]])
     np.testing.assert_allclose(
@@ -496,6 +562,37 @@ def test_invalid_reset_fails_before_mutation(floating, cuda):
     assert t.equal(initial, state["qpos"])
 
 
+def test_urdf_mixed_fem_density_and_selected_reset(arm, cuda):
+    pytest.importorskip("enjade")
+    solid = DeformableMesh(
+        "solid",
+        np.array([[0, 0, 0.2], [0.06, 0, 0.2], [0, 0.06, 0.2], [0, 0, 0.26]]),
+        np.array([[0, 1, 2, 3]]),
+        density=500.0,
+    )
+    sheet = DeformableMesh(
+        "sheet",
+        np.array([[0.3, 0, 0.2], [0.4, 0, 0.2], [0.3, 0.1, 0.2]]),
+        np.array([[0, 1, 2]]),
+        thickness=0.001,
+    )
+    scene = SceneCfg(model_file=arm, deformable_meshes=(sheet, solid))
+    with create_backend("enjade", scene, num_envs=2, sim_dt=0.005) as backend:
+        assert backend.get_deformable_names() == ("sheet", "solid")
+        assert backend.get_capabilities().get("deformable.volume").support is SupportLevel.EXACT
+        model = backend.model
+        mass = model.data.particle_mass.numpy()[model.vertex_slice("solid")]
+        np.testing.assert_allclose(mass, 500 * 0.06**3 / 24, rtol=1e-6)
+        nodes = backend.get_deformable_views("solid")["positions"]
+        initial = nodes.clone()
+        backend.step_tensor(cuda.zeros((2, 1), device="cuda"), 4)
+        assert (nodes[:, :, 2] < initial[:, :, 2]).all()
+        before = nodes.clone()
+        backend.reset_default([0])
+        cuda.testing.assert_close(nodes[0], initial[0])
+        cuda.testing.assert_close(nodes[1], before[1])
+
+
 def test_cloth_contact_and_revolute_fk(arm, cuda):
     sdk = pytest.importorskip("enjade")
     t = cuda
@@ -506,6 +603,7 @@ def test_cloth_contact_and_revolute_fk(arm, cuda):
         enjade_cloth={"sheet": sdk.ClothCfg(position=(0.1, 0, 0.89))},
         enjade_sensors={
             "sheet_state": {"kind": "deformable", "object": "sheet"},
+            "sheet_copy": {"kind": "deformable", "object": "sheet"},
             "edge": {"kind": "vertex_position", "object": "sheet", "vertex": 2},
         },
         enjade_kp=500.0,
@@ -515,7 +613,10 @@ def test_cloth_contact_and_revolute_fk(arm, cuda):
         view = b.get_contact_wrench_views()
         cloth = b.get_deformable_views("sheet")["positions"]
         sheet = b.get_sensor_view("sheet_state")
+        assert b.get_sensor_view("sheet_copy") is sheet
+        assert b.get_sensor_view("deformable:sheet") is sheet
         edge = b.get_sensor_view("edge")
+        assert b.get_sensor_view("vertex:sheet:2").data_ptr() == edge.data_ptr()
         assert edge.data_ptr() == cloth[:, 2].data_ptr()
         initial = cloth.clone()
         assert not view.count.any()
@@ -689,6 +790,7 @@ def test_bound_trajectory_owns_commands(arm, cuda):
         enjade_record_frames=2,
     )
     try:
+        assert not b.get_tensor_capabilities().stepping
         with pytest.raises(BackendError, match="controller"):
             b.step_tensor(cuda.zeros(2, 1, device="cuda"))
         with pytest.raises(BackendError, match="controller"):

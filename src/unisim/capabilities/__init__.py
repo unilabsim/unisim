@@ -19,7 +19,6 @@ from .declarations import (
     get_unsupported_interval_terms,
     get_unsupported_reset_terms,
 )
-from .deformables import get_deformable_capabilities
 from .inspection import (
     REPORT_FIELDS,
     ConfigurationField,
@@ -52,7 +51,6 @@ __all__ = [
     "SupportLevel",
     "backend_capabilities",
     "compare_configuration",
-    "get_deformable_capabilities",
     "get_unsupported_interval_terms",
     "get_unsupported_reset_terms",
     "mujoco_actuator_configuration",

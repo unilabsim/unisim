@@ -7,6 +7,7 @@ from typing import Any
 
 import numpy as np
 
+from unisim.backend.deformable import DerivedDeformableSensors
 from unisim.utils import math as rotation
 
 
@@ -15,7 +16,7 @@ class Sensors:
 
     def __init__(self, art: Any, specs: Mapping[str, Mapping[str, Any]]) -> None:
         self.views: dict[str, Any] = {}
-        self._deformables: list[tuple[Any, Any, Any]] = []
+        self.nodal = DerivedDeformableSensors(art.io.cloth, art.device)
         self._links: list[tuple[str, int, Any, float | None, Any]] = []
         slots: list[tuple[int, int]] = []
         names: list[str] = []
@@ -28,21 +29,23 @@ class Sensors:
                     "'track_', 'deformable:' and 'vertex:' prefixes are reserved"
                 )
             kind = spec["kind"]
-            if kind == "vertex_position":
-                if set(spec) != {"kind", "object", "vertex"} or spec["object"] not in art.io.cloth:
-                    raise ValueError(f"{name} requires a named object and a vertex")
-                vertices = art.io.cloth[spec["object"]]["positions"]
-                vertex = spec["vertex"]
-                if type(vertex) is not int or not 0 <= vertex < vertices.shape[1]:
-                    raise ValueError(f"{name} vertex index is out of range")
-                self.views[name] = vertices[:, vertex]
-                continue
-            if kind == "deformable":
-                if set(spec) != {"kind", "object"} or spec["object"] not in art.io.cloth:
+            if kind in {"vertex_position", "deformable"}:
+                keys = {"kind", "object"}
+                if kind == "vertex_position":
+                    keys.add("vertex")
+                if set(spec) != keys or spec["object"] not in art.io.cloth:
                     raise ValueError(f"{name} requires a named cloth or solid")
-                data = art.io.cloth[spec["object"]]
-                out = self.views[name] = art.empty(art.n, 12)
-                self._deformables.append((data["positions"], data["velocities"], out))
+                mesh = spec["object"]
+                key = f"deformable:{mesh}"
+                if kind == "vertex_position":
+                    vertex = spec["vertex"]
+                    if type(vertex) is not int:
+                        raise ValueError(f"{name} vertex index is out of range")
+                    key = f"vertex:{mesh}:{vertex}"
+                view = self.nodal.resolve(key)
+                if view is None:
+                    raise ValueError(f"{name} vertex index is out of range")
+                self.views[name] = view
                 continue
             link = spec["link"]
             index = art.links.index(link)
@@ -104,11 +107,7 @@ class Sensors:
 
     def publish(self, art: Any) -> None:
         """Record once alongside the existing maximal-coordinate body readout."""
-        for positions, velocities, out in self._deformables:
-            out[:, :3].copy_(positions.mean(dim=1))
-            out[:, 3:6].copy_(velocities.mean(dim=1))
-            out[:, 6:9].copy_(positions.amin(dim=1))
-            out[:, 9:].copy_(positions.amax(dim=1))
+        self.nodal.refresh()
         for kind, i, offset, cutoff, out in self._links:
             q = art.quat[:, i]
             if kind == "gyro":

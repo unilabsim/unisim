@@ -4,12 +4,14 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from os import PathLike
-from typing import Any, Literal, TypeAlias, cast
+from typing import Any, Literal, Self, TypeAlias
 
 import numpy as np
 
 from unisim.backend.body_pose import BodyPoseRows, TrackedBodyPoseSource
 from unisim.backend.deformable import (
+    DEFORMABLE_SENSOR_PREFIX,
+    DEFORMABLE_SENSOR_WIDTH,
     DerivedDeformableSensors,
     derived_deformable_sensor_names,
     parse_derived_deformable_sensor,
@@ -44,6 +46,7 @@ from unisim.perception.ray_query import (
     RayGeometryState,
     RaySceneDescription,
 )
+from unisim.scene.deformables import DeformableMesh
 from unisim.scene.entities import SceneResetRequest
 from unisim.scene.layout import CompiledSceneLayout
 from unisim.utils.tensor_profile import require_device_declarations, tensor_device_parts
@@ -365,6 +368,8 @@ class TensorLifecycleCapabilities:
     # cold-bound static tensor handles stay authoritative inside compiled or
     # CUDA-graphed loops without per-step ``get_*_view()`` calls.
     explicit_view_publication: bool = False
+    # A packed default-state commit restores the entire mapped scene for selected rows.
+    packed_scene_reset: bool = False
 
     def __post_init__(self) -> None:
         if self.execution is TensorExecution.UNSUPPORTED:
@@ -385,6 +390,7 @@ class TensorLifecycleCapabilities:
                     self.device_reset_randomization,
                     self.packed_reset,
                     self.packed_reset_mocap,
+                    self.packed_scene_reset,
                     self.fixed_variants,
                     self.host_pre_step_control,
                     self.packed_host_bridge,
@@ -510,6 +516,8 @@ class TensorLifecycleCapabilities:
             )
         if self.mask_selected_reset_full_refresh and not self.mask_selected_reset:
             raise ValueError("mask-selected full refresh requires mask-selected reset")
+        if self.packed_scene_reset and not (self.packed_reset and self.mask_selected_reset):
+            raise ValueError("packed scene reset requires packed and mask-selected reset")
         if self.packed_reset_mocap and not self.packed_reset:
             raise ValueError("packed reset mocap requires packed reset")
         if self.packed_reset and not self.device_reset_randomization:
@@ -695,6 +703,23 @@ class SensorDescriptor:
         if self.category not in _SENSOR_CATEGORIES:
             raise ValueError(f"unsupported SensorDescriptor category {self.category!r}")
         object.__setattr__(self, "width", int(self.width))
+
+
+# Public sensor prefixes and their corresponding TrackedBodyStateViews fields.
+TRACKED_BODY_SENSOR_FIELDS = {
+    "track_pos_w_": "pos_w",
+    "track_quat_w_": "quat_w",
+    "track_linvel_w_": "lin_vel_w",
+    "track_angvel_w_": "ang_vel_w",
+}
+
+
+def parse_tracked_body_sensor(name: str) -> tuple[str | None, str]:
+    """Keep entity-qualified body names intact for adapter-local resolution."""
+    for prefix, field_name in TRACKED_BODY_SENSOR_FIELDS.items():
+        if name.startswith(prefix):
+            return field_name, name[len(prefix) :]
+    return None, name
 
 
 @dataclass(frozen=True)
@@ -1351,12 +1376,8 @@ def _aggregate_body_pair_contact_records(
     tangent = active_records[:, 10:13]
     normal_length = np.linalg.norm(normal, axis=-1)
     tangent_length = np.linalg.norm(tangent, axis=-1)
-    if np.any(np.abs(normal_length - 1.0) > 1e-3) or np.any(
-        np.abs(tangent_length - 1.0) > 1e-3
-    ):
-        raise RuntimeError(
-            f"native contact sensor {sensor_name!r} returned invalid contact axes"
-        )
+    if np.any(np.abs(normal_length - 1.0) > 1e-3) or np.any(np.abs(tangent_length - 1.0) > 1e-3):
+        raise RuntimeError(f"native contact sensor {sensor_name!r} returned invalid contact axes")
 
     force_local = active_records[:, 0:3]
     distance = active_records[:, 3:4]
@@ -1379,6 +1400,28 @@ def _aggregate_body_pair_contact_records(
     position_w = position_w.astype(np.float32)
     force_w = force_w.astype(np.float32)
     return active, counts, position_w, force_w
+
+
+def _merge_sensor_readers(
+    widths: Mapping[str, int],
+    host_names: tuple[str, ...],
+    host: SensorReadFn,
+    tensor: SensorReadFn,
+) -> SensorReadFn:
+    """Compile column slices once, preserving the requested interleaving."""
+    offsets = [0, 0]
+    columns = []
+    for name, width in widths.items():
+        source = 0 if name in host_names else 1
+        start = offsets[source]
+        offsets[source] += width
+        columns.append((source, slice(start, start + width)))
+
+    def read() -> np.ndarray:
+        batches = host(), tensor()
+        return np.concatenate([batches[i][:, span] for i, span in columns], axis=1)
+
+    return read
 
 
 @dataclass(frozen=True)
@@ -1613,6 +1656,11 @@ def log_playback_plan(plan: PlayRenderPlan, *, prefix: str = "") -> None:
 class SimBackend(abc.ABC):
     """Unified simulation backend contract."""
 
+    @property
+    def publishes_simulation_errors(self) -> bool:
+        """Whether a physics step can publish per-row recoverable failures."""
+        return False
+
     _pre_step_control_fn: PreStepControlFn | None = None
     _pre_step_control_active: bool = False
     _scene_cleanup_handle: Any | None
@@ -1625,16 +1673,13 @@ class SimBackend(abc.ABC):
 
     def get_deformable_names(self) -> tuple[str, ...]:
         """Named simulation meshes in declaration order."""
-        return ()
+        return tuple(mesh.name for mesh in self._deformable_meshes)
 
     def get_tensor_transfer_stats(self) -> Mapping[str, int]:
         """Return measured transfer counters for adapters that expose them."""
         raise NotImplementedError(f"{self.backend_type} does not expose tensor transfer counters")
 
-    def get_deformable_capabilities(self) -> CapabilityReport:
-        """Declare the coupled mesh lifecycle of this simulation instance."""
-        return CapabilityReport(CapabilityScope(self.backend_type, "coupled"))
-
+    _deformable_meshes: tuple[DeformableMesh, ...] = ()
     _derived_deformable_sensors: DerivedDeformableSensors | None = None
 
     def _derived_deformable_sensor(self, name: str) -> Any | None:
@@ -1644,45 +1689,53 @@ class SimBackend(abc.ABC):
         deformable sensor namespace through this helper, so downstream named-sensor
         consumers see the same 12-value summary and per-node positions on every
         coupled adapter. The outputs are built lazily from the first mesh view and
-        refreshed on demand; adapters with a CUDA-graph publish refresh them in
-        their own step boundary instead. Returns ``None`` when the name is not a
+        republished after each state change. Returns ``None`` when the name is not a
         derived deformable sensor or this backend has no deformables.
         """
         parsed = parse_derived_deformable_sensor(name)
-        if parsed is None:
+        if parsed is None or type(self).get_deformable_views is SimBackend.get_deformable_views:
             return None
         if self._derived_deformable_sensors is None:
             meshes = self.get_deformable_names()
             if not meshes:
                 return None
-            first = self.get_deformable_views(meshes[0])
-            positions = first["positions"]
+            views = {mesh: self.get_deformable_views(mesh) for mesh in meshes}
             self._derived_deformable_sensors = DerivedDeformableSensors(
-                {mesh: self.get_deformable_views(mesh) for mesh in meshes},
-                device=positions.device,
+                views, device=views[meshes[0]]["positions"].device
             )
-        sensor = self._derived_deformable_sensors.resolve(name)
-        return sensor
+        return self._derived_deformable_sensors.resolve(name)
 
-    def _mark_derived_deformable_sensors_stale(self) -> None:
-        """Call after a step or state commit so derived summaries republish on read."""
+    def _publish_deformable_sensors(self) -> None:
+        """Publish to already bound consumers after a step or state commit."""
         if self._derived_deformable_sensors is not None:
-            self._derived_deformable_sensors.mark_stale()
+            self._derived_deformable_sensors.refresh()
 
     def _derived_deformable_sensor_names(self) -> tuple[str, ...]:
         """Derived sensor names for ``get_sensor_names`` when deformables are bound."""
+        if type(self).get_deformable_views is SimBackend.get_deformable_views:
+            return ()
         if self._derived_deformable_sensors is not None:
             return self._derived_deformable_sensors.names
         meshes = self.get_deformable_names()
         if not meshes:
             return ()
-        return derived_deformable_sensor_names(
-            meshes, {mesh: self.get_deformable_views(mesh)["positions"].shape[1] for mesh in meshes}
-        )
+        # Declared meshes are available before native state is materialized.
+        counts = {mesh.name: len(mesh.vertices) for mesh in self._deformable_meshes}
+        for name in meshes:
+            if name not in counts:
+                counts[name] = self.get_deformable_views(name)["positions"].shape[1]
+        return derived_deformable_sensor_names(meshes, counts)
 
-    def get_deformable_views(
-        self, name: str, device: Any | None = None
-    ) -> Mapping[str, Any]:
+    def get_deformable_rest_positions(self, name: str) -> np.ndarray:
+        """Return immutable authored coordinates without reading native state."""
+        if not self._deformable_meshes:
+            raise NotImplementedError(f"{self.backend_type} has no declared rest coordinates")
+        for mesh in self._deformable_meshes:
+            if mesh.name == name:
+                return mesh.vertices
+        raise KeyError(name)
+
+    def get_deformable_views(self, name: str, device: Any | None = None) -> Mapping[str, Any]:
         """Return live device-resident positions and velocities for a named mesh.
 
         Both are logically read-only float32 Torch tensors of shape (N, V, 3)
@@ -1717,7 +1770,7 @@ class SimBackend(abc.ABC):
         Whole-scene rigid reset transactions restore these same rows together
         with rigid state. This separate operation leaves rigid state untouched.
         """
-        raise NotImplementedError(f"{self.backend_type} does not support tensor deformable reset")
+        raise NotImplementedError(f"{self.backend_type} has no independent nodal reset")
 
     def get_ray_scene_description(
         self, body_names: Sequence[str] | None = None
@@ -2220,8 +2273,7 @@ class SimBackend(abc.ABC):
         if isinstance(body_pairs, (str, bytes)) or not isinstance(body_pairs, Sequence):
             raise TypeError("body_pairs must be a sequence of ordered body-name pairs")
         if any(
-            isinstance(pair, (str, bytes)) or not isinstance(pair, Sequence)
-            for pair in body_pairs
+            isinstance(pair, (str, bytes)) or not isinstance(pair, Sequence) for pair in body_pairs
         ):
             raise TypeError("body_pairs must contain ordered two-name sequences")
         normalized = tuple(tuple(pair) for pair in body_pairs)
@@ -2728,6 +2780,22 @@ class SimBackend(abc.ABC):
         backend-native indexing used by ``get_body_ids``.
         """
         raise NotImplementedError(f"{self.__class__.__name__} does not expose motion body ids")
+
+    def close(self) -> None:
+        """Release adapter resources. Repeated calls are safe."""
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self._release_resources()
+
+    def _release_resources(self) -> None:
+        """Release native resources before removing materialized scene files."""
+        try:
+            self.close()
+        finally:
+            self.cleanup_scene_assets()
 
     def cleanup_scene_assets(self) -> None:
         """Release cold-path scene artifacts owned by the backend."""
@@ -3350,14 +3418,6 @@ class SimBackend(abc.ABC):
 
     def get_sensor_names(self) -> tuple[str, ...]:
         """Return the complete public named-sensor namespace."""
-        # Duck-typed callers may not inherit this class, so probe the helper
-        # rather than assume it; the fail-closed default stays for rigid backends.
-        derived: tuple[str, ...] = ()
-        helper = getattr(self, "_derived_deformable_sensor_names", None)
-        if callable(helper):
-            derived = tuple(str(name) for name in cast("Callable[[], tuple[str, ...]]", helper)())
-        if derived:
-            return derived
         raise NotImplementedError(
             f"Backend '{self.backend_type}' does not expose its named sensor namespace"
         )
@@ -3370,11 +3430,24 @@ class SimBackend(abc.ABC):
         """Return one sensor's public shape without requiring a data copy."""
         return tuple(self.get_sensor_view(name).shape)
 
+    def _derived_sensor_descriptors(self) -> dict[str, SensorDescriptor]:
+        return {
+            name: SensorDescriptor(
+                name=name,
+                width=DEFORMABLE_SENSOR_WIDTH if name.startswith(DEFORMABLE_SENSOR_PREFIX) else 3,
+            )
+            for name in self._derived_deformable_sensor_names()
+        }
+
     def get_sensor_inventory(self) -> tuple[SensorDescriptor, ...]:
         """Return the complete public named-sensor inventory, widths, and categories."""
         names = self.get_sensor_names()
         descriptors: list[SensorDescriptor] = []
+        derived = self._derived_sensor_descriptors()
         for name in names:
+            if name in derived:
+                descriptors.append(derived[name])
+                continue
             try:
                 shape = self._get_sensor_shape(name)
             except (KeyError, NotImplementedError, TypeError, ValueError) as exc:
@@ -3428,37 +3501,61 @@ class SimBackend(abc.ABC):
                 f"Backend '{self.backend_type}' sensor view names must be unique: {sensor_names}"
             )
 
+        # Resolve each source once on the cold path. Native readers can decline
+        # individual tensor-only names without changing the other columns.
+        host_columns: list[str] = []
+        tensor_columns: list[str] = []
         dimensions: list[int] = []
         for name in sensor_names:
-            single_reader = self._bind_sensor_data_reader((name,))
             try:
-                batch = np.asarray(single_reader())
+                parsed = parse_derived_deformable_sensor(name)
+                derived = parsed is not None and parsed[1] in self.get_deformable_names()
+                single_reader = None if derived else self._bind_sensor_data_reader((name,))
+                if single_reader is None:
+                    tensor_columns.append(name)
+                    shape = tuple(self.get_sensor_view(name).shape)
+                else:
+                    host_columns.append(name)
+                    shape = np.asarray(single_reader()).shape
             except (KeyError, NotImplementedError, TypeError, ValueError) as exc:
                 raise type(exc)(
                     f"Backend '{self.backend_type}' cannot bind sensor '{name}': {exc}"
                 ) from exc
-            width = 1 if batch.ndim < 2 else int(np.prod(batch.shape[1:], dtype=np.int64))
-            if batch.ndim < 2 or batch.shape[0] != self.num_envs or width <= 0:
+            width = math.prod(shape[1:])
+            if len(shape) < 2 or shape[0] != self.num_envs or width <= 0:
                 raise ValueError(
                     f"Backend '{self.backend_type}' sensor '{name}' returned shape "
-                    f"{batch.shape}; expected ({self.num_envs}, width>0)"
+                    f"{shape}; expected ({self.num_envs}, width>0)"
                 )
             dimensions.append(width)
 
-        reader = self._bind_sensor_data_reader(sensor_names)
-        try:
-            batch = np.asarray(reader())
-        except (KeyError, NotImplementedError, TypeError, ValueError) as exc:
-            raise type(exc)(
-                f"Backend '{self.backend_type}' cannot bind sensors {sensor_names}: {exc}"
-            ) from exc
-        expected_width = sum(dimensions)
-        if batch.shape != (self.num_envs, expected_width):
-            raise ValueError(
-                f"Backend '{self.backend_type}' sensor view {sensor_names} returned shape "
-                f"{batch.shape}; expected ({self.num_envs}, {expected_width})"
-            )
+        host_names = tuple(host_columns)
+        host = self._bind_sensor_data_reader(host_names) if host_names else None
+        if host_names and host is None:
+            raise RuntimeError(f"{self.backend_type} declined a batch of bound host sensors")
+        tensor_names = tuple(tensor_columns)
+        widths = dict(zip(sensor_names, dimensions, strict=True))
+        if host is not None:
+            try:
+                batch = np.asarray(host())
+            except (KeyError, NotImplementedError, TypeError, ValueError) as exc:
+                raise type(exc)(
+                    f"Backend '{self.backend_type}' cannot bind sensors {sensor_names}: {exc}"
+                ) from exc
+            expected_width = sum(widths[name] for name in host_names)
+            if batch.shape != (self.num_envs, expected_width):
+                raise ValueError(
+                    f"Backend '{self.backend_type}' sensor view {sensor_names} returned shape "
+                    f"{batch.shape}; expected ({self.num_envs}, {expected_width})"
+                )
 
+        if tensor_names:
+            reader = self._bind_tensor_sensor_data_reader(tensor_names)
+            if host is not None:
+                reader = _merge_sensor_readers(widths, host_names, host, reader)
+        else:
+            assert host is not None
+            reader = host
         return SensorView(
             backend_type=self.backend_type,
             names=sensor_names,
@@ -3467,7 +3564,21 @@ class SimBackend(abc.ABC):
             _reader=reader,
         )
 
-    def _bind_sensor_data_reader(self, names: tuple[str, ...]) -> SensorReadFn:
-        """Create a backend-owned tensor reader for a materialized view."""
-        views = [self.get_sensor_view(name) for name in names]
-        return lambda: tuple(views) if len(views) > 1 else views[0]
+    def _bind_tensor_sensor_data_reader(self, names: tuple[str, ...]) -> SensorReadFn:
+        def read() -> np.ndarray:
+            import torch
+
+            # IPC fences and snapshot sources require a fresh acquisition.
+            values = [self.get_sensor_view(name).reshape(self.num_envs, -1) for name in names]
+            packed = values[0] if len(values) == 1 else torch.cat(values, dim=1)
+            return self._sensor_batch_to_host(packed)
+
+        return read
+
+    def _sensor_batch_to_host(self, packed: Any) -> np.ndarray:
+        """Transfer the explicit host read once. Metered adapters count it here."""
+        return packed.detach().cpu().numpy()
+
+    def _bind_sensor_data_reader(self, names: tuple[str, ...]) -> SensorReadFn | None:
+        """Bind a native host batch, or use the standard tensor reader."""
+        return None

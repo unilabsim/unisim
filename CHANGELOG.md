@@ -2,22 +2,28 @@
 
 ## Unreleased
 
+- FEM meshes extend the existing scene source and use the adapter’s tensor lifecycle. Scenes without a model or entity assets and SuperDex FEM are unsupported.
+
+- Discover FEM support through `get_adapter_capabilities(name, profile=...)` and `deformable.scene`. Adapter manifest entries contain only the name, extra and status.
+
+- Portable meshes require native density handling. MuJoCo and MJWarp reject FEM declarations. EnJade accepts portable shells and retains native models with authored masses. The tensor lifecycle now reports `packed_scene_reset` for full mapped defaults.
+
+- Coupled FEM scenes now select the same `coupled` profile for strict construction, capability queries and import reports. This profile includes the adapter's standard tensor declarations.
+
+- Isaac Sim keeps the version 4 rigid CUDA IPC layout. Coupled scenes append nodal slots in version 5.
+
+- Mixed sensor reads preserve native host slots and batch tensor fields in one transfer. Tracked-body sensors preserve entity-qualified names. Vertex indices use canonical decimal notation. Added compiled site lookup and per-row simulation error reports.
+
 - Validated the existing Newton FEM adapter with the pinned local runtime (`newton==1.5.1`, `warp-lang==1.17.0`, `mujoco==3.11.0`, `mujoco-warp==3.11.0`): coupled deformable state/force/reset tests pass. Added mapped-scene tracked/site sensor aliases and derived-sensor binding for UniLab task consumers. The libuipc adapter now accepts device-resident derived and framepos site sensors through its cold-path host reader and projects site offsets as tensors.
-- Added MuJoCo 4.2 flex injection for portable `SceneCfg.deformable_meshes` on both the CPU `mujoco` host bridge and MJWarp device-resident path. Flex vertex positions alias `flexvert_xpos`, velocities project from the vertex free-joint `qvel` columns, selected state commits write vertex `qpos`/`qvel`, and persistent nodal forces map to `xfrc_applied` / the MJWarp persistent body-force channel. The UniSim scene layout now records injected flex columns as externally owned rather than attaching them to an articulated entity.
-
-- EnJade now consumes UniLab-style MJCF scenes: the cold path composes `entity_assets`, exports the expanded MjSpec articulation to URDF (including fixed children, normalized MJCF quaternions, compiled inertia, capsule collision meshes and prismatic rail roots), maps sites to position sensors, maps MJCF keyframes to URDF initial joint positions, serves fixed-base roots as static tracked rows, and builds portable tetrahedra through native `Model.mesh` while shells continue through `ClothCfg`.
-
-- Added `root_mode="prismatic"` to the portable scene contract. A clean-rooted asset is mounted under a compiler-created slide body with a named `lift` joint and position actuator; the rail remains an ordinary entity joint so existing UniLab Manager/action/reset interaction logic applies unchanged. Flex vertex bodies are external scene columns and are excluded from articulated ownership checks.
+- Added `root_mode="prismatic"` to the portable scene contract. A clean-rooted asset is mounted under a compiler-created slide body with a `PrismaticDrive` supplied by `root_drive` that names the joint and sets actuator gains and force limit; the rail remains an ordinary entity joint so existing UniLab Manager/action/reset interaction logic applies unchanged.
 
 - libuipc projects authored MJCF `framepos` site sensors from its published affine body transforms; unsupported authored sensor kinds continue to fail closed. Derived deformable and tracked-body sensor names are exempt from MJCF sensor pruning.
 
-- Added the backend-neutral derived deformable sensor namespace: every coupled adapter with `get_deformable_views` (EnJade, Newton, Isaac Sim, libuipc, Genesis) serves `deformable:<mesh>` as a fixed-address `(N, 12)` nodal summary and `vertex:<mesh>:<i>` as a one-node position alias through `get_sensor_view`, `get_sensor_names` and `get_sensor_inventory`, so downstream named-sensor consumers no longer depend on a backend-private deformable sensor kind. Summaries republish in place once per step or state commit, and EnJade reserves those prefixes for its own CUDA-graph sensors.
+- Added the backend-neutral derived deformable sensor namespace: every coupled adapter with `get_deformable_views` (EnJade, Newton, Isaac Sim, libuipc) serves `deformable:<mesh>` as a fixed-address `(N, 12)` nodal summary and `vertex:<mesh>:<i>` as a one-node position alias through `get_sensor_view`, `get_sensor_names` and `get_sensor_inventory`, so downstream named-sensor consumers no longer depend on a backend-private deformable sensor kind. Summaries republish in place once per step or state commit, and EnJade shares the same bindings with its CUDA graph.
 
-- Added the Genesis 1.3.3 coupled FEM profile: `SceneCfg.deformable_meshes` registers declared-topology `FEMEntity` subclasses whose `sample()` keeps the declared vertices and elements instead of TetGen refinement, skins one visual geom from the declared boundary, publishes persistent device nodal caches after every step, and commits selected rows through the native per-vertex kernels. Tetrahedra and triangle shells couple with the MJCF articulation in the same scene; nodal forces stay unsupported.
+- Reject Genesis 1.3.3 FEM before SDK loading because its public importer cannot preserve declared topology. Disable incomplete physics snapshots for coupled Newton and CUDA IPC Isaac Sim scenes.
 
-- Added the SuperDex 1.3.0 standalone FEM profile (`unisim.SuperdexDeformableBackend`): one CPU `Scene` per environment with Neo-Hookean or StVK tetrahedra, because the rigid adapter's `SceneBatchExecutor` rejects soft actors. Positions compose actor-frame node positions with the root transform; velocities are a declared-`APPROXIMATE` backward finite difference; shells and nodal forces fail closed.
-
-- EnJade now accepts portable triangle shells in `SceneCfg.deformable_meshes` alongside a URDF, mapped onto native `ClothCfg` entries with the declared SI material; tetrahedral portable meshes and `.npz` plus `deformable_meshes` fail closed with the native-model reason.
+- EnJade accepts density-based tetrahedra and triangle shells through the existing scene contract. URDF accepts named meshes and MJCF accepts one mesh. Tetrahedra require the EnJade SolidMaterial API and rebuilt native artifacts. A native .npz retains its own geometry and masses.
 
 - EnJade supports recording and stepping bound native trajectory controllers on selected worlds.
 
@@ -25,9 +31,9 @@
 
 - Added the lazy libuipc `SimBackend` for fixed-base MJCF scalar-joint ABD articulations coupled to FEM meshes, with native contact isolation, GPU Torch PD controls and stable published D2D state. The official SDK profile stages effort and reset inputs explicitly through host APIs; the optional extended SDK profile accepts GPU-native joint efforts, FEM forces and selected state payloads. Added packed and mask reset, transfer counters, and validated both profiles with UniLab PPO.
 
-- Integrated portable finite-element meshes into `SceneCfg` and `SimBackend` for coupled training. Newton 1.5.1 couples its existing articulated MuJoCo solver to native VBD, exposes stable Torch aliases of the coupled nodal state and consumes persistent tensor nodal forces. Isaac Sim 5.1 mapped entity scenes expose stable CUDA IPC deformable views with device-to-device publication and selected state commits. Both reset deformable rows with the rigid reset transaction. PhysX currently exposes no native nodal-force API, and reciprocal surface feedback is unverified. libuipc adds standalone native host nodal forces and CUDA device snapshots, with explicit limits on portable articulated training. EnJade's existing live deformable views now implement the common `SimBackend` read surface.
+- Integrated portable finite-element meshes into `SceneCfg` and `SimBackend` for coupled training. Newton 1.5.1 couples its existing articulated MuJoCo solver to native VBD, exposes stable Torch aliases of the coupled nodal state and consumes persistent tensor nodal forces. Isaac Sim 5.1 mapped entity scenes expose stable CUDA IPC deformable views with device-to-device publication and selected state commits. Both reset deformable rows with the rigid reset transaction. PhysX currently exposes no native nodal-force API, and reciprocal surface feedback is unverified. EnJade's existing live deformable views now implement the common `SimBackend` read surface.
 
-- Added a portable finite-element scene and nodal state lifecycle with lazy Newton VBD, Isaac Sim PhysX deformable, and libuipc adapters. The `create_deformable_backend()` factory supports tetrahedra and triangle shells, replicated environments, fixed timestep stepping, and selected nodal commits. See `docs/en/deformable-simulation.md` for runtime profiles and conformance scope.
+- Added a portable finite-element scene and nodal state lifecycle with lazy Newton VBD, Isaac Sim PhysX deformable, and libuipc adapters. The `create_backend()` factory supports tetrahedra and triangle shells, replicated environments, fixed timestep stepping, and selected nodal commits. See `docs/en/deformable-simulation.md` for runtime profiles and conformance scope.
 
 - EnJade exposes cloth and tetrahedral vertex observations, mean velocity and spatial bounds on CUDA. Its playback plan supports headless policy evaluation.
 

@@ -2,6 +2,8 @@
 
 [English](enjade.md) | [中文](../zh/enjade.md)
 
+Set `enjade_affine_stiffness` to specify the positive affine body stiffness at import. For MJCF, `enjade_analytic_static_boxes` controls static box representation separately from robot colliders. Omitting it preserves the robot setting. Both representations preserve the finite dimensions.
+
 ## Install
 
 Use Linux with an NVIDIA GPU, CUDA Torch and a build of EnJade for the visible GPU architecture. The adapter targets EnJade 0.1.0 (artifact ABI 5) with batched joint I/O, masked resets and contact wrench kernels. Build the native artifacts from the same checkout as the Python package. Install EnJade with its robot dependencies following its build guide. Building requires Python 3.13, CUDA Toolkit 13+, Clang 22+, CMake and Ninja. The empty `enjade` extra identifies this externally built runtime. It installs neither the SDK nor Torch.
@@ -12,6 +14,12 @@ From the UniSim checkout, with CUDA Torch installed in the active environment an
 python -m pip install -e '.[enjade]' '../enjade[robot]'
 python scripts/diagnostics/check_support.py --runtime enjade
 ```
+
+## Import MJCF
+
+Use a fixed-base MJCF articulation or a robot on a prismatic mount. The native MJCF loader reads the mount pose and joint keyframe. Position control maps one unit-gear position servo per joint, using the MJCF gains and control ranges. Explicit `enjade_kp` and `enjade_kd` override those gains. MJCF force limits are not enforced by the native joint controller. Named sites and world-frame site `framepos` sensors expose link positions. A position sensor sharing a site name must refer to that same site.
+
+The MJCF path accepts one triangle shell. Static planes and boxes outside the robot retain their world transforms. Boxes remain finite. With no declared ground, no floor is added. Use `enjade_planes` for additional native planes. For MJCF and URDF, optional boolean arguments `enjade_analytic` and `enjade_self_collision` select primitive collision and robot self-collision. Omitting them uses the native loader defaults. Robot self-filtering does not disable contact with the floor or soft body.
 
 ## Run a batch
 
@@ -82,7 +90,7 @@ On recovery `step_tensor` and `step_joint_commands` return `simulation_error` an
 
 Compiled fixed-base models with `enjade_joint_io=False` also support affine bodies. The optional `enjade_model_variant(index, model)` callback edits each private clone before capture and must preserve state layout. `enjade_cache_capacity` sets the search cache capacity. In position mode `step_joint_commands` accepts contiguous CUDA float32 commands shaped [worlds, joints, 5] in native position, velocity, feedforward, kp, kd order. Pass a host boolean sequence as `active` to park unselected worlds. `get_native_state()` snapshots position_data, body_pose and joint_state on CUDA.
 
-Pass an EnJade device controller via `enjade_controller` with a positive `enjade_record_frames` in position mode with `enjade_joint_io=False`. The controller owns command generation. Use `step_trajectory(nsteps, active=...)` to advance and `get_trajectory_records()` to borrow the native records. Only frames through each world's last completed frame are valid. Copy them before reset or close. The same failure policy applies as for tensor stepping.
+Pass an EnJade device controller via `enjade_controller` with a positive `enjade_record_frames` in position mode with `enjade_joint_io=False`. The controller owns command generation. Use `step_trajectory(nsteps, active=...)` to advance and `get_trajectory_records()` to borrow the native records. Only frames through each world's last completed frame are valid. Copy them before reset or close. The same failure policy applies as for tensor stepping. With a controller bound, `get_tensor_capabilities().stepping` is `False` and `step_tensor` rejects external commands.
 
 ## Control and state
 

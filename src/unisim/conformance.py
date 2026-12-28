@@ -14,8 +14,8 @@ from typing import Any
 import numpy as np
 
 from .backend.base import SimBackend, TensorExecution
-from .backend.deformable import DeformableBackend, DeformableState
 from .backend.floating_root_servo import FloatingRootServoConfig, FloatingRootServoGainRandomization
+from .capabilities.declarations import CapabilityReport, SupportLevel
 from .dr.types import RESET_TERM_SPECS, TensorResetRandomizationPayload
 from .errors import BackendCapability, BackendError, UnsupportedCapabilityError
 from .perception.batch_render import (
@@ -39,50 +39,97 @@ _RESET_DELTA_TERMS = frozenset(spec.name for spec in RESET_TERM_SPECS if spec.is
 _RESET_TERM_TAIL_NDIMS = {spec.name: spec.tail_ndim for spec in RESET_TERM_SPECS}
 
 
-def assert_deformable_backend_conformance(backend: DeformableBackend) -> None:
+def assert_deformable_backend_conformance(backend: SimBackend) -> None:
     """Exercise nodal ordering, selected state commits, and reset on a fresh scene."""
-    assert backend.get_deformable_names() == tuple(mesh.name for mesh in backend.scene.meshes)
-    assert backend.num_envs > 0
-    backend.reset()
-    expected = {}
-    for mesh in backend.scene.meshes:
-        state = backend.get_deformable_state(mesh.name)
-        shape = (backend.num_envs, len(mesh.vertices), 3)
-        assert state.positions.shape == shape and state.velocities.shape == shape
-        assert state.positions.dtype == np.float32 and state.velocities.dtype == np.float32
-        np.testing.assert_allclose(
-            state.positions, np.broadcast_to(mesh.vertices, shape), atol=1e-6
-        )
-        np.testing.assert_allclose(state.velocities, 0.0, atol=1e-6)
-        expected[mesh.name] = state
-    backend.step(2)
-    stepped = {name: backend.get_deformable_state(name) for name in expected}
-    assert all(np.isfinite(state.positions).all() for state in stepped.values())
-    selected = [backend.num_envs - 1]
-    first = backend.get_deformable_names()[0]
-    initial = expected[first]
-    changed = DeformableState(
-        initial.positions[selected] + [0.0, 0.0, 0.01], np.zeros_like(initial.velocities[selected])
+    report = backend.get_capabilities()
+    names = backend.get_deformable_names()
+    assert names and len(set(names)) == len(names)
+    assert report.get("deformable.state.tensor").support in (
+        SupportLevel.EXACT,
+        SupportLevel.APPROXIMATE,
     )
-    backend.set_deformable_state({first: changed}, selected)
-    after = backend.get_deformable_state(first)
-    np.testing.assert_allclose(after.positions[selected], changed.positions, atol=1e-6)
-    np.testing.assert_allclose(after.velocities[selected], changed.velocities, atol=1e-6)
-    np.testing.assert_array_equal(after.positions[:-1], stepped[first].positions[:-1])
-    np.testing.assert_array_equal(after.velocities[:-1], stepped[first].velocities[:-1])
-    after.positions.fill(123)
-    np.testing.assert_allclose(
-        backend.get_deformable_state(first).positions[selected], changed.positions, atol=1e-6
-    )
-    backend.reset(selected)
-    for name, initial in expected.items():
-        state = backend.get_deformable_state(name)
-        np.testing.assert_allclose(
-            state.positions[selected], initial.positions[selected], atol=1e-6
-        )
-        np.testing.assert_allclose(state.velocities[selected], 0.0, atol=1e-6)
-        np.testing.assert_array_equal(state.positions[:-1], stepped[name].positions[:-1])
-        np.testing.assert_array_equal(state.velocities[:-1], stepped[name].velocities[:-1])
+    _check_nodal_publication(backend, names, report)
+
+
+def _check_nodal_publication(
+    backend: SimBackend, names: tuple[str, ...], report: CapabilityReport
+) -> None:
+    """Keep the original bindings alive across writes, integration and reset."""
+    import torch
+
+    from .backend.deformable import summarize_deformable_views
+
+    inventory = {item.name: item.width for item in backend.get_sensor_inventory()}
+    fields = {name: backend.get_deformable_views(name) for name in names}
+    summaries = {name: backend.get_sensor_view(f"deformable:{name}") for name in names}
+    vertices = {
+        (name, i): backend.get_sensor_view(f"vertex:{name}:{i}")
+        for name, views in fields.items()
+        for i in {0, views["positions"].shape[1] - 1}
+    }
+
+    def check_views() -> None:
+        for name, views in fields.items():
+            current = backend.get_deformable_views(name)
+            pos = views["positions"]
+            assert pos.ndim == 3 and pos.shape[0] == backend.num_envs
+            assert pos.shape[1] > 0 and pos.shape[2] == 3
+            for key in ("positions", "velocities"):
+                view = views[key]
+                assert view.shape == pos.shape and view.dtype == torch.float32
+                assert view.device == pos.device and torch.isfinite(view).all()
+                assert view.data_ptr() == current[key].data_ptr()
+            summary = f"deformable:{name}"
+            assert inventory[summary] == 12
+            assert summaries[name].data_ptr() == backend.get_sensor_view(summary).data_ptr()
+            torch.testing.assert_close(summaries[name], summarize_deformable_views(views))
+        for (name, i), vertex in vertices.items():
+            assert inventory[f"vertex:{name}:{i}"] == 3
+            torch.testing.assert_close(vertex, fields[name]["positions"][:, i])
+
+    check_views()
+    stepping = backend.get_tensor_capabilities().stepping
+    assert (report.get("tensor.stepping").support == SupportLevel.EXACT) == stepping
+    device = fields[names[0]]["positions"].device
+    rows = torch.tensor([backend.num_envs - 1], device=device)
+    independent = report.get("deformable.reset.independent").support == SupportLevel.EXACT
+    if independent:
+        backend.reset_deformables_tensor()
+        check_views()
+    rest = {name: views["positions"][-1:].clone() for name, views in fields.items()}
+    writable = report.get("deformable.state.write_tensor").support == SupportLevel.EXACT
+    if writable:
+        for name, views in fields.items():
+            other = {key: value[:-1].clone() for key, value in views.items()}
+            pos = rest[name].contiguous().clone()
+            pos[..., 2] += 0.001
+            vel = torch.full_like(pos, 0.025)
+            backend.set_deformable_state_tensor(name, rows, pos, vel)
+            for key, expected in (("positions", pos), ("velocities", vel)):
+                torch.testing.assert_close(views[key][-1:], expected, atol=1e-5, rtol=1e-5)
+                assert torch.equal(views[key][:-1], other[key])
+            check_views()
+    if stepping:
+        ctrl = torch.zeros((backend.num_envs, backend.num_actuators), device=device)
+        result = backend.step_tensor(ctrl)
+        if result is not None and "simulation_error" in result:
+            assert not result["simulation_error"].any()
+        check_views()
+    if independent:
+        untouched = {
+            (name, key): value[:-1].clone()
+            for name, views in fields.items()
+            for key, value in views.items()
+        }
+        backend.reset_deformables_tensor(rows)
+        check_views()
+        for name, views in fields.items():
+            torch.testing.assert_close(views["positions"][-1:], rest[name])
+            assert not torch.count_nonzero(views["velocities"][-1:])
+            for key, value in views.items():
+                assert torch.equal(value[:-1], untouched[name, key])
+        backend.reset_deformables_tensor()
+        check_views()
 
 
 def assert_ray_caster_conformance(caster: RayCaster) -> None:
@@ -585,14 +632,19 @@ def assert_backend_conformance(backend: SimBackend) -> None:
     if callable(materialize):
         materialize()
     assert backend.num_envs > 0
-    assert backend.num_actuators > 0
+    lifecycle = backend.get_tensor_capabilities()
+    assert lifecycle.execution == backend.get_tensor_execution()
+    names = backend.get_deformable_names()
+    assert backend.num_actuators >= 0
+    if names:
+        assert_deformable_backend_conformance(backend)
     assert BackendCapability.RESET in backend.capability_flags
     assert BackendCapability.STATE_READ in backend.capability_flags
     if backend.get_play_capabilities().supports_physics_state_playback:
         assert_physics_state_playback_conformance(backend)
-    if backend.get_tensor_capabilities().generalized_force_injection:
+    if lifecycle.generalized_force_injection:
         assert_generalized_force_conformance(backend)
-    if backend.get_tensor_capabilities().packed_reset:
+    if lifecycle.packed_reset:
         assert_packed_reset_conformance(backend)
     assert_reset_randomization_conformance(backend)
 

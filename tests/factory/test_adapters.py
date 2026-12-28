@@ -192,9 +192,7 @@ def test_factory_drops_mjwarp_validate_tensor_finite_for_other_backends(tmp_path
     ("option", "expected"),
     [(None, None), (True, True), (False, False)],
 )
-def test_factory_routes_mjwarp_skip_intermediate_sensors(
-    tmp_path, monkeypatch, option, expected
-):
+def test_factory_routes_mjwarp_skip_intermediate_sensors(tmp_path, monkeypatch, option, expected):
     from unisim.backend.mjwarp import backend as mjwarp_backend
     from unisim.scene import SceneCfg
 
@@ -278,9 +276,7 @@ def test_factory_validates_mjwarp_overflow_check_interval(tmp_path):
     ("option", "expected"),
     [(None, None), (True, True), (False, False)],
 )
-def test_factory_routes_mjwarp_enable_internal_cuda_graphs(
-    tmp_path, monkeypatch, option, expected
-):
+def test_factory_routes_mjwarp_enable_internal_cuda_graphs(tmp_path, monkeypatch, option, expected):
     from unisim.backend.mjwarp import backend as mjwarp_backend
     from unisim.scene import SceneCfg
 

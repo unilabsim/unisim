@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import multiprocessing
 import os
 import re
@@ -9,7 +10,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, overload
@@ -322,6 +323,12 @@ def load_entity_source(
                     "hfield", hfield.file, filename.parent / hfield.file
                 )
             )
+    mount_digest = None
+    if entity.root_drive is not None:
+        # A changed drive or slide axis alters the compiled model even when
+        # every source file and the mount pose remain byte-identical.
+        mount = (entity.root_axis, entity.root_range, asdict(entity.root_drive))
+        mount_digest = sha256(json.dumps(mount, sort_keys=True).encode()).hexdigest()
     provenance = SceneSourceProvenance(
         entity.name,
         entity.asset_format,
@@ -334,6 +341,7 @@ def load_entity_source(
         initial_position=entity.initial_state.position,
         initial_quaternion=entity.initial_state.quaternion,
         mirror_of=entity.mirror_of,
+        mount_digest=mount_digest,
     )
     default_compiler = mujoco.MjSpec().compiler
     for field in (
@@ -449,6 +457,10 @@ def load_entity_source(
         root.pos = (0.0, 0.0, 0.0)
         for index, joint in enumerate(spec.joints[:3]):
             joint.ref += float(entity.initial_state.position[index])
+    elif entity.root_mode == "prismatic":
+        # The mount owns the initial pose. The attached root coincides with it.
+        root.pos = (0.0, 0.0, 0.0)
+        root.quat = _IDENTITY_QUAT
     else:
         root.pos = entity.initial_state.position
         root.quat = entity.initial_state.quaternion
@@ -470,25 +482,50 @@ def load_entity_source(
     return spec, original_model, provenance
 
 
-def _external_deformable_columns(model: mujoco.MjModel) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    """qpos/qvel columns of flex vertex bodies, which no entity owns.
+def attach_prismatic_entity(
+    parent: mujoco.MjSpec, spec: mujoco.MjSpec, entity: SceneEntitySpec, prefix: str
+) -> None:
+    """Mount an articulation on a fixed frame with the slide on its physical root.
 
-    The MuJoCo-family adapters inject declared meshes as flex objects whose
-    vertices are free-joint bodies named ``<mesh>__v<i>`` directly under the
-    world. Their joints are published through the deformable contract rather
-    than the entity layout, so the scene layout records them as external.
+    Use the root's actual mass/inertia instead of inserting an extra moving
+    link. Worker imports and scene composition share this topology.
     """
-    qpos: list[int] = []
-    qvel: list[int] = []
-    for body in range(model.nbody):
-        name = str(model.body(body).name)
-        if "__v" not in name or int(model.body_parentid[body]) != 0:
-            continue
-        start, count = int(model.body_jntadr[body]), int(model.body_jntnum[body])
-        for joint in range(start, start + count):
-            qpos.extend(range(int(model.jnt_qposadr[joint]), int(model.jnt_qposadr[joint]) + 7))
-            qvel.extend(range(int(model.jnt_dofadr[joint]), int(model.jnt_dofadr[joint]) + 6))
-    return tuple(qpos), tuple(qvel)
+    drive = entity.root_drive
+    assert drive is not None and entity.root_axis is not None and entity.root_range is not None
+    name = prefix + drive.name
+    mount = parent.worldbody.add_body(
+        name=name + "_mount",
+        pos=list(entity.initial_state.position),
+        quat=list(entity.initial_state.quaternion),
+    )
+    if drive.mount_mass is not None:
+        assert drive.mount_inertia is not None
+        mount.mass = drive.mount_mass
+        mount.inertia = drive.mount_inertia
+        mount.explicitinertial = True
+    spec.worldbody.bodies[0].add_joint(
+        name=drive.name,
+        type=mujoco.mjtJoint.mjJNT_SLIDE,
+        axis=list(entity.root_axis),
+        range=list(entity.root_range),
+        limited=True,
+        damping=0.0,
+        armature=0.0,
+    )
+    parent.add_actuator(
+        name=name,
+        target=name,
+        trntype=mujoco.mjtTrn.mjTRN_JOINT,
+        gaintype=mujoco.mjtGain.mjGAIN_FIXED,
+        gainprm=[drive.kp] + [0.0] * 9,
+        biastype=mujoco.mjtBias.mjBIAS_AFFINE,
+        biasprm=[0.0, -drive.kp, -drive.kv] + [0.0] * 7,
+        ctrlrange=list(entity.root_range),
+        forcerange=[-drive.force_limit, drive.force_limit],
+        ctrllimited=True,
+        forcelimited=True,
+    )
+    parent.attach(spec, prefix=prefix, frame=mount.add_frame())
 
 
 def compile_scene_layout(
@@ -599,16 +636,8 @@ def compile_scene_layout(
                 geoms=tuple(geoms),
             )
         )
-    external_qpos, external_qvel = _external_deformable_columns(model)
     return CompiledSceneLayout(
-        tuple(layouts),
-        model.nq,
-        model.nv,
-        model.nu,
-        model.nbody,
-        model.ngeom,
-        external_qpos=external_qpos,
-        external_qvel=external_qvel,
+        tuple(layouts), model.nq, model.nv, model.nu, model.nbody, model.ngeom
     )
 
 
@@ -1132,6 +1161,9 @@ def _merge_keys(
             # Free-joint roots keep the qpos0/zero-qvel columns seeded from
             # each EntityInitialState pose above.
             for joint in (*entity_layout.joints, *entity_layout.root_joints):
+                if entity_layout.root_mode == "prismatic" and joint == entity_layout.joints[0]:
+                    # The compiler-added slide has no source keyframe column.
+                    continue
                 source_id = mujoco.mj_name2id(source, mujoco.mjtObj.mjOBJ_JOINT, joint.name)
                 if source_id < 0:
                     raise ValueError(f"keyframe source lost joint {entity_name}/{joint.name}")
@@ -1147,6 +1179,11 @@ def _merge_keys(
             for local_name, target_id in zip(
                 entity_layout.actuator_names, entity_layout.actuator_indices, strict=True
             ):
+                if (
+                    entity_layout.root_mode == "prismatic"
+                    and local_name == entity_layout.joints[0].name
+                ):
+                    continue
                 source_id = mujoco.mj_name2id(source, mujoco.mjtObj.mjOBJ_ACTUATOR, local_name)
                 if source_id < 0:
                     raise ValueError(f"keyframe source lost actuator {entity_name}/{local_name}")
@@ -1283,39 +1320,7 @@ def _compose_variant_realization(job: _VariantComposeJob) -> _VariantComposeResu
             setattr(assembled.option, name, value.item() if value.ndim == 0 else value)
         assembled.option.timestep = job.sim_dt
         if entity.root_mode == "prismatic":
-            # Mount the asset on a rail: a body directly under the world carrying
-            # one slide joint, named after the entity's public ``lift`` joint.
-            # The entity's declared mount pose is the rail body's origin so the
-            # asset sits where a fixed mount would put it.
-            rail = assembled.worldbody.add_body(
-                name=f"{entity.name}/lift",
-                pos=list(entity.initial_state.position),
-                quat=list(entity.initial_state.quaternion),
-            )
-            rail.add_joint(
-                name=f"{entity.name}/lift",
-                type=mujoco.mjtJoint.mjJNT_SLIDE,
-                axis=list(entity.root_axis or (0.0, 0.0, 1.0)),
-                range=list(entity.root_range or (0.0, 0.0)),
-            )
-            # The rail gets its own position servo so the task drives it like any
-            # other joint; gains suit a rail carrying a hand-sized payload.
-            lower, upper = entity.root_range or (0.0, 0.0)
-            # MjSpec.add_actuator is the general form; a ``<position>`` servo is
-            # gainprm=[kp, 0, 0] with biastype affine and biasprm=[0, -kp, -kv].
-            kp, kv = 2000.0, 80.0
-            assembled.add_actuator(
-                name=f"{entity.name}/lift",
-                target=f"{entity.name}/lift",
-                trntype=mujoco.mjtTrn.mjTRN_JOINT,
-                gaintype=mujoco.mjtGain.mjGAIN_FIXED,
-                gainprm=[kp] + [0.0] * 9,
-                biastype=mujoco.mjtBias.mjBIAS_AFFINE,
-                biasprm=[0.0, -kp, -kv] + [0.0] * 7,
-                ctrlrange=[lower, upper],
-                forcerange=[-100.0, 100.0],
-            )
-            assembled.attach(spec, prefix=entity.name + "/", frame=rail.add_frame())
+            attach_prismatic_entity(assembled, spec, entity, entity.name + "/")
         else:
             assembled.attach(spec, prefix=entity.name + "/", frame=assembled.worldbody.add_frame())
         if job.uniform and is_variant_target:

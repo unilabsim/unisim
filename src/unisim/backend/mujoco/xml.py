@@ -532,25 +532,13 @@ def prune_unused_sensors(
     mujoco = _mujoco_module()
     spec = mujoco.MjSpec.from_file(model_file)
     available = {sensor.name for sensor in spec.sensors if sensor.name}
-    # Adapter-served sensors are not authored in MJCF and never constrain
-    # pruning: derived deformable sensors (``deformable:<mesh>`` /
-    # ``vertex:<mesh>:<i>``) read the nodal state, and tracked-body sensors
-    # (``track_pos_w_<body>`` and siblings) read the tracked body block.
-    from unisim.backend.deformable import parse_derived_deformable_sensor
-
-    def _adapter_served(name: str) -> bool:
-        return parse_derived_deformable_sensor(name) is not None or name.startswith(
-            ("track_pos_w_", "track_quat_w_", "track_linvel_w_", "track_angvel_w_")
-        )
-
-    authored = tuple(name for name in requested if not _adapter_served(name))
-    missing = [name for name in authored if name not in available]
+    missing = [name for name in requested if name not in available]
     if missing:
         raise ValueError(
             f"active_sensor_names reference sensors missing from the model: {missing}; "
             f"available={sorted(available)}"
         )
-    keep = set(authored)
+    keep = set(requested)
     for sensor in list(spec.sensors):
         if sensor.name not in keep:
             spec.delete(sensor)

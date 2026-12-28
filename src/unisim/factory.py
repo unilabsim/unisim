@@ -15,21 +15,17 @@ import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from importlib.metadata import entry_points
-from typing import Any, Generic, TypeVar, cast, overload
+from typing import Any, Generic, TypeVar, cast
 
 import numpy as np
 
 from .backend.base import SimBackend
-from .backend.deformable import DeformableBackend
-from .capabilities.deformables import get_deformable_capabilities
 from .capabilities.validation import (
     SemanticRequirements,
-    SemanticValidationError,
     validate_semantic_requirements,
 )
 from .errors import BackendError, OptionalDependencyError
 from .manifest import (
-    DEFORMABLE_BACKEND_SPECS,
     PERCEPTION_CONTRACT_VERSION,
     PERCEPTION_CONTRACT_VERSION_ATTRIBUTE,
     REFERENCE_PLUGIN,
@@ -42,64 +38,9 @@ from .perception.fake_ray import FakeRayCaster
 from .perception.fake_render import FakeBatchRenderer
 from .perception.ray_query import RayCaster, ray_caster_spec
 from .perception.tactile import TactileSensor
-from .scene import DeformableSceneCfg, SceneCfg, require_scene_composition_support
+from .scene import SceneCfg, require_scene_composition_support
 
 
-def create_deformable_backend(
-    backend_type: str,
-    scene: DeformableSceneCfg,
-    num_envs: int = 1,
-    sim_dt: float = 0.01,
-    *,
-    semantic_requirements: SemanticRequirements | None = None,
-    **kwargs: Any,
-) -> DeformableBackend:
-    """Create a native finite-element simulation without loading unrelated SDKs."""
-    spec = next((spec for spec in DEFORMABLE_BACKEND_SPECS if spec.name == backend_type), None)
-    if spec is None:
-        raise ValueError(f"unknown UniSim deformable backend: {backend_type!r}")
-    if spec.status != "available":
-        raise BackendError(f"deformable backend {backend_type!r} is not currently available")
-    if semantic_requirements is not None:
-        validate_semantic_requirements(
-            get_deformable_capabilities(backend_type), semantic_requirements
-        )
-        if semantic_requirements.configuration:
-            raise SemanticValidationError(
-                f"{backend_type}/deformable: no materialized configuration report is available"
-            )
-    if backend_type == "newton":
-        from .backend.newton.deformable import NewtonDeformableBackend
-
-        return NewtonDeformableBackend(scene, num_envs, sim_dt, **kwargs)
-    if backend_type == "isaacsim":
-        from .backend.isaacsim.deformable import IsaacSimDeformableBackend
-
-        return IsaacSimDeformableBackend(scene, num_envs, sim_dt, **kwargs)
-    if backend_type == "libuipc":
-        from .backend.libuipc.deformable import LibuipcDeformableBackend
-
-        return LibuipcDeformableBackend(scene, num_envs, sim_dt, **kwargs)
-    if backend_type == "superdex":
-        from .backend.superdex.deformable import SuperdexDeformableBackend
-
-        return SuperdexDeformableBackend(scene, num_envs, sim_dt, **kwargs)
-    raise BackendError(f"deformable backend {backend_type!r} has no adapter implementation")
-
-
-@overload
-def create_backend(
-    backend_type: str,
-    scene: DeformableSceneCfg,
-    num_envs: int = 1,
-    sim_dt: float | None = None,
-    *,
-    semantic_requirements: SemanticRequirements | None = None,
-    **kwargs: Any,
-) -> DeformableBackend: ...
-
-
-@overload
 def create_backend(
     backend_type: str,
     scene: SceneCfg | None = None,
@@ -108,51 +49,32 @@ def create_backend(
     *,
     semantic_requirements: SemanticRequirements | None = None,
     **kwargs: Any,
-) -> SimBackend: ...
-
-
-def create_backend(
-    backend_type: str,
-    scene: SceneCfg | DeformableSceneCfg | None = None,
-    num_envs: int = 1,
-    sim_dt: float | None = None,
-    *,
-    semantic_requirements: SemanticRequirements | None = None,
-    **kwargs: Any,
-) -> SimBackend | DeformableBackend:
+) -> SimBackend:
     """Construct a backend, optionally requiring declared and materialized semantics.
 
-    A DeformableSceneCfg selects the finite-element adapter contract. An omitted
+    The adapter owns every object in the scene. An omitted
     sim_dt uses the adapter configuration or defaults to 0.01 seconds.
 
     Strict requirements are checked on the cold path only. Existing adapter
     audits remain authoritative when requirements are omitted. A failed
     post-construction check releases scene assets and any worker resources.
     """
-    if isinstance(scene, DeformableSceneCfg):
-        return create_deformable_backend(
-            backend_type,
-            scene,
-            num_envs,
-            0.01 if sim_dt is None else sim_dt,
-            semantic_requirements=semantic_requirements,
-            **kwargs,
-        )
     if semantic_requirements is None:
         return _create_backend(backend_type, scene, num_envs, sim_dt, **kwargs)
     if not isinstance(semantic_requirements, SemanticRequirements):
         raise TypeError("semantic_requirements must be SemanticRequirements or None")
     from .capabilities import CapabilityReport, CapabilityScope, get_adapter_capabilities
 
+    if (
+        isinstance(scene, SceneCfg)
+        and scene.deformable_meshes
+        and semantic_requirements.profile == "default"
+    ):
+        semantic_requirements = replace(semantic_requirements, profile=scene.capability_profile)
     if backend_type == "fake":
         declaration = CapabilityReport(CapabilityScope("fake", semantic_requirements.profile))
     else:
         declaration = get_adapter_capabilities(backend_type, profile=semantic_requirements.profile)
-    if isinstance(scene, SceneCfg) and scene.deformable_meshes:
-        coupled = get_deformable_capabilities(backend_type, profile="coupled")
-        declaration = replace(
-            declaration, declarations=(*declaration.declarations, *coupled.declarations)
-        )
     # These keys are aggregated from the existing instance capabilities, never
     # duplicated in the static inventory. Check them as soon as the instance exists.
     static_features = tuple(
@@ -184,16 +106,10 @@ def create_backend(
         )
     except BaseException as error:
         try:
-            try:
-                close = getattr(backend, "close", None)
-                if callable(close):
-                    close()
-            finally:
-                backend.cleanup_scene_assets()
+            backend._release_resources()
         except BaseException as cleanup_error:
             raise error from cleanup_error
         finally:
-            close = None
             del backend
         raise
     return backend
@@ -261,6 +177,10 @@ def _create_backend(
     requested_dt = sim_dt
     if sim_dt is None:
         sim_dt = 0.01
+    for option in kwargs:
+        key = option.removeprefix(f"{backend_type}_")
+        if key != option and key in kwargs:
+            raise TypeError(f"Specify only one of {key} and {option}")
     position_actuator_gains = kwargs.pop("position_actuator_gains", None)
     motrix_max_iterations = kwargs.pop("motrix_max_iterations", None)
     post_step_forward_sensor = kwargs.pop("post_step_forward_sensor", None)
@@ -299,9 +219,7 @@ def _create_backend(
         isinstance(mjwarp_expanded_model_fields, (str, bytes))
         or not isinstance(mjwarp_expanded_model_fields, Sequence)
     ):
-        raise TypeError(
-            "mjwarp_expanded_model_fields must be a sequence of field names or None"
-        )
+        raise TypeError("mjwarp_expanded_model_fields must be a sequence of field names or None")
     mjwarp_enable_internal_cuda_graphs = kwargs.pop("mjwarp_enable_internal_cuda_graphs", None)
     if mjwarp_enable_internal_cuda_graphs is not None and not isinstance(
         mjwarp_enable_internal_cuda_graphs, bool
@@ -324,15 +242,18 @@ def _create_backend(
     newton_device = kwargs.pop("newton_device", None)
     newton_nconmax = kwargs.pop("newton_nconmax", None)
     newton_njmax = kwargs.pop("newton_njmax", None)
-    newton_capacity_check_steps = kwargs.pop("newton_capacity_check_steps", 1)
-    newton_use_cuda_graph = kwargs.pop("newton_use_cuda_graph", False)
-    newton_deferred_contact_publication = kwargs.pop("newton_deferred_contact_publication", False)
+    newton_capacity_check_steps = kwargs.pop("newton_capacity_check_steps", None)
+    newton_use_cuda_graph = kwargs.pop("newton_use_cuda_graph", None)
+    newton_deferred_contact_publication = kwargs.pop("newton_deferred_contact_publication", None)
     libuipc_device_id = kwargs.pop("libuipc_device_id", None)
     libuipc_device_io = kwargs.pop("libuipc_device_io", False)
-    superdex_num_workers = kwargs.pop("superdex_num_workers", 0)
-    superdex_execution_mode = kwargs.pop("superdex_execution_mode", "batch")
-    superdex_effort_limits = kwargs.pop("superdex_effort_limits", None)
-    superdex_allow_contact_approximation = kwargs.pop("superdex_allow_contact_approximation", False)
+    libuipc_ignore_armature = kwargs.pop("libuipc_ignore_armature", False)
+    for key in ("num_workers", "execution_mode", "effort_limits", "allow_contact_approximation"):
+        option = f"superdex_{key}"
+        if option in kwargs:
+            value = kwargs.pop(option)
+            if backend_type == "superdex":
+                kwargs[key] = value
     drake_backend_mode = kwargs.pop("drake_backend_mode", "batch")
     drake_nthread = kwargs.pop("drake_nthread", None)
     isaacgym_device_id = kwargs.pop("isaacgym_device_id", None)
@@ -525,12 +446,18 @@ def _create_backend(
             cpu_ids=cpu_ids,
             bench_nsteps=bench_nsteps,
         )
-        kwargs["device"] = newton_device
-        kwargs["nconmax"] = newton_nconmax
-        kwargs["njmax"] = newton_njmax
-        kwargs["capacity_check_steps"] = newton_capacity_check_steps
-        kwargs["use_cuda_graph"] = newton_use_cuda_graph
-        kwargs["deferred_contact_publication"] = newton_deferred_contact_publication
+        if newton_device is not None:
+            kwargs["device"] = newton_device
+        if newton_nconmax is not None:
+            kwargs["nconmax"] = newton_nconmax
+        if newton_njmax is not None:
+            kwargs["njmax"] = newton_njmax
+        if newton_capacity_check_steps is not None:
+            kwargs["capacity_check_steps"] = newton_capacity_check_steps
+        if newton_use_cuda_graph is not None:
+            kwargs["use_cuda_graph"] = newton_use_cuda_graph
+        if newton_deferred_contact_publication is not None:
+            kwargs["deferred_contact_publication"] = newton_deferred_contact_publication
         return NewtonBackend(cast(SceneCfg, scene), num_envs, sim_dt, **kwargs)
     if backend_type == "libuipc":
         from .backend.libuipc.backend import LibuipcBackend
@@ -550,7 +477,10 @@ def _create_backend(
         )
         if libuipc_device_id is not None:
             kwargs["device_id"] = libuipc_device_id
-        kwargs["device_io"] = libuipc_device_io
+        if libuipc_device_io is not False:
+            kwargs["device_io"] = libuipc_device_io
+        if libuipc_ignore_armature is not False:
+            kwargs["ignore_armature"] = libuipc_ignore_armature
         return LibuipcBackend(cast(SceneCfg, scene), num_envs, sim_dt, **kwargs)
     if backend_type == "superdex":
         from .backend.superdex import SuperDexBackend
@@ -560,10 +490,6 @@ def _create_backend(
                 "superdex requires authored actuator gains or the pre-step control hook"
             )
         kwargs.pop("add_body_sensors", None)
-        kwargs["num_workers"] = superdex_num_workers
-        kwargs["execution_mode"] = superdex_execution_mode
-        kwargs["effort_limits"] = superdex_effort_limits
-        kwargs["allow_contact_approximation"] = superdex_allow_contact_approximation
         return SuperDexBackend(cast(SceneCfg, scene), num_envs, sim_dt, **kwargs)
     if backend_type == "genesis":
         from .backend.genesis.backend import GenesisBackend
@@ -656,12 +582,14 @@ def _create_backend(
             kwargs["env_spacing"] = isaacsim_env_spacing
         if isaacsim_render_mode is not None:
             kwargs["render_mode"] = isaacsim_render_mode
-        kwargs["render_width"] = (
-            isaacsim_render_width if direct_render_width is None else direct_render_width
-        )
-        kwargs["render_height"] = (
-            isaacsim_render_height if direct_render_height is None else direct_render_height
-        )
+        if direct_render_width is not None or isaacsim_render_width != 1280:
+            kwargs["render_width"] = (
+                isaacsim_render_width if direct_render_width is None else direct_render_width
+            )
+        if direct_render_height is not None or isaacsim_render_height != 720:
+            kwargs["render_height"] = (
+                isaacsim_render_height if direct_render_height is None else direct_render_height
+            )
         if isaacsim_solver_position_iteration_count is not None:
             kwargs["solver_position_iteration_count"] = isaacsim_solver_position_iteration_count
         if isaacsim_solver_velocity_iteration_count is not None:

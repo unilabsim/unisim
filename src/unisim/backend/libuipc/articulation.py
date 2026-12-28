@@ -102,6 +102,8 @@ class Articulation:
         self._joint_bodies = np.asarray(model.jnt_bodyid, dtype=np.int64).copy()
         self._joint_parents = self._parents[self._joint_bodies]
         self._joint_types = np.asarray(model.jnt_type, dtype=np.int64).copy()
+        self._has_slide = bool(np.any(self._joint_types == self._slide))
+        self._has_hinge = bool(np.any(self._joint_types == self._hinge))
         self._axes = np.asarray(model.jnt_axis, dtype=np.float64).copy()
         self._anchors = np.asarray(model.jnt_pos, dtype=np.float64).copy()
         self._qpos0 = np.asarray(model.qpos0, dtype=np.float64).copy()
@@ -160,11 +162,10 @@ class Articulation:
                 "libuipc does not support explicit MJCF contact pairs or exclusions"
             )
         for index in np.flatnonzero(model.jnt_type == self._hinge):
-            if not model.jnt_limited[index] or np.any(
-                np.abs(model.jnt_range[index] - model.qpos0[index]) >= np.pi
-            ):
+            lower, upper = model.jnt_range[index]
+            if not model.jnt_limited[index] or upper - lower >= 2 * np.pi:
                 raise NotImplementedError(
-                    "libuipc hinge projection requires limits within +/- pi of rest"
+                    "libuipc hinge projection requires a finite range shorter than one turn"
                 )
         primitives = {
             int(getattr(mujoco.mjtGeom, kind))
@@ -175,13 +176,14 @@ class Articulation:
                 "mjGEOM_CYLINDER",
                 "mjGEOM_ELLIPSOID",
                 "mjGEOM_PLANE",
+                "mjGEOM_MESH",
             )
         }
         for geom in range(model.ngeom):
             if not (int(model.geom_contype[geom]) or int(model.geom_conaffinity[geom])):
                 continue
             if int(model.geom_type[geom]) not in primitives:
-                raise NotImplementedError("libuipc coupled collision supports primitive geometry")
+                raise NotImplementedError("libuipc collision requires primitive or mesh geometry")
             if model.geom_condim[geom] != 3 or model.geom_priority[geom] != 0:
                 raise NotImplementedError("libuipc requires condim=3 and default contact priority")
 
@@ -218,6 +220,8 @@ class Articulation:
             points = points @ local_rotation.T + model.geom_pos[geom]
             tri = points[triangles]
             signed_volume = float(np.sum(tri[:, 0] * np.cross(tri[:, 1], tri[:, 2]))) / 6.0
+            if not np.isfinite(signed_volume) or signed_volume == 0:
+                raise ValueError("libuipc collision geometry must enclose nonzero volume")
             if signed_volume < 0:
                 triangles = triangles[:, [0, 2, 1]]
             volume += abs(signed_volume)
@@ -429,10 +433,25 @@ class Articulation:
         position = transforms[..., :3, 3]
         derivative = velocities[..., :3, :3] @ rotation.swapaxes(-1, -2)
         angular = _vee(derivative - derivative.swapaxes(-1, -2), xp) * 0.5
-        rp, rc = rotation[:, parents], rotation[:, children]
-        delta = position[:, children] - position[:, parents]
-        local = (rp.swapaxes(-1, -2) @ delta[..., None])[..., 0]
-        slide = ((local - relative_position) * axis_parent).sum(axis=-1)
+        rp = rotation[:, parents]
+        world_axis = (rp @ axis_parent[..., None])[..., 0]
+        # Both projections use the same affine frames. Omit unused operations
+        # using the immutable joint inventory, without reading a device mask.
+        sliding_state = None
+        if self._has_slide:
+            delta = position[:, children] - position[:, parents]
+            local = (rp.swapaxes(-1, -2) @ delta[..., None])[..., 0]
+            slide = ((local - relative_position) * axis_parent).sum(axis=-1)
+            linear = velocities[..., :3, 3]
+            relative_velocity = linear[:, children] - linear[:, parents]
+            cross = np.cross if xp is np else xp.linalg.cross
+            relative_velocity -= cross(angular[:, parents], delta)
+            sliding_velocity = (relative_velocity * world_axis).sum(axis=-1)
+            if not self._has_hinge:
+                return ref + slide, sliding_velocity
+            sliding_state = slide, sliding_velocity
+
+        rc = rotation[:, children]
         joint_rotation = relative_rotation.swapaxes(-1, -2) @ rp.swapaxes(-1, -2) @ rc
         sine = (_vee(joint_rotation - joint_rotation.swapaxes(-1, -2), xp) * axes).sum(
             axis=-1
@@ -441,27 +460,40 @@ class Articulation:
             joint_rotation[..., 0, 0] + joint_rotation[..., 1, 1] + joint_rotation[..., 2, 2] - 1.0
         ) * 0.5
         angle = xp.arctan2(sine, cosine)
-        world_axis = (rp @ axis_parent[..., None])[..., 0]
-        linear = velocities[..., :3, 3]
-        relative_velocity = linear[:, children] - linear[:, parents]
-        cross = np.cross if xp is np else xp.linalg.cross
-        relative_velocity -= cross(angular[:, parents], delta)
-        sliding_velocity = (relative_velocity * world_axis).sum(axis=-1)
         angular_velocity = ((angular[:, children] - angular[:, parents]) * world_axis).sum(axis=-1)
+        if sliding_state is None:
+            return ref + angle, angular_velocity
+        slide, sliding_velocity = sliding_state
         return ref + xp.where(hinge, angle, slide), xp.where(
             hinge, angular_velocity, sliding_velocity
         )
 
     def _projection_tables(self) -> tuple[np.ndarray, ...]:
+        # Center atan2's interval on the authored travel range whenever it
+        # crosses the rest frame's branch cut. This changes only readback,
+        # preserving native joint anchors, limits and FK reference angles.
+        hinge = self._joint_types == self._hinge
+        rotations = self._relative_rotation[self._joint_bodies]
+        refs = self._qpos0.copy()
+        for i in np.flatnonzero(hinge):
+            if np.max(np.abs(self.model.jnt_range[i] - refs[i])) < np.pi:
+                continue
+            center = self.model.jnt_range[i].mean()
+            shift = center - refs[i]
+            skew = _skew(self._axes[i])
+            rotations[i] = rotations[i] @ (
+                np.eye(3) + np.sin(shift) * skew + (1 - np.cos(shift)) * (skew @ skew)
+            )
+            refs[i] = center
         return (
             self._joint_parents,
             self._joint_bodies,
-            self._relative_rotation[self._joint_bodies],
+            rotations,
             self._relative_position[self._joint_bodies],
             self._axes,
             self._axis_parent,
-            self._qpos0,
-            self._joint_types == self._hinge,
+            refs,
+            hinge,
         )
 
     def get_state(self) -> tuple[np.ndarray, np.ndarray]:
@@ -517,11 +549,16 @@ class Articulation:
 
     def get_state_tensor(self, device: Any) -> tuple[Any, Any]:
         """Publish projected CUDA joint state from native D2D matrix snapshots."""
+        qpos, qvel, _ = self.get_joint_and_body_tensors(device)
+        return qpos, qvel
+
+    def get_joint_and_body_tensors(self, device: Any) -> tuple[Any, Any, Any]:
+        """Share one native read between joint projection and spatial sensor publication."""
         torch, device = self._tensor_runtime(device)
         with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():
             transforms, velocities, tables = self._read_body_tensors(torch, device)
             qpos, qvel = self._project(transforms, velocities, torch, tables)
-            return qpos.to(torch.float32), qvel.to(torch.float32)
+            return qpos.to(torch.float32), qvel.to(torch.float32), transforms
 
     def _forward_common(
         self, qpos: Any, qvel: Any, xp: Any, tables: tuple[Any, ...], device: Any = None

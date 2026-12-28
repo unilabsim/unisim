@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -24,15 +24,9 @@ class Articulation:
         io: Any,
         root: int | None,
         sensors: Mapping[str, Mapping[str, Any]] | None = None,
-        static_root: str | None = None,
-        static_names: Sequence[str] = (),
+        static_poses: Mapping[str, np.ndarray] | None = None,
     ):
         self.t = torch
-        # A fixed-base articulation's root link is merged away by EnJade's URDF
-        # loader, yet UniLab tracks it as the entity root. Its world pose is the
-        # constant base pose, so it is served as a static row instead of a body.
-        self.static_root = static_root
-        self.static_names = frozenset(static_names)
         self.device = io.device
         self.sim = sim
         self.run = run
@@ -53,7 +47,6 @@ class Articulation:
         self.j = len(model.joints)
         self.root = self.names[root] if root is not None else None
         self._bindings: dict[tuple[str, ...], tuple[Any, TrackedBodyStateViews]] = {}
-        self._static_bindings: dict[tuple[str, ...], tuple[Any, TrackedBodyStateViews, Any]] = {}
         self._contacts: ContactProjection | None = None
         self._body_graph: Any = None
         self._native = [
@@ -71,10 +64,22 @@ class Articulation:
         self.frames = self.tensor(
             [model.link_frames.get(k, (0, 0, 0, 1, 0, 0, 0)) for k in self.links]
         )
+        # Reserve a constant suffix for fixed MJCF links without native inertia.
+        # Use the ordinary indexed selection path for mixed moving/static packets.
+        self._moving = slice(0, len(self.links))
+        fixed = {k: v for k, v in (static_poses or {}).items() if k not in self.links}
+        self.links += tuple(fixed)
         self.pos = self.empty(self.n, len(self.links), 3)
         self.quat = self.empty(self.n, len(self.links), 4)
         self.lin = torch.empty_like(self.pos)
         self.ang = torch.empty_like(self.pos)
+        if fixed:
+            tail = slice(-len(fixed), None)
+            poses = self.tensor(list(fixed.values()))
+            self.pos[:, tail].copy_(poses[:, :3])
+            self.quat[:, tail].copy_(poses[:, 3:])
+            self.lin[:, tail].zero_()
+            self.ang[:, tail].zero_()
         self.views = dict(io.views)
         self._reset: Any = None
         self.sensors = Sensors(self, sensors or {})
@@ -116,11 +121,12 @@ class Articulation:
         omega = t.stack((skew[..., 2, 1], skew[..., 0, 2], skew[..., 1, 0]), dim=-1)
         parent = q.index_select(1, self.indices)
         offset = rotation.quat_apply(parent, self.frames[:, :3])
-        self.pos.copy_(self.pose[..., :3].index_select(1, self.indices) + offset)
-        self.quat.copy_(rotation.quat_mul(parent, self.frames[:, 3:]))
-        self.ang.copy_(omega.index_select(1, self.indices))
-        self.lin.copy_(
-            self.velocity.index_select(1, self.indices) + t.linalg.cross(self.ang, offset)
+        self.pos[:, self._moving].copy_(self.pose[..., :3].index_select(1, self.indices) + offset)
+        self.quat[:, self._moving].copy_(rotation.quat_mul(parent, self.frames[:, 3:]))
+        link_omega = omega.index_select(1, self.indices)
+        self.ang[:, self._moving].copy_(link_omega)
+        self.lin[:, self._moving].copy_(
+            self.velocity.index_select(1, self.indices) + t.linalg.cross(link_omega, offset)
         )
         self.sensors.publish(self)
         if self.floating:
@@ -146,6 +152,7 @@ class Articulation:
         with t.cuda.graph(graph, stream=stream):
             self._publish()
         self._body_graph = graph
+        self.sensors.nodal.mark_captured()
 
     def refresh(self) -> None:
         if self._body_graph is not None:
@@ -165,18 +172,9 @@ class Articulation:
             self.t.index_select(src, 1, ids, out=out)
 
     def tracked(self, names: tuple[str, ...]) -> TrackedBodyStateViews:
-        if (
-            not names
-            or len(set(names)) != len(names)
-            or any(
-                k not in self.links and k not in self.static_names and k != self.static_root
-                for k in names
-            )
-        ):
+        if not names or len(set(names)) != len(names) or any(k not in self.links for k in names):
             raise ValueError(f"Expected unique URDF body names from {self.links}")
         self._bind_bodies()
-        if self.static_root in names or any(name in self.static_names for name in names):
-            return self._tracked_with_static_root(names)
         if names == self.links:
             return TrackedBodyStateViews(names, self.pos, self.quat, self.lin, self.ang)
         if names not in self._bindings:
@@ -192,51 +190,6 @@ class Articulation:
             self._select(ids, dest)
             self._bindings[names] = (ids, dest)
         return self._bindings[names][1]
-
-    def _tracked_with_static_root(self, names: tuple[str, ...]) -> TrackedBodyStateViews:
-        """Serve the fixed-base root as a constant identity row next to live bodies."""
-        live = tuple(k for k in names if k not in self.static_names and k != self.static_root)
-        key = names
-        if key not in self._static_bindings:
-            if live:
-                source = self.tracked(live)
-            else:
-                source = TrackedBodyStateViews(
-                    (),
-                    self.empty(self.n, 0, 3),
-                    self.empty(self.n, 0, 4),
-                    self.empty(self.n, 0, 3),
-                    self.empty(self.n, 0, 3),
-                )
-            dest = TrackedBodyStateViews(
-                names,
-                self.empty(self.n, len(names), 3),
-                self.empty(self.n, len(names), 4),
-                self.empty(self.n, len(names), 3),
-                self.empty(self.n, len(names), 3),
-            )
-            identity = self.t.tensor([0.0, 0.0, 0.0], device=self.device)
-            rest_quat = self.t.tensor([1.0, 0.0, 0.0, 0.0], device=self.device)
-
-            def publish() -> None:
-                row = 0
-                for index, name in enumerate(names):
-                    if name in self.static_names or name == self.static_root:
-                        dest.pos_w[:, index] = identity
-                        dest.quat_w[:, index] = rest_quat
-                        dest.lin_vel_w[:, index] = 0.0
-                        dest.ang_vel_w[:, index] = 0.0
-                    else:
-                        dest.pos_w[:, index] = source.pos_w[:, row]
-                        dest.quat_w[:, index] = source.quat_w[:, row]
-                        dest.lin_vel_w[:, index] = source.lin_vel_w[:, row]
-                        dest.ang_vel_w[:, index] = source.ang_vel_w[:, row]
-                        row += 1
-
-            self._static_bindings[key] = (None, dest, publish)
-        _, dest, publish = self._static_bindings[key]
-        publish()
-        return dest
 
     def contacts(self, assignment: Any) -> ContactWrenchViews:
         self._bind_bodies()

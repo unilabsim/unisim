@@ -17,7 +17,7 @@
 | IsaacGym | `unisim.IsaacGymBackend` | `uv sync --extra isaacgym` (empty extra) plus a dedicated Python 3.8 worker | available |
 | IsaacSim | `unisim.IsaacSimBackend` | `uv sync --extra isaacsim` (empty extra) plus a dedicated IsaacSim or IsaacLab worker | available |
 
-Standalone finite-element profiles for Newton VBD, Isaac Sim PhysX, libuipc and SuperDex, and the rigid/deformable training profiles for Newton, Isaac Sim, libuipc, Genesis and EnJade, are described in [deformable simulation](deformable-simulation.md). Every coupled adapter serves the backend-neutral `deformable:<mesh>` and `vertex:<mesh>:<i>` derived named sensors.
+The coupled training profiles for Newton, Isaac Sim, libuipc and EnJade are described in [deformable simulation](deformable-simulation.md). Every coupled adapter serves the backend-neutral `deformable:<mesh>` and `vertex:<mesh>:<i>` derived named sensors.
 
 Motrix GPU (`motrix_gpu`) supports whole MJCF scenes and task fragments for single-articulation training. It exposes CUDA Torch state, named sensors, tracked links, selected and packed reset, and external Torch CUDA graph capture with fixed-width reset masks. Eager stepping uses an engine-owned Warp stream ordered by CUDA events. Selected reset republishes kinematics, while acceleration and contact readings describe the last solved substep. Authored geom-pair `data="found"` contact sensors return scalar flags. Model-specific reset support includes joint actuator gains, link mass/COM and geom friction. Portable entities, fixed variants, generated terrain and host control callbacks are unsupported. The `motrix-gpu` extra pins `warp-lang==1.17.0` and therefore cannot share an environment with the `mjwarp` extra (`warp-lang>=1.20`).
 
@@ -138,10 +138,10 @@ The following table is generated from `get_adapter_capabilities()` in `src/unisi
 <!-- semantic-inventory:start -->
 | Feature | mujoco | motrix | motrix_gpu | drake | mjwarp | enjade | newton | libuipc | superdex | genesis | isaacgym | isaacsim |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `asset.mjcf` | exact | exact | exact | exact | exact | unsupported | exact | exact | exact | exact | exact | exact |
+| `asset.mjcf` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
 | `asset.urdf` | unknown | unknown | unknown | unknown | unknown | exact | unknown | unsupported | unknown | unknown | unsupported | unsupported |
 | `entity.single_articulation` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `entity.multiple` | exact* | exact* | unsupported | exact* | exact* | unsupported | exact* | exact* | exact* | exact* | exact* | exact* |
+| `entity.multiple` | exact* | exact* | unsupported | exact* | exact* | exact* | exact* | exact* | exact* | exact* | exact* | exact* |
 | `entity.gravity_disable` | unsupported* | unknown | unknown | unknown | unsupported* | unsupported | unknown | unsupported | unknown | unknown | exact* | exact* |
 | `entity.joint_velocity_limit` | unsupported* | unknown | unknown | unknown | unsupported* | unsupported | unknown | unsupported | unknown | unknown | unsupported* | exact* |
 | `root.free` | exact | exact* | exact | exact | exact | exact* | exact | unsupported | exact | exact | exact | exact |
@@ -152,7 +152,7 @@ The following table is generated from `get_adapter_capabilities()` in `src/unisi
 | `actuator.motor` | exact | unknown | exact | unknown | exact | exact* | exact | unsupported | exact | unsupported | unsupported | unsupported |
 | `actuator.position` | exact | exact | unknown | unknown | exact | exact* | unknown | exact | unknown | exact | exact | exact |
 | `collision.rigid` | exact | exact | exact | exact | exact | exact | exact | exact | approximate* | exact | exact | exact |
-| `collision.self` | exact* | unknown | unknown | unknown | exact* | unsupported | unknown | unsupported | unknown | unknown | exact* | exact* |
+| `collision.self` | exact* | unknown | unknown | unknown | exact* | exact* | unknown | unsupported | unknown | unknown | exact* | exact* |
 | `collision.exclude` | exact* | unknown | unknown | unknown | exact* | unsupported | exact* | unsupported | unknown | unknown | unknown | unknown |
 | `contact.query` | exact | exact | unknown | unknown | exact | exact | exact | unsupported | approximate* | approximate* | approximate* | approximate* |
 | `terrain.heightfield` | exact | exact | unknown | unknown | exact | unsupported | unknown | unsupported | unsupported | unknown | unknown | unknown |

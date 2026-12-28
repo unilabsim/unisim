@@ -1,13 +1,58 @@
-"""Real CUDA libuipc FEM force and device snapshot coverage."""
+"""Native libuipc FEM contact and barrier coverage."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
 
-from unisim import DeformableMesh, DeformableSceneCfg
-from unisim.backend.libuipc.deformable import LibuipcDeformableBackend
+from unisim import DeformableMesh
+from unisim.backend.libuipc.fem import FemBatch
 from unisim.backend.subprocess_ipc.cuda_ipc import CudaIpcError, get_device_identity
+
+
+def test_scene_barrier_preserves_default_or_uses_common_explicit_radius() -> None:
+    batch = object.__new__(FemBatch)
+    config = {"contact": {"d_hat": 0.01}}
+
+    def mesh(name, radius):
+        return DeformableMesh(
+            name,
+            np.array([[0, 0, 0.3], [0.1, 0, 0.3], [0, 0.1, 0.3], [0, 0, 0.4]]),
+            np.array([[0, 1, 2, 3]]),
+            flex_radius=radius,
+        )
+
+    batch.meshes = {"first": mesh("first", None)}
+    batch.configure_contact(config)
+    assert config["contact"]["d_hat"] == 0.01
+    batch.meshes["second"] = mesh("second", 0.0005)
+    with pytest.raises(NotImplementedError, match="common flex_radius"):
+        batch.configure_contact(config)
+    batch.meshes["first"] = mesh("first", 0.0005)
+    batch.configure_contact(config)
+    assert config["contact"]["d_hat"] == 0.0005
+
+
+def test_native_patch_preserves_row_order_and_reset_isolation():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    batch = object.__new__(FemBatch)
+    rest = np.arange(12, dtype=np.float32).reshape(4, 3)
+    batch.meshes = {"tet": SimpleNamespace(vertices=rest)}
+    patches = [
+        SimpleNamespace(positions=np.zeros_like(rest), velocities=np.zeros_like(rest), geometry=i)
+        for i in range(3)
+    ]
+    batch._patches = {"tet": patches}
+    batch.accessor = Mock()
+    batch.write("tet", np.array([2, 0]), np.stack([rest + 1, rest + 2]), np.ones((2, 4, 3)))
+    batch.reset(np.array([0]))
+    assert [c.args[0] for c in batch.accessor.copy_from.call_args_list] == [2, 0, 0]
+    np.testing.assert_array_equal(patches[0].positions, rest)
+    assert not patches[0].velocities.any()
+    np.testing.assert_array_equal(patches[2].positions, rest + 1)
+    assert patches[2].velocities.all()
 
 
 @pytest.fixture
@@ -18,106 +63,6 @@ def native_sdk():
     except CudaIpcError as exc:
         pytest.skip(f"libuipc CUDA runtime requires an available GPU: {exc}")
     return sdk
-
-
-@pytest.fixture
-def backend(tmp_path, native_sdk):
-    solid = DeformableMesh(
-        "solid",
-        np.array([[0, 0, 0.3], [0.1, 0, 0.3], [0, 0.1, 0.3], [0, 0, 0.4]]),
-        np.array([[0, 1, 2, 3]]),
-    )
-    shell = DeformableMesh(
-        "shell",
-        np.array([[0.3, 0, 0.3], [0.4, 0, 0.3], [0.4, 0.1, 0.3], [0.3, 0.1, 0.3]]),
-        np.array([[0, 1, 2], [0, 2, 3]]),
-        thickness=0.002,
-    )
-    scene = DeformableSceneCfg((solid, shell), gravity=0.0, ground=False)
-    with LibuipcDeformableBackend(scene, 2, 0.01, workspace=tmp_path) as sim:
-        yield sim
-
-
-@pytest.mark.parametrize("name", ["solid", "shell"])
-def test_host_nodal_force_selected_rows_persists_and_clears(backend, name):
-    start = backend.get_deformable_state(name)
-    force = np.zeros_like(start.positions[1:])
-    force[..., 0] = 0.1
-    backend.set_deformable_nodal_force(name, force, [1])
-    backend.step(2)
-    loaded = backend.get_deformable_state(name)
-    np.testing.assert_allclose(loaded.positions[0], start.positions[0], atol=1e-6)
-    np.testing.assert_allclose(loaded.velocities[0], 0, atol=1e-6)
-    assert loaded.velocities[1, :, 0].mean() > 1e-3
-    backend.step()
-    assert backend.get_deformable_state(name).velocities[1, :, 0].mean() > (
-        loaded.velocities[1, :, 0].mean()
-    )
-
-    # As with generalized force, a reset changes state, not persistent loads.
-    backend.reset([1])
-    backend.step()
-    assert backend.get_deformable_state(name).velocities[1, :, 0].mean() > 1e-3
-    backend.set_deformable_nodal_force(name, np.zeros_like(force), [1])
-    backend.reset([1])
-    backend.step(2)
-    cleared = backend.get_deformable_state(name)
-    np.testing.assert_allclose(cleared.positions, start.positions, atol=1e-6)
-    np.testing.assert_allclose(cleared.velocities, 0, atol=1e-6)
-
-
-def test_device_snapshots_match_host_order_and_are_independent(backend):
-    torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA-enabled Torch is required for libuipc device snapshots")
-    for name in backend.get_deformable_names():
-        host = backend.get_deformable_state(name)
-        force = np.zeros_like(host.positions[1:])
-        force[:, :, 0] = 0.1
-        backend.set_deformable_nodal_force(name, force, [1])
-    backend.step(2)
-    for name in backend.get_deformable_names():
-        host = backend.get_deformable_state(name)
-        state = backend.get_deformable_state_tensor(name)
-        for field in ("positions", "velocities"):
-            snapshot = state[field]
-            assert snapshot.device == torch.device("cuda:0")
-            assert snapshot.dtype == torch.float32
-            np.testing.assert_allclose(snapshot.cpu().numpy(), getattr(host, field), atol=1e-6)
-            snapshot.fill_(42)
-        reread = backend.get_deformable_state_tensor(name)
-        np.testing.assert_allclose(reread["positions"].cpu().numpy(), host.positions, atol=1e-6)
-        np.testing.assert_allclose(reread["velocities"].cpu().numpy(), host.velocities, atol=1e-6)
-
-
-def test_native_device_buffer_is_vector_strided(backend):
-    """Pin the native BufferView ABI independently of optional Torch wheels."""
-    warp = pytest.importorskip("warp")
-    if not warp.is_cuda_available():
-        pytest.skip("CUDA-enabled Warp is required for this BufferView check")
-    from uipc.backend import BufferView
-
-    count = backend._fem.accessor.vertex_count()
-    for name in backend.get_deformable_names():
-        host = backend.get_deformable_state(name)
-        force = np.zeros_like(host.positions[1:])
-        force[:, :, 0] = 0.1
-        backend.set_deformable_nodal_force(name, force, [1])
-    backend.step(2)
-    for field, method in (
-        ("positions", backend._fem.accessor.copy_position_to),
-        ("velocities", backend._fem.accessor.copy_velocity_to),
-    ):
-        values = warp.empty((count, 3), dtype=warp.float64, device="cuda:0")
-        warp.synchronize_device(values.device)
-        method(BufferView(values.ptr, 0, count, 24, 24, "cuda"))
-        warp.synchronize_device(values.device)
-        native = values.numpy()
-        for name in backend.get_deformable_names():
-            host = backend.get_deformable_state(name)
-            np.testing.assert_allclose(
-                native[backend._fem.indices[name]], getattr(host, field), atol=1e-6
-            )
 
 
 def test_native_affine_fem_contact_transfers_impulse(tmp_path, native_sdk):

@@ -3,15 +3,74 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from unisim import DeformableMesh, SemanticRequirements, create_backend
+from unisim.backend.newton.backend import NewtonBackend
 from unisim.backend.newton.dependencies import newton_dependencies_available
 from unisim.dr.types import ModelSourceDescriptor
 from unisim.scene import SceneCfg
 from unisim.scene.entities import SceneEntitySpec
+
+
+@pytest.mark.parametrize("graph", [False, True])
+def test_host_step_publishes_final_nodal_summary(graph: bool) -> None:
+    from unittest.mock import Mock
+
+    from unisim.backend.deformable import DerivedDeformableSensors
+
+    torch = pytest.importorskip("torch")
+    backend = object.__new__(NewtonBackend)
+    positions = torch.zeros(1, 3, 3)
+    fields = {"positions": positions, "velocities": torch.zeros_like(positions)}
+    sensors = DerivedDeformableSensors({"sheet": fields}, positions.device)
+    backend._derived_deformable_sensors = sensors
+    summary = sensors.resolve("deformable:sheet")
+    backend._num_envs = 1
+    backend._metadata = SimpleNamespace(actuator_names=("motor",))
+    backend._require_state = Mock()
+    backend._cuda_graph_enabled = graph
+    backend._pre_step_control_fn = None
+    backend._set_control = Mock()
+    backend._apply_pre_step_control = lambda ctrl: ctrl
+    backend._physics_substep = lambda ctrl: positions.add_(1)
+    backend._replay_cuda_graph_substep = lambda: positions.add_(1)
+    backend._deps = SimpleNamespace(warp=Mock())
+    backend._device = "cpu"
+    backend._sim_dt = 0.01
+    backend._read_solver_counts = lambda: (0, 0)
+    backend._nconmax = backend._njmax = 10
+    backend._refresh_host_cache = Mock()
+    backend._time_cache = np.zeros(1)
+    backend._tensor_tracked_body_views = {}
+    backend._tensor_bound_contact_plans = {}
+    for steps in (1, 3):
+        backend._host_step(np.zeros((1, 1)), nsteps=steps)
+        torch.testing.assert_close(summary[:, :3], positions.mean(dim=1))
+
+
+def test_inventory_needs_only_declared_topology():
+    backend = object.__new__(NewtonBackend)
+    backend._metadata = SimpleNamespace(sensor_plans=(SimpleNamespace(name="speed", dim=1),))
+    backend._body_ids = {"link": 0}
+    mesh = SimpleNamespace(name="sheet", vertices=np.zeros((3, 3)))
+    backend._deformable_meshes = (mesh,)
+    widths = {sensor.name: sensor.width for sensor in backend.get_sensor_inventory()}
+    assert backend.get_sensor_names() == tuple(widths)
+    assert widths == {
+        "speed": 1,
+        "track_pos_w_link": 3,
+        "track_quat_w_link": 4,
+        "track_linvel_w_link": 3,
+        "track_angvel_w_link": 3,
+        "deformable:sheet": 12,
+        "vertex:sheet:0": 3,
+        "vertex:sheet:1": 3,
+        "vertex:sheet:2": 3,
+    }
 
 
 @pytest.mark.parametrize("use_cuda_graph", [False, True])
@@ -58,7 +117,9 @@ def test_newton_coupled_device_state_force_and_reset(tmp_path: Path, use_cuda_gr
         newton_device="cuda:0",
         newton_use_cuda_graph=use_cuda_graph,
         semantic_requirements=SemanticRequirements(
+            profile="coupled" if use_cuda_graph else "default",
             features=(
+                "tensor.stepping",
                 "deformable.state.alias",
                 "deformable.force.tensor",
                 "deformable.articulation.volume_feedback",
@@ -66,6 +127,8 @@ def test_newton_coupled_device_state_force_and_reset(tmp_path: Path, use_cuda_gr
         ),
     )
     try:
+        assert backend.get_import_report().profile == "coupled"
+        assert backend.get_capabilities(profile="coupled").scope.profile == "coupled"
         rigid = backend.get_state_views()
         state = backend.get_deformable_views("solid")
         sheet = backend.get_deformable_views("shell")

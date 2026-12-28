@@ -2,14 +2,51 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 
+from unisim.backend.deformable import deformable_slices
 from unisim.scene.deformables import DeformableMesh
 
-from .deformable import add_deformable_mesh
+
+def add_deformable_mesh(builder: Any, wp: Any, mesh: DeformableMesh, radius: float) -> None:
+    """Author one portable mesh using the native material and connectivity mapping."""
+    start = builder.particle_count
+    mu, lam = mesh.lame_parameters
+    arguments = dict(
+        pos=wp.vec3(0.0),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        scale=1.0,
+        vertices=mesh.vertices.tolist(),
+        indices=mesh.elements.ravel().tolist(),
+        label=mesh.name,
+        particle_radius=radius,
+    )
+    if mesh.is_volume:
+        builder.add_soft_mesh(
+            **arguments,
+            density=mesh.density,
+            k_mu=mu,
+            k_lambda=lam,
+        )
+    else:
+        assert mesh.thickness is not None
+        # Plane-stress membrane moduli integrated through thickness.
+        thickness = mesh.thickness
+        plane_lambda = mesh.youngs_modulus * mesh.poisson_ratio / (1 - mesh.poisson_ratio**2)
+        builder.add_cloth_mesh(
+            **arguments,
+            density=mesh.density * thickness,
+            tri_ke=mu * thickness,
+            tri_ka=plane_lambda * thickness,
+            edge_ke=mesh.youngs_modulus * thickness**3 / (12 * (1 - mesh.poisson_ratio**2)),
+        )
+    end = builder.particle_count
+    if end - start != len(mesh.vertices):
+        raise RuntimeError(f"Newton changed the vertex count of {mesh.name!r}")
 
 
 class CoupledDeformables:
@@ -44,12 +81,7 @@ class CoupledDeformables:
         self.views: dict[str, dict[str, Any]] = {}
         self.rest: dict[str, Any] = {}
         self.forces: dict[str, Any] = {}
-        self._slices: dict[str, slice] = {}
-        offset = 0
-        for mesh in meshes:
-            self._slices[mesh.name] = slice(offset, offset + len(mesh.vertices))
-            offset += len(mesh.vertices)
-        self.vertices_per_env = offset
+        self._slices, self.vertices_per_env = deformable_slices(meshes)
         self.force_storage: Any = None
         self.solver: Any = None
 
@@ -93,6 +125,7 @@ class CoupledDeformables:
                 particle_enable_self_contact=True,
                 particle_self_contact_radius=2 * self.radius,
                 particle_self_contact_margin=self.margin,
+                rigid_body_particle_contact_buffer_size=max(256, self.vertices_per_env),
                 rigid_contact_hard=False,
             )
 
@@ -154,9 +187,6 @@ class CoupledDeformables:
         self.warp.copy(state.particle_f, self.force_storage)
         self.solver.step(state, state_out, control, None, dt)
 
-    def reset(self, state: Any, world_mask: Any = None, flags: int | None = None) -> None:
-        self.solver.reset(state, world_mask=world_mask, flags=flags)
-
     def restore_rows(self, rows: Any) -> None:
         import torch
 
@@ -172,6 +202,3 @@ class CoupledDeformables:
         with torch.no_grad():
             views["positions"][rows] = positions
             views["velocities"][rows] = velocities
-
-    def get_views(self, name: str) -> Mapping[str, Any]:
-        return dict(self.views[name])

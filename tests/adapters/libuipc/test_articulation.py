@@ -168,6 +168,24 @@ def test_hinge_fixed_child_reset_and_limit(runtime, tmp_path):
     np.testing.assert_allclose(device_derivatives.cpu(), derivatives, atol=1e-9)
 
 
+def test_hinge_projection_crosses_rest_branch_cut() -> None:
+    sdk = pytest.importorskip("uipc")
+    mujoco = pytest.importorskip("mujoco")
+    model = mujoco.MjModel.from_xml_string(_HINGE.replace("-.6 .6", "-.02 3.8"))
+    articulation = Articulation(sdk, mujoco, model, 4)
+    qpos = np.array([[0.0], [3.12], [3.25], [3.8]])
+    qvel = np.full_like(qpos, 0.25)
+    matrices, derivatives = articulation._forward(qpos, qvel)
+    positions, velocities = articulation._project(
+        matrices, derivatives, np, articulation._projection_tables()
+    )
+    np.testing.assert_allclose(positions, qpos, atol=1e-10)
+    np.testing.assert_allclose(velocities, qvel, atol=1e-10)
+    model.jnt_range[0] = [-np.pi, np.pi]
+    with pytest.raises(NotImplementedError, match="shorter than one turn"):
+        Articulation(sdk, mujoco, model, 4)
+
+
 def test_coupled_materializer_rejects_multijoint_bodies(runtime):
     sdk, mujoco = runtime
     source = """

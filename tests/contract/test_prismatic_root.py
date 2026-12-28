@@ -7,7 +7,13 @@ import pytest
 
 from unisim.dr.types import ModelSourceDescriptor
 from unisim.scene import SceneCfg
-from unisim.scene.entities import EntityStatePatch, SceneEntitySpec, SceneResetRequest
+from unisim.scene.entities import (
+    EntityInitialState,
+    EntityStatePatch,
+    PrismaticDrive,
+    SceneEntitySpec,
+    SceneResetRequest,
+)
 from unisim.scene.mjcf_compiler import compose_scene
 
 mujoco = pytest.importorskip("mujoco")
@@ -51,6 +57,8 @@ def _scene(path: str, **rail) -> SceneCfg:
                 root_mode="prismatic",
                 root_axis=rail.get("axis", (0.0, 0.0, 1.0)),
                 root_range=rail.get("range", (-0.1, 0.2)),
+                root_drive=rail.get("drive", PrismaticDrive("lift", 2000, 80, 100)),
+                initial_state=rail.get("state", EntityInitialState()),
             ),
         )
     )
@@ -84,6 +92,7 @@ def test_rail_axis_and_travel_follow_the_declaration(arm):
     lift = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "arm/lift")
     np.testing.assert_allclose(model.jnt_axis[lift], [-1, 0, 0])
     np.testing.assert_allclose(model.jnt_range[lift], [-0.03, 0.15])
+    assert composed.content_identity != compose_scene(_scene(arm), 1, 0.005).content_identity
 
 
 def test_asset_follows_the_rail(arm):
@@ -97,6 +106,57 @@ def test_asset_follows_the_rail(arm):
     data.qpos[model.jnt_qposadr[lift]] = 0.07
     mujoco.mj_forward(model, data)
     np.testing.assert_allclose(data.xpos[body] - rest, [0.07, 0, 0], atol=1e-9)
+
+
+def test_rotated_mount_applies_pose_once_and_preserves_keyframes(arm):
+    from pathlib import Path
+
+    source = Path(arm)
+    source.write_text(
+        source.read_text().replace(
+            "</mujoco>", '<keyframe><key name="home" qpos=".2" ctrl=".3"/></keyframe></mujoco>'
+        )
+    )
+    half = np.sqrt(0.5)
+    scene = _scene(
+        arm,
+        axis=(-2, 0, 0),
+        state=EntityInitialState((0, 0, 0.1), (half, 0, half, 0)),
+        drive=PrismaticDrive("slide", 750, 14, 25),
+    )
+    composed = compose_scene(scene, 1, 0.005)
+    model = composed.model
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, 0)
+    np.testing.assert_allclose(data.qpos, [0, 0.2])
+    np.testing.assert_allclose(data.ctrl, [0, 0.3])
+    np.testing.assert_allclose(model.actuator("arm/slide").forcerange, [-25, 25])
+    np.testing.assert_allclose(model.actuator("arm/slide").biasprm[:3], [0, -750, -14])
+    for distance in (0.0, 0.12):
+        data.qpos[0] = distance
+        mujoco.mj_forward(model, data)
+        np.testing.assert_allclose(data.body("arm/base").xpos, [0, 0, 0.1 + distance], atol=1e-9)
+        np.testing.assert_allclose(data.body("arm/slide_mount").xpos, [0, 0, 0.1])
+
+
+def test_worker_source_contains_matching_slide(arm):
+    import xml.etree.ElementTree as ET
+
+    from unisim.backend.subprocess_ipc.scene_materialization import prepare_worker_scene
+
+    worker = prepare_worker_scene(_scene(arm), 2, 0.005)
+    try:
+        entry = worker.payload["scene_entities"][0]
+        xml = ET.parse(entry["sources"][0])
+        for name, axis in [("lift", [0, 0, 1]), ("shoulder", [0, 1, 0])]:
+            joint = xml.find(f"./worldbody//joint[@name='{name}']")
+            np.testing.assert_allclose(np.fromstring(joint.attrib["axis"], sep=" "), axis)
+        source = mujoco.MjModel.from_xml_path(entry["sources"][0])
+        np.testing.assert_allclose(source.joint("lift").axis, [0, 0, 1])
+        assert entry["variants"][0]["joint_names"] == ["lift", "shoulder"]
+        np.testing.assert_allclose(entry["variants"][0]["dof_stiffness"], [2000, 50])
+    finally:
+        worker.close()
 
 
 def test_prismatic_rejects_a_root_that_already_carries_a_joint(tmp_path):
@@ -115,6 +175,22 @@ def test_prismatic_rejects_a_root_that_already_carries_a_joint(tmp_path):
 
 
 def test_declaration_is_validated():
+    with pytest.raises(ValueError, match="articulation"):
+        SceneEntitySpec("x", ModelSourceDescriptor("a.xml"), root_mode="prismatic", kind="rigid")
+    with pytest.raises(ValueError, match="root_drive"):
+        SceneEntitySpec(
+            "x",
+            ModelSourceDescriptor("a.xml"),
+            root_mode="prismatic",
+            root_axis=(1, 0, 0),
+            root_range=(-0.1, 0.1),
+        )
+    with pytest.raises(ValueError, match="mount_inertia"):
+        PrismaticDrive("lift", 100, 2, 10, mount_mass=1)
+    with pytest.raises(ValueError, match="force_limit"):
+        PrismaticDrive("lift", 100, 2, -10)
+    with pytest.raises(ValueError, match="invalid prismatic kp"):
+        PrismaticDrive("lift", float("nan"), 2, 10)
     with pytest.raises(ValueError, match="root_axis"):
         SceneEntitySpec(
             "x", ModelSourceDescriptor("a.xml"), root_mode="prismatic", root_range=(0.0, 1.0)

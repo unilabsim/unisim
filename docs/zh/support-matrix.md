@@ -17,7 +17,7 @@
 | IsaacGym | `unisim.IsaacGymBackend` | `uv sync --extra isaacgym`（空 extra）加专用 Python 3.8 worker | available |
 | IsaacSim | `unisim.IsaacSimBackend` | `uv sync --extra isaacsim`（空 extra）加专用 IsaacSim 或 IsaacLab worker | available |
 
-Newton VBD、Isaac Sim PhysX、libuipc 和 SuperDex 的独立有限元配置，以及 Newton、Isaac Sim、libuipc、Genesis 和 EnJade 的刚柔耦合训练配置，见[软体仿真](deformable-simulation.md)。每个刚柔耦合适配器都提供后端无关的 `deformable:<mesh>` 和 `vertex:<mesh>:<i>` 派生命名传感器。
+Newton、Isaac Sim、libuipc 和 EnJade 的刚柔耦合训练配置见[软体仿真](deformable-simulation.md)。每个刚柔耦合适配器都提供后端无关的 `deformable:<mesh>` 和 `vertex:<mesh>:<i>` 派生命名传感器。
 
 Motrix GPU（`motrix_gpu`）支持单机器人整体 MJCF 和任务片段训练，提供 CUDA Torch 状态、命名传感器、连杆跟踪、选行与 packed reset，并支持固定宽度重置掩码的外部 Torch CUDA Graph。常规步进通过 CUDA event 对专用 Warp stream 排序。选行重置会刷新运动学，姿态相关传感器随之更新，加速度和接触值来自上一个已求解子步。几何体对的 `data="found"` 接触传感器返回标量标志。根据模型可支持关节驱动增益、连杆质量和质心、几何体摩擦的重置随机化。暂不支持 portable entities、固定变体、生成地形或 host 控制回调。`motrix-gpu` extra 固定 `warp-lang==1.17.0`，因此不能与 `mjwarp` extra（`warp-lang>=1.20`）安装到同一环境。
 
@@ -138,10 +138,10 @@ Drake 适配器转发可选的引擎物理配置：`create_backend("drake", ...,
 <!-- semantic-inventory:start -->
 | Feature | mujoco | motrix | motrix_gpu | drake | mjwarp | enjade | newton | libuipc | superdex | genesis | isaacgym | isaacsim |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `asset.mjcf` | exact | exact | exact | exact | exact | unsupported | exact | exact | exact | exact | exact | exact |
+| `asset.mjcf` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
 | `asset.urdf` | unknown | unknown | unknown | unknown | unknown | exact | unknown | unsupported | unknown | unknown | unsupported | unsupported |
 | `entity.single_articulation` | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact | exact |
-| `entity.multiple` | exact* | exact* | unsupported | exact* | exact* | unsupported | exact* | exact* | exact* | exact* | exact* | exact* |
+| `entity.multiple` | exact* | exact* | unsupported | exact* | exact* | exact* | exact* | exact* | exact* | exact* | exact* | exact* |
 | `entity.gravity_disable` | unsupported* | unknown | unknown | unknown | unsupported* | unsupported | unknown | unsupported | unknown | unknown | exact* | exact* |
 | `entity.joint_velocity_limit` | unsupported* | unknown | unknown | unknown | unsupported* | unsupported | unknown | unsupported | unknown | unknown | unsupported* | exact* |
 | `root.free` | exact | exact* | exact | exact | exact | exact* | exact | unsupported | exact | exact | exact | exact |
@@ -152,7 +152,7 @@ Drake 适配器转发可选的引擎物理配置：`create_backend("drake", ...,
 | `actuator.motor` | exact | unknown | exact | unknown | exact | exact* | exact | unsupported | exact | unsupported | unsupported | unsupported |
 | `actuator.position` | exact | exact | unknown | unknown | exact | exact* | unknown | exact | unknown | exact | exact | exact |
 | `collision.rigid` | exact | exact | exact | exact | exact | exact | exact | exact | approximate* | exact | exact | exact |
-| `collision.self` | exact* | unknown | unknown | unknown | exact* | unsupported | unknown | unsupported | unknown | unknown | exact* | exact* |
+| `collision.self` | exact* | unknown | unknown | unknown | exact* | exact* | unknown | unsupported | unknown | unknown | exact* | exact* |
 | `collision.exclude` | exact* | unknown | unknown | unknown | exact* | unsupported | exact* | unsupported | unknown | unknown | unknown | unknown |
 | `contact.query` | exact | exact | unknown | unknown | exact | exact | exact | unsupported | approximate* | approximate* | approximate* | approximate* |
 | `terrain.heightfield` | exact | exact | unknown | unknown | exact | unsupported | unknown | unsupported | unsupported | unknown | unknown | unknown |

@@ -22,6 +22,7 @@ import numpy as np
 from unisim.backend.isaacsim.deformable_worker import (
     author_deformable_meshes,
     bind_deformable_meshes,
+    write_nodal_rows,
 )
 from unisim.backend.isaacsim.physx_solver import (
     PHYSX_SOLVER_AUTHORED_FIELDS,
@@ -192,7 +193,8 @@ def _raw_usd_request(
         "expanded_source_sha256": source_digest,
         "converter": "MjcfConverter",
         "importer": {
-            "fix_base": entity.kind == "articulation" and entity.root_mode == "fixed",
+            "fix_base": entity.kind == "articulation"
+            and entity.root_mode in {"fixed", "prismatic"},
             "import_sites": False,
             "import_inertia_tensor": True,
             "link_density": 0.0,
@@ -239,7 +241,9 @@ def _role_usd_request(
             "schema_version": ROLE_USD_CACHE_SCHEMA_VERSION,
             "variant_metadata": True,
             "remove_joints": entity.kind == "rigid",
-            "articulation_root": "root-prim" if entity.root_mode == "fixed" else "imported",
+            "articulation_root": "root-prim"
+            if entity.root_mode in {"fixed", "prismatic"}
+            else "imported",
             "disable_converter_drives": True,
             # Opt-in only: equal initial friction values share one PhysX
             # material.  Reset writes must preserve that invariant fail-closed.
@@ -928,7 +932,7 @@ def _bake(
             raise RuntimeError(
                 f"entity {entity.name} has ambiguous articulation roots: {articulation_roots}"
             )
-        if entity.root_mode == "fixed":
+        if entity.root_mode in {"fixed", "prismatic"}:
             # A world joint attached to an API-bearing rigid link remains a
             # floating articulation constrained by a maximal-coordinate joint.
             # PhysX recognizes a fixed-base tree when the root API is on the
@@ -1775,7 +1779,7 @@ def _inspect_role(
                 f"entity {entity.name} has ambiguous articulation roots: {articulation_roots}"
             )
         articulation_root = articulation_roots[0]
-        if entity.root_mode == "fixed":
+        if entity.root_mode in {"fixed", "prismatic"}:
             if articulation_root != root_path:
                 raise RuntimeError(f"fixed entity {entity.name} has no root-prim articulation")
             relative = ""
@@ -2016,6 +2020,7 @@ class SceneWorkerContext:
             carb.settings.get_settings().set_bool("/persistent/physics/enableDeformableBeta", True)
         enable_extension("isaacsim.asset.importer.mjcf")
         import isaacsim.asset.importer.mjcf  # noqa: F401
+
         self.gravity = np.asarray(payload["gravity"], dtype=np.float64)
         if self.gravity.shape != (3,) or not np.isfinite(self.gravity).all():
             raise ValueError("invalid gravity")
@@ -2098,7 +2103,7 @@ class SceneWorkerContext:
                             asset_path=source,
                             fix_base=(
                                 raw_entity.kind == "articulation"
-                                and raw_entity.root_mode == "fixed"
+                                and raw_entity.root_mode in {"fixed", "prismatic"}
                             ),
                             import_sites=False,
                             import_inertia_tensor=True,
@@ -2338,6 +2343,13 @@ class SceneWorkerContext:
                         init_state=ArticulationCfg.InitialStateCfg(
                             pos=tuple(entry["initial_pose"][:3]),
                             rot=tuple(entry["initial_pose"][3:]),
+                            # IsaacLab validates joint limits before the first
+                            # per-environment commit. Seed from the compiled
+                            # first row rather than assuming zero is legal.
+                            joint_pos={
+                                joint.name: float(payload["initial_qpos"][0][joint.qpos_indices[0]])
+                                for joint in entity.joints
+                            },
                         ),
                         spawn=None,
                         actuators=actuators,
@@ -2504,7 +2516,7 @@ class SceneWorkerContext:
             )
             native_joints = list(asset.joint_names) if entity.kind == "articulation" else []
             if entity.kind == "articulation" and (
-                bool(asset.is_fixed_base) != (entity.root_mode == "fixed")
+                bool(asset.is_fixed_base) != (entity.root_mode in {"fixed", "prismatic"})
             ):
                 raise RuntimeError("native articulation root mode differs from declaration")
             joints = self.renderer._build_permutation(
@@ -2633,7 +2645,7 @@ class SceneWorkerContext:
         from pxr import Gf, Usd, UsdGeom, UsdPhysics
 
         for entity, asset in zip(self.layout.entities, self.assets):
-            if entity.kind != "articulation" or entity.root_mode != "fixed":
+            if entity.kind != "articulation" or entity.root_mode not in {"fixed", "prismatic"}:
                 continue
             for path in self.entity_paths[entity.name]:
                 prim = asset.stage.GetPrimAtPath(path)
@@ -3159,21 +3171,17 @@ class SceneWorkerContext:
             if name is not None and name != mesh_name:
                 continue
             native_rows = index.index_select(0, rows)
-            indices = native_rows.to(dtype=self.torch.int32)
             origins = self._deformable_origins.index_select(0, rows)
-            positions = view.get_simulation_nodal_positions().clone()
-            velocities = view.get_simulation_nodal_velocities().clone()
             if name is None:
-                positions[native_rows] = rest[None] + origins
-                velocities[native_rows] = 0.0
+                positions = rest[None] + origins
+                velocities = 0.0
             else:
                 arena = self._cuda_ipc
                 assert arena is not None
                 count = int(rows.shape[0])
-                positions[native_rows] = arena.reset_nodal_positions[:count, part] + origins
-                velocities[native_rows] = arena.reset_nodal_velocities[:count, part]
-            view.set_simulation_nodal_positions(positions, indices)
-            view.set_simulation_nodal_velocities(velocities, indices)
+                positions = arena.reset_nodal_positions[:count, part] + origins
+                velocities = arena.reset_nodal_velocities[:count, part]
+            write_nodal_rows(view, native_rows, positions, velocities)
 
     def _publish_cuda_deformables(self, rows: Any | None = None) -> None:
         arena = self._cuda_ipc
@@ -3475,7 +3483,7 @@ class SceneWorkerContext:
             self.slots["contact_force"][mapping["env"], mapping["body"]] = net
 
     def set_state(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Translate only the model-file wire; native reset always uses reset_entities."""
+        """Apply selected shared-memory rows or translate a model-file reset."""
         if self.model_file_projection is None:
             raise NotImplementedError("mapped scenes require RESET_ENTITIES")
         count = payload["count"]
@@ -3628,7 +3636,9 @@ class SceneWorkerContext:
                     native_rows, dtype=self.torch.long, device=self.device
                 )
                 if rmask[index, 0] and (
-                    entity.root_mode != "fixed" or initializing and entity.kind == "rigid"
+                    entity.root_mode not in {"fixed", "prismatic"}
+                    or initializing
+                    and entity.kind == "rigid"
                 ):
                     pose = roots[:, index, :7].copy()
                     pose[:, :3] += self.origins[ids]
@@ -4224,7 +4234,7 @@ class SceneWorkerContext:
             )
             if selected and entity.name not in names:
                 raise ValueError("reset mask writes undeclared entity")
-            if entity.root_mode == "fixed" and rmask[index].any():
+            if entity.root_mode in {"fixed", "prismatic"} and rmask[index].any():
                 raise ValueError("fixed root cannot be reset")
             if entity.root_mode == "kinematic" and rmask[index, 1]:
                 raise ValueError("kinematic root velocity cannot be reset")

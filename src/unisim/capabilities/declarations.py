@@ -18,7 +18,7 @@ from unisim.dr.interval import INTERVAL_TERM_SPECS
 from unisim.dr.types import DomainRandomizationCapabilities
 
 if TYPE_CHECKING:
-    from unisim.backend.base import SimBackend
+    from unisim.backend.base import SimBackend, TensorLifecycleCapabilities
 
 
 class SupportLevel(str, Enum):
@@ -280,13 +280,22 @@ def backend_capabilities(backend: SimBackend, *, profile: str = "default") -> Ca
     from unisim.dr.types import _RESET_TERM_NAMES, FixedVariantLayout
     from unisim.manifest import ADAPTER_SPECS
 
-    from .inventory import get_adapter_capabilities
+    from .inventory import _adapter_capabilities
 
+    actual_profile = backend.get_import_report().profile
+    if profile == "default":
+        profile = actual_profile
+    matches = profile == actual_profile
+    tensor = backend.get_tensor_capabilities() if matches else None
     if backend.backend_type in {spec.name for spec in ADAPTER_SPECS}:
-        report = get_adapter_capabilities(backend.backend_type, profile=profile)
+        report = _adapter_capabilities(
+            backend.backend_type,
+            profile,
+            lifecycle=tensor,
+            has_meshes=bool(backend.get_deformable_names()) if matches else None,
+        )
     else:
         report = CapabilityReport(CapabilityScope(backend.backend_type, profile))
-    actual_profile = backend.get_import_report().profile
     perception = backend.get_perception_capabilities(profile=profile)
     if profile != actual_profile:
         unknown = {
@@ -299,9 +308,7 @@ def backend_capabilities(backend: SimBackend, *, profile: str = "default") -> Ca
         }
         return replace(report, declarations=tuple(unknown.values()))
     declarations = {item.feature: item for item in (*report.declarations, *perception.declarations)}
-    deformable = backend.get_deformable_capabilities()
-    declarations.update((item.feature, item) for item in deformable.declarations)
-    tensor = backend.get_tensor_capabilities()
+    assert tensor is not None
     dr = backend.get_dr_capabilities()
     play = backend.get_play_capabilities()
     source = CapabilityEvidence("source", "SimBackend.get_dr_capabilities", report.scope)
@@ -338,7 +345,24 @@ def backend_capabilities(backend: SimBackend, *, profile: str = "default") -> Ca
             bool(getattr(play, field.name)),
             play_source,
         )
-    tensor_source = CapabilityEvidence("source", "SimBackend.get_tensor_capabilities", report.scope)
+    declarations.update(_tensor_declarations(tensor, report.scope))
+    # The perception projections are derived from the methods this backend
+    # implements and from its instance limits, so they replace the reviewed
+    # class-level inventory of the adapter.
+    perception_source = CapabilityEvidence(
+        "source", "SimBackend.get_perception_capabilities", report.scope
+    )
+    for item in perception.declarations:
+        declarations[item.feature] = replace(item, evidence=(perception_source,))
+    return replace(report, declarations=tuple(declarations.values()))
+
+
+def _tensor_declarations(
+    tensor: TensorLifecycleCapabilities, scope: CapabilityScope
+) -> dict[str, CapabilityDeclaration]:
+    """Project the same lifecycle flags for static profiles and live instances."""
+    declarations: dict[str, CapabilityDeclaration] = {}
+    tensor_source = CapabilityEvidence("source", "SimBackend.get_tensor_capabilities", scope)
 
     def declare_tensor(feature: str, supported: bool, detail: str = "") -> None:
         reason = "Derived from authoritative SimBackend.get_tensor_capabilities"
@@ -359,6 +383,7 @@ def backend_capabilities(backend: SimBackend, *, profile: str = "default") -> Ca
     for feature, supported in (
         ("tensor.state_views", tensor.state_views),
         ("tensor.sensor_views", tensor.sensor_views),
+        ("tensor.tracked_body_views", tensor.tracked_body_views),
         ("tensor.stepping", tensor.stepping),
         ("tensor.generalized_force_injection", tensor.generalized_force_injection),
         ("tensor.selected_reset", tensor.selected_reset),
@@ -401,12 +426,4 @@ def backend_capabilities(backend: SimBackend, *, profile: str = "default") -> Ca
         bool(tensor.torch_devices),
         ", ".join(tensor.torch_devices),
     )
-    # The perception projections are derived from the methods this backend
-    # implements and from its instance limits, so they replace the reviewed
-    # class-level inventory of the adapter.
-    perception_source = CapabilityEvidence(
-        "source", "SimBackend.get_perception_capabilities", report.scope
-    )
-    for item in perception.declarations:
-        declarations[item.feature] = replace(item, evidence=(perception_source,))
-    return replace(report, declarations=tuple(declarations.values()))
+    return declarations

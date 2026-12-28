@@ -112,6 +112,17 @@ def test_unsupported_tensor_lifecycle_rejects_packed_reset_declaration() -> None
         )
 
 
+def test_committed_tables_are_snapshotted_at_binding() -> None:
+    backend = _ComposerBackend()
+    gains = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+    expected = gains.clone()
+    transaction = PackedResetTransaction(backend, committed_fields={RESET_TERM_KP: gains})
+    gains.zero_()
+    torch.testing.assert_close(transaction.baseline(RESET_TERM_KP), expected)
+    with pytest.raises(ValueError, match="committed"):
+        PackedResetTransaction(backend, committed_fields={RESET_TERM_KP: gains[0]})
+
+
 def test_composer_merges_columns_and_promotes_baselines() -> None:
     backend = _ComposerBackend()
     transaction = PackedResetTransaction(backend)

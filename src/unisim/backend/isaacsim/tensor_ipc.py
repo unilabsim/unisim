@@ -30,7 +30,8 @@ from unisim.backend.subprocess_ipc.cuda_ipc import (
     CudaIpcTransport,
 )
 
-ISAACSIM_TENSOR_SCHEMA_VERSION = 5
+ISAACSIM_TENSOR_SCHEMA_VERSION = 4
+ISAACSIM_NODAL_SCHEMA_VERSION = 5
 ISAACSIM_CUDA_ATTACH = "TENSOR_CUDA_ATTACH"
 ISAACSIM_CUDA_STEP = "TENSOR_CUDA_STEP"
 ISAACSIM_CUDA_RESET = "TENSOR_CUDA_RESET"
@@ -238,8 +239,12 @@ class IsaacSimCudaArenaLayout:
     def dtypes(self) -> dict[str, str]:
         return {name: "int64" if name == "reset_env_indices" else "float32" for name in self.shapes}
 
+    @property
+    def schema_version(self) -> int:
+        return ISAACSIM_NODAL_SCHEMA_VERSION if self.nnode else ISAACSIM_TENSOR_SCHEMA_VERSION
+
     def to_wire(self) -> dict[str, int]:
-        return {
+        wire = {
             "num_envs": self.num_envs,
             "nq": self.nq,
             "nv": self.nv,
@@ -256,43 +261,34 @@ class IsaacSimCudaArenaLayout:
             "body_state_offset": self.body_state_offset,
             "sensor_state_offset": self.sensor_state_offset,
             "size_bytes": self.size_bytes,
-            "nnode": self.nnode,
-            "nodal_positions_offset": self.nodal_positions_offset,
-            "nodal_velocities_offset": self.nodal_velocities_offset,
-            "reset_nodal_positions_offset": self.reset_nodal_positions_offset,
-            "reset_nodal_velocities_offset": self.reset_nodal_velocities_offset,
         }
+        if self.nnode:
+            wire.update(
+                nnode=self.nnode,
+                nodal_positions_offset=self.nodal_positions_offset,
+                nodal_velocities_offset=self.nodal_velocities_offset,
+                reset_nodal_positions_offset=self.reset_nodal_positions_offset,
+                reset_nodal_velocities_offset=self.reset_nodal_velocities_offset,
+            )
+        return wire
 
     @classmethod
     def from_wire(cls, value: Any) -> "IsaacSimCudaArenaLayout":
-        if not isinstance(value, dict) or set(value) != {
-            "num_envs",
-            "nq",
-            "nv",
-            "nu",
-            "nbody",
-            "qpos_offset",
-            "qvel_offset",
-            "ctrl_offset",
-            "reset_env_indices_offset",
-            "reset_qpos_offset",
-            "reset_qvel_offset",
-            "reset_kp_offset",
-            "reset_kd_offset",
-            "body_state_offset",
-            "sensor_state_offset",
-            "size_bytes",
-            "nnode",
-            "nodal_positions_offset",
-            "nodal_velocities_offset",
-            "reset_nodal_positions_offset",
-            "reset_nodal_velocities_offset",
-        }:
-            raise ValueError("malformed IsaacSim CUDA arena layout")
-        layout = cls(**{key: value[key] for key in value})
-        if layout != cls.create(
-            layout.num_envs, layout.nq, layout.nv, layout.nu, layout.nbody, layout.nnode
+        if (
+            not isinstance(value, dict)
+            or not {"num_envs", "nq", "nv", "nu", "nbody"} <= value.keys()
+            or any(type(item) is not int for item in value.values())
         ):
+            raise ValueError("malformed IsaacSim CUDA arena layout")
+        layout = cls.create(
+            value["num_envs"],
+            value["nq"],
+            value["nv"],
+            value["nu"],
+            value["nbody"],
+            value.get("nnode", 0),
+        )
+        if layout.to_wire() != value:
             raise ValueError("IsaacSim CUDA arena layout offsets are not canonical")
         return layout
 
@@ -566,7 +562,7 @@ class HostCudaIpcArena:
             and self._reset_event is not None
         )
         return {
-            "schema_version": ISAACSIM_TENSOR_SCHEMA_VERSION,
+            "schema_version": self.layout.schema_version,
             "device_uuid": self._transport.identity.uuid,
             "device_index": self._device_index,
             "layout": self.layout.to_wire(),
@@ -686,14 +682,14 @@ class WorkerCudaIpcArena:
             "sensors",
         }:
             raise ValueError("malformed IsaacSim CUDA IPC arena descriptor")
+        layout = IsaacSimCudaArenaLayout.from_wire(payload["layout"])
         schema_version = payload["schema_version"]
         if (
             isinstance(schema_version, bool)
             or not isinstance(schema_version, int)
-            or schema_version != ISAACSIM_TENSOR_SCHEMA_VERSION
+            or schema_version != layout.schema_version
         ):
             raise ValueError("unsupported IsaacSim CUDA IPC schema version")
-        layout = IsaacSimCudaArenaLayout.from_wire(payload["layout"])
         payload_device_index = payload["device_index"]
         device_uuid = payload["device_uuid"]
         if (

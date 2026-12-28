@@ -13,13 +13,14 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from unisim.backend.base import (
+    TRACKED_BODY_SENSOR_FIELDS,
     CameraCfg,
     PhysicsStateLayout,
     PlayCapabilities,
@@ -33,8 +34,10 @@ from unisim.backend.base import (
     TensorProcessTopology,
     TrackedBodyStateViews,
     normalize_play_render_mode,
+    parse_tracked_body_sensor,
     validate_torch_device,
 )
+from unisim.backend.deformable import deformable_slices, deformable_tensor_rows
 from unisim.backend.isaacgym.backend import IsaacGymWorkerError
 from unisim.backend.playback import display_available
 from unisim.backend.subprocess_ipc import protocol
@@ -54,8 +57,7 @@ from unisim.backend.subprocess_ipc.sensors import (
     SceneSensorSpec,
     UnsupportedSensorSpec,
 )
-from unisim.capabilities.declarations import CapabilityReport
-from unisim.capabilities.deformables import get_deformable_capabilities
+from unisim.capabilities.inspection import ImportReport
 from unisim.dr._host import interval_payload_to_host, reset_payload_to_host_dict
 from unisim.dr.interval import (
     INTERVAL_TERM_BODY_FORCE,
@@ -85,7 +87,11 @@ from unisim.scene.entities import SceneResetRequest
 from unisim.utils.progress import progress_enabled
 
 from .deformable import deformable_mesh_payload
-from .dependencies import build_worker_env, resolve_isaacsim_runtime
+from .dependencies import (
+    WORKER_PATH,
+    build_worker_env,
+    resolve_isaacsim_runtime,
+)
 from .physx_solver import PHYSX_SOLVER_AUTHORED_FIELDS, PhysxSolverConfig, solver_value_matches
 from .raw_usd_cache import resolve_raw_usd_cache_root, resolve_role_usd_cache_root
 from .tensor_ipc import (
@@ -100,8 +106,6 @@ from .tensor_ipc import (
     require_cuda_tensor_of_dtype,
 )
 
-_MODULE_DIR = Path(__file__).resolve().parent
-_WORKER_PATH = _MODULE_DIR / "worker.py"
 _NATIVE_GEOMETRY_AUDIT_FIELDS = frozenset(
     (
         "schema_version",
@@ -220,17 +224,16 @@ class IsaacSimBackend(MjcfSubprocessBackend):
                 f"share_friction_materials must be a boolean, got {share_friction_materials!r}"
             )
         self._deformable_meshes = getattr(scene, "deformable_meshes", ())
-        self._deformable_slices: dict[str, slice] = {}
-        node_count = 0
+        if self._deformable_meshes:
+            self._import_report = ImportReport.unknown(
+                self._BACKEND_TYPE, profile=scene.capability_profile
+            )
         if self._deformable_meshes and (
             not tensor_cuda_ipc or not getattr(scene, "entity_assets", ())
         ):
             raise NotImplementedError(
                 "IsaacSim coupled deformables require mapped entity_assets and tensor_cuda_ipc=True"
             )
-        for mesh in self._deformable_meshes:
-            self._deformable_slices[mesh.name] = slice(node_count, node_count + len(mesh.vertices))
-            node_count += len(mesh.vertices)
         self._share_friction_materials = share_friction_materials
         if env_spacing is not None:
             if isinstance(env_spacing, bool) or not isinstance(env_spacing, (int, float)):
@@ -287,7 +290,11 @@ class IsaacSimBackend(MjcfSubprocessBackend):
             raise NotImplementedError(
                 "IsaacSim CUDA IPC tensor lifecycle requires a mapped Manager-Based scene"
             )
+        from unisim.backend.model_index import compiled_site_ids
+
+        self._site_ids = {}
         if self._entity_scene is not None:
+            self._site_ids = compiled_site_ids(self._entity_scene.owner.model)
             self._validate_playback_joint_order()
             self._model_file_playback_layout: PhysicsStateLayout | None = None
         else:
@@ -313,7 +320,7 @@ class IsaacSimBackend(MjcfSubprocessBackend):
         self._resolved_render_mode = mode
         raw_usd_cache_root = resolve_raw_usd_cache_root()
         role_usd_cache_root = resolve_role_usd_cache_root()
-        return {
+        payload: dict[str, Any] = {
             "render_mode": mode,
             "render_width": self._render_width,
             "render_height": self._render_height,
@@ -328,10 +335,12 @@ class IsaacSimBackend(MjcfSubprocessBackend):
                 None if role_usd_cache_root is None else str(role_usd_cache_root)
             ),
             "tensor_cuda_ipc": getattr(self, "_tensor_cuda_ipc_requested", False),
-            "deformable_meshes": deformable_mesh_payload(getattr(self, "_deformable_meshes", ())),
             "share_friction_materials": getattr(self, "_share_friction_materials", False),
             "env_spacing": getattr(self, "_env_spacing", 2.0),
         }
+        if self._deformable_meshes:
+            payload["deformable_meshes"] = deformable_mesh_payload(self._deformable_meshes)
+        return payload
 
     def _worker_configuration_requested(self) -> dict[str, Any]:
         return self._physx_solver.to_payload()
@@ -357,6 +366,10 @@ class IsaacSimBackend(MjcfSubprocessBackend):
 
     def _capture_entity_report(self, meta: dict[str, Any]) -> None:
         super()._capture_entity_report(meta)
+        if self._deformable_meshes:
+            self._import_report = replace(
+                self._import_report, profile=self._scene.capability_profile
+            )
         if self._tensor_cuda_ipc_requested:
             self._slots.clear()
 
@@ -1102,7 +1115,7 @@ class IsaacSimBackend(MjcfSubprocessBackend):
         self._body_wrench_pending = bool(np.any(self._staged_body_wrench))
 
     def _worker_entrypoint(self) -> Path:
-        return _WORKER_PATH
+        return WORKER_PATH
 
     def _resolve_worker_runtime(self) -> Any:
         return resolve_isaacsim_runtime()
@@ -1144,6 +1157,7 @@ class IsaacSimBackend(MjcfSubprocessBackend):
             reset_randomization=True,
             device_reset_randomization=True,
             packed_reset=True,
+            packed_scene_reset=bool(self._deformable_meshes),
             packed_reset_fields=frozenset({RESET_TERM_KP, RESET_TERM_KD}),
             mask_selected_reset=True,
             torch_devices=("cuda",),
@@ -1223,17 +1237,14 @@ class IsaacSimBackend(MjcfSubprocessBackend):
         assert self._entity_scene is not None
         layout = self._entity_scene.layout
         sensor_descriptors = self._cuda_sensor_descriptors()
+        self._deformable_slices, node_count = deformable_slices(self._deformable_meshes)
         arena = HostCudaIpcArena(
             num_envs=self._num_envs,
             nq=layout.nq,
             nv=layout.nv,
             nu=layout.nu,
             nbody=layout.nbody,
-            **(
-                {"nnode": sum(len(mesh.vertices) for mesh in self._deformable_meshes)}
-                if getattr(self, "_deformable_meshes", ())
-                else {}
-            ),
+            nnode=node_count,
             device="cuda",
         )
         try:
@@ -1406,27 +1417,21 @@ class IsaacSimBackend(MjcfSubprocessBackend):
         )
         descriptors = tuple(SensorDescriptor(name=name, width=3) for name in scalar_aliases)
         descriptors += tuple(
-            SensorDescriptor(name=f"{prefix}{name}", width=width)
-            for prefix, width in (
-                ("track_pos_w_", 3),
-                ("track_quat_w_", 4),
-                ("track_linvel_w_", 3),
-                ("track_angvel_w_", 3),
-            )
+            SensorDescriptor(name=f"{prefix}{name}", width=4 if field_name == "quat_w" else 3)
+            for prefix, field_name in TRACKED_BODY_SENSOR_FIELDS.items()
             for name in self._require_cuda_body_inventory()
         )
         descriptors += tuple(
             SensorDescriptor(name=name, width=spec.dim)
             for name, (spec, _body_id) in sorted(self._cuda_derived_sensor_specs().items())
         )
-        for mesh in self.get_deformable_names():
-            vertices = self._deformable_slices[mesh]
-            descriptors += (SensorDescriptor(name=f"deformable:{mesh}", width=12),)
-            descriptors += tuple(
-                SensorDescriptor(name=f"vertex:{mesh}:{index}", width=3)
-                for index in range(vertices.stop - vertices.start)
-            )
-        return descriptors
+        return (*descriptors, *self._derived_sensor_descriptors().values())
+
+    def get_sensor_names(self) -> tuple[str, ...]:
+        """Expose the same complete IPC namespace for Manager negotiation."""
+        if not self._tensor_cuda_ipc_requested:
+            return super().get_sensor_names()
+        return tuple(sensor.name for sensor in self.get_sensor_inventory())
 
     def get_sensor_inventory(self) -> tuple[SensorDescriptor, ...]:
         """Return the complete CUDA IPC tensor-sensor namespace without host slots."""
@@ -1473,16 +1478,7 @@ class IsaacSimBackend(MjcfSubprocessBackend):
                 )
             arena.wait_state()
             return derived
-        prefix: str | None = None
-        for candidate in (
-            "track_pos_w_",
-            "track_quat_w_",
-            "track_linvel_w_",
-            "track_angvel_w_",
-        ):
-            if name.startswith(candidate):
-                prefix = candidate
-                break
+        body_field, body_name = parse_tracked_body_sensor(name)
         body_id: int | None = None
         arena = self._ensure_cuda_ipc_arena()
         if device is not None:
@@ -1492,8 +1488,7 @@ class IsaacSimBackend(MjcfSubprocessBackend):
                 current_device=arena.device_index,
                 label="IsaacSim CUDA IPC sensor views",
             )
-        if prefix is not None:
-            body_name = name[len(prefix) :]
+        if body_field is not None:
             body_id = self._cuda_body_ids_by_name.get(body_name)
             if body_id is None or body_id >= arena.layout.nbody:
                 available = ", ".join(self._require_cuda_body_inventory())
@@ -1537,28 +1532,21 @@ class IsaacSimBackend(MjcfSubprocessBackend):
                     "entity-qualified name"
                 )
         arena.wait_state()
-        if prefix is not None:
+        if body_field is not None:
             body_state = arena.body_state
             assert body_id is not None
-            if prefix == "track_pos_w_":
+            if body_field == "pos_w":
                 return body_state[:, body_id, 0:3]
-            if prefix == "track_quat_w_":
+            if body_field == "quat_w":
                 return body_state[:, body_id, 3:7]
-            if prefix == "track_linvel_w_":
+            if body_field == "lin_vel_w":
                 return body_state[:, body_id, 7:10]
             return body_state[:, body_id, 10:13]
         alias = self._require_cuda_sensor_aliases()[name]
         return arena.sensor_state[:, alias["slot"]]
 
     def get_site_ids(self, names: Sequence[str]) -> np.ndarray:
-        """Resolve mapped site names through the worker's authored sensor namespace."""
-        available = set(self.get_sensor_names())
-        result: list[int] = []
-        for index, name in enumerate(names):
-            if name not in available:
-                raise KeyError(f"unknown IsaacSim site {name!r}")
-            result.append(index)
-        return np.asarray(result, dtype=np.int32)
+        return np.asarray([self._site_ids[name] for name in names], dtype=np.int32)
 
     def get_tracked_body_views(
         self,
@@ -1603,17 +1591,9 @@ class IsaacSimBackend(MjcfSubprocessBackend):
             ang_vel_w=selected_body_state[:, :, 10:13],
         )
 
-    def get_deformable_names(self) -> tuple[str, ...]:
-        return tuple(getattr(self, "_deformable_slices", {}))
-
-    def get_deformable_capabilities(self) -> CapabilityReport:
-        if self.get_deformable_names():
-            return get_deformable_capabilities(self.backend_type, profile="coupled")
-        return super().get_deformable_capabilities()
-
     def get_deformable_views(self, name: str, device: Any | None = None) -> Mapping[str, Any]:
-        part = self._deformable_slices[name]
         arena = self._ensure_cuda_ipc_arena()
+        part = self._deformable_slices[name]
         positions = arena.nodal_positions
         if device is not None:
             validate_torch_device(
@@ -1644,29 +1624,24 @@ class IsaacSimBackend(MjcfSubprocessBackend):
         if unique_count != count:
             raise ValueError(f"{label} must be unique")
 
-    def _deformable_commit_rows(self, arena: HostCudaIpcArena, env_indices: Any) -> int:
-        require_cuda_tensor_of_dtype(
-            env_indices, rank=1, name="deformable env_indices", dtype="int64"
+    def _validate_deformable_indices(self, rows: Any) -> None:
+        self._validate_cuda_reset_row_values(rows, rows.numel(), "IsaacSim deformable rows")
+
+    def _deformable_rows(self, arena: HostCudaIpcArena, env_indices: Any) -> Any:
+        return deformable_tensor_rows(
+            env_indices,
+            self._num_envs,
+            arena.nodal_positions.device,
+            validate_indices=self._validate_deformable_indices,
         )
-        validate_torch_device(
-            (str(arena.nodal_positions.device),),
-            env_indices.device,
-            current_device=arena.device_index,
-            label="IsaacSim CUDA IPC deformable rows",
-        )
-        count = int(env_indices.shape[0])
-        if count > self._num_envs:
-            raise ValueError("deformable rows exceed environment count")
-        if count:
-            self._validate_cuda_reset_row_values(env_indices, count, "IsaacSim deformable rows")
-        return count
 
     def set_deformable_state_tensor(
         self, name: str, env_indices: Any, positions: Any, velocities: Any
     ) -> None:
-        part = self._deformable_slices[name]
         arena = self._ensure_cuda_ipc_arena()
-        count = self._deformable_commit_rows(arena, env_indices)
+        part = self._deformable_slices[name]
+        rows = self._deformable_rows(arena, env_indices)
+        count = rows.numel()
         expected = (count, part.stop - part.start, 3)
         torch = import_torch()
         for tensor, label in ((positions, "positions"), (velocities, "velocities")):
@@ -1683,31 +1658,27 @@ class IsaacSimBackend(MjcfSubprocessBackend):
             return
         if not bool((torch.isfinite(positions).all() & torch.isfinite(velocities).all()).item()):
             raise ValueError("deformable state must be finite")
-        arena.reset_env_indices[:count].copy_(env_indices, non_blocking=True)
         arena.reset_nodal_positions[:count, part].copy_(positions, non_blocking=True)
         arena.reset_nodal_velocities[:count, part].copy_(velocities, non_blocking=True)
-        arena.record_reset()
-        self._request(
-            ISAACSIM_CUDA_DEFORMABLE, {"count": count, "name": name}, expect=protocol.CMD_READY
-        )
-        arena.wait_state()
+        self._commit_deformable_rows(arena, rows, name)
 
     def reset_deformables_tensor(self, env_indices: Any | None = None) -> None:
         if not self.get_deformable_names():
             return
         arena = self._ensure_cuda_ipc_arena()
-        if env_indices is None:
-            torch = import_torch()
-            env_indices = torch.arange(self._num_envs, device=arena.nodal_positions.device)
-        count = self._deformable_commit_rows(arena, env_indices)
+        self._commit_deformable_rows(arena, self._deformable_rows(arena, env_indices), None)
+
+    def _commit_deformable_rows(self, arena: HostCudaIpcArena, rows: Any, name: str | None) -> None:
+        count = rows.numel()
         if count == 0:
             return
-        arena.reset_env_indices[:count].copy_(env_indices, non_blocking=True)
+        arena.reset_env_indices[:count].copy_(rows, non_blocking=True)
         arena.record_reset()
         self._request(
-            ISAACSIM_CUDA_DEFORMABLE, {"count": count, "name": None}, expect=protocol.CMD_READY
+            ISAACSIM_CUDA_DEFORMABLE, {"count": count, "name": name}, expect=protocol.CMD_READY
         )
         arena.wait_state()
+        self._publish_deformable_sensors()
 
     def set_deformable_force_tensor(self, name: str, forces: Any) -> None:
         raise NotImplementedError("PhysX 5.1 deformable tensor views do not expose nodal forces")
@@ -1742,7 +1713,7 @@ class IsaacSimBackend(MjcfSubprocessBackend):
             expect=protocol.CMD_READY,
         )
         arena.wait_state()
-        self._mark_derived_deformable_sensors_stale()
+        self._publish_deformable_sensors()
         timing = dict(payload.get("timing", {})) if isinstance(payload, dict) else {}
         timing["cuda_ipc"] = True
         return {"timing": timing}
@@ -1811,6 +1782,7 @@ class IsaacSimBackend(MjcfSubprocessBackend):
         )
         self._cuda_reset_sequence = sequence
         arena.wait_state()
+        self._publish_deformable_sensors()
         timing = dict(payload.get("timing", {})) if isinstance(payload, dict) else {}
         timing.update({"cuda_ipc": True, "cuda_ipc_reset_bytes": 0.0})
         return {"timing": timing}
@@ -1879,6 +1851,9 @@ class IsaacSimBackend(MjcfSubprocessBackend):
     def close(self) -> None:
         arena = getattr(self, "_cuda_ipc_arena", None)
         if arena is not None:
+            # Release only our cached aliases. The arena still checks that no
+            # caller retains a live view before freeing IPC storage.
+            self._derived_deformable_sensors = None
             # Keep the arena reachable when caller-held views make close fail
             # closed.  Once its views are released, a backend ``close()`` retry
             # can release the same arena instead of leaking the CUDA mapping.
@@ -2012,17 +1987,6 @@ class IsaacSimBackend(MjcfSubprocessBackend):
                 raise self._worker_error("IsaacSim contact-force sensor row is unresolved")
             return self._slots["contact_sensor_force"][:, spec.sensor_index, :].copy()
         return super()._host_read_sensor(name)
-
-    def _bind_sensor_data_reader(self, names: tuple[str, ...]) -> Callable[[], np.ndarray]:
-        """Bind the cold-path NumPy shape contract over CUDA sensor views."""
-
-        def read() -> np.ndarray:
-            return np.concatenate(
-                [self.get_sensor_view(name).detach().cpu().numpy() for name in names],
-                axis=1,
-            )
-
-        return read
 
     def _bind_model_metadata(self, meta: dict[str, Any]) -> None:
         """Validate the worker's private clone, collision, and render contract."""
@@ -3000,6 +2964,8 @@ class IsaacSimBackend(MjcfSubprocessBackend):
         ``None`` means physics-state playback is unsupported for this scene
         and every contract entry point fails closed through the base class.
         """
+        if self._tensor_cuda_ipc_requested:
+            return None
         if self._entity_scene is not None:
             layout = self._entity_scene.layout
             return PhysicsStateLayout(nq=int(layout.nq), nv=int(layout.nv))
@@ -3042,7 +3008,7 @@ class IsaacSimBackend(MjcfSubprocessBackend):
         """
         layout = self._active_playback_state_layout()
         if layout is None:
-            return super().get_physics_state()
+            raise NotImplementedError("IsaacSim physics snapshots require host playback slots")
         self._require_state("physics snapshot")
         out = np.empty((self._num_envs, layout.state_width), dtype=np.float32)
         out[:, 0] = self._playback_time_view()
