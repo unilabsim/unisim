@@ -1999,6 +1999,13 @@ class SimBackend(abc.ABC):
             f"{self.get_tensor_execution()}"
         )
 
+    def set_mocap_pose_tensor_mask(self, body_name: str, reset_mask: Any, poses: Any) -> None:
+        """Write full-width mocap poses selected by a device bool mask."""
+        raise NotImplementedError(
+            f"{self.backend_type} does not support masked tensor mocap pose writes: "
+            f"{self.get_tensor_execution()}"
+        )
+
     def get_state_views(
         self, fields: tuple[str, ...] | str | None = None, device: Any | None = None
     ) -> Mapping[str, Any]:

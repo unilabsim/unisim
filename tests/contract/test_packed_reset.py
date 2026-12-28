@@ -35,6 +35,7 @@ class _ComposerBackend:
         self.commits: list[tuple[object, object, object, TensorResetRandomizationPayload]] = []
         self.mask_commits: list[tuple[object, object, object, TensorResetRandomizationPayload]] = []
         self.mocap_writes: list[tuple[str, object, object]] = []
+        self.mocap_mask_writes: list[tuple[str, object, object]] = []
         self.packed_reset_mocap = packed_reset_mocap
         self.actuator_target_mask: np.ndarray | None = None
 
@@ -83,6 +84,9 @@ class _ComposerBackend:
 
     def set_mocap_pose_tensor(self, body_name, rows, poses):
         self.mocap_writes.append((body_name, rows, poses))
+
+    def set_mocap_pose_tensor_mask(self, body_name, reset_mask, poses):
+        self.mocap_mask_writes.append((body_name, reset_mask, poses))
 
 
 def test_packed_reset_defaults_fail_closed() -> None:
@@ -321,6 +325,31 @@ def test_composer_stages_merges_and_commits_mocap_poses() -> None:
     assert result["timing"]["packed_reset_total_ms"] >= 0.0
     assert len(backend.commits) == 1
     assert backend.mocap_writes[-1][1].tolist() == [3]
+
+
+def test_composer_commits_full_width_masked_mocap_without_row_compaction() -> None:
+    backend = _ComposerBackend(packed_reset_mocap=True)
+    transaction = PackedResetTransaction(backend)
+    reset_mask = torch.tensor([False, True, False, True])
+    poses = torch.tensor(
+        [
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            [1.0, 2.0, 3.0, 1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            [4.0, 5.0, 6.0, 1.0, 0.0, 0.0, 0.0],
+        ]
+    )
+
+    transaction.write_mocap_pose_mask("palm", reset_mask, poses)
+    result = transaction.commit_mocap_poses()
+
+    assert result["timing"]["packed_reset_total_ms"] >= 0.0
+    assert backend.mocap_writes == []
+    assert len(backend.mocap_mask_writes) == 1
+    body_name, committed_mask, committed_poses = backend.mocap_mask_writes[0]
+    assert body_name == "palm"
+    assert committed_mask is reset_mask
+    assert committed_poses is poses
 
 
 def test_composer_promotes_only_committed_rows() -> None:

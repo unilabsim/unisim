@@ -106,6 +106,7 @@ class PackedResetTransaction:
                 raise ValueError(f"packed reset {term} target mask must be one-dimensional bool")
             self._target_masks[term] = torch.as_tensor(mask_array, device=self.device)
         self._mocap_staged: dict[str, tuple[Any, Any]] = {}
+        self._mocap_mask_staged: dict[str, tuple[Any, Any]] = {}
         # Device column selections keyed by their host spelling: re-uploading
         # a host list every reset is a pageable H2D copy, which a CUDA graph
         # capture rejects.
@@ -275,6 +276,7 @@ class PackedResetTransaction:
         if field is None:
             self._staged.clear()
             self._mocap_staged.clear()
+            self._mocap_mask_staged.clear()
             return
         self._validate_field(field)
         self._staged.pop(field, None)
@@ -527,6 +529,26 @@ class PackedResetTransaction:
             self._torch.cat((previous_poses[keep], poses)),
         )
 
+    def write_mocap_pose_mask(self, body_name: str, reset_mask: Any, poses: Any) -> None:
+        """Stage full-width mocap poses selected by a fixed-width device mask."""
+        capabilities = self.backend.get_tensor_capabilities()
+        if not capabilities.packed_reset_mocap:
+            raise NotImplementedError(
+                f"{self.backend.backend_type} does not support packed reset mocap writes"
+            )
+        if not isinstance(body_name, str) or not body_name:
+            raise TypeError("packed reset mocap body_name must be a non-empty string")
+        mask = self._validate_state_mask(reset_mask)
+        poses = self._validate_mocap_poses(poses, mask)
+        previous = self._mocap_mask_staged.get(body_name)
+        if previous is None:
+            self._mocap_mask_staged[body_name] = (mask, poses)
+            return
+        previous_mask, previous_poses = previous
+        merged_mask = previous_mask | mask
+        merged_poses = self._torch.where(mask[:, None], poses, previous_poses)
+        self._mocap_mask_staged[body_name] = (merged_mask, merged_poses.contiguous())
+
     def commit_mocap_poses(self) -> dict:
         """Commit only staged mocap poses without a generalized-state reset."""
         started = time.perf_counter()
@@ -544,10 +566,14 @@ class PackedResetTransaction:
         for body_name in sorted(self._mocap_staged):
             rows, poses = self._mocap_staged[body_name]
             self.backend.set_mocap_pose_tensor(body_name, rows, poses)
+        for body_name in sorted(self._mocap_mask_staged):
+            reset_mask, poses = self._mocap_mask_staged[body_name]
+            self.backend.set_mocap_pose_tensor_mask(body_name, reset_mask, poses)
         flush = getattr(self.backend, "flush_mocap_tensor_scatter", None)
         if flush is not None:
             flush()
         self._mocap_staged.clear()
+        self._mocap_mask_staged.clear()
 
     def _validate_field(self, field: str) -> None:
         _validate_reset_term(field)

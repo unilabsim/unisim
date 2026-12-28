@@ -127,6 +127,22 @@ def test_masked_tensor_reset_restores_only_true_rows_and_publishes_forward(backe
     _assert_poses(backend, expected)
 
 
+def test_masked_mocap_write_updates_only_true_rows_and_flushes_once(backend) -> None:
+    before = (backend._device_data.mocap_pos.numpy(), backend._device_data.mocap_quat.numpy())
+    mask = torch.tensor([False, True, False, True], dtype=torch.bool, device="cuda")
+    poses_np = _custom_poses(backend, "obstacle_0", 45)
+    poses = torch.as_tensor(poses_np, dtype=torch.float32, device="cuda")
+
+    backend.set_mocap_pose_tensor_mask("obstacle_0", mask, poses)
+    backend.flush_mocap_tensor_scatter()
+
+    expected = (before[0].copy(), before[1].copy())
+    selected = np.array([1, 3])
+    expected[0][selected, 0] = poses_np[selected, :3]
+    expected[1][selected, 0] = poses_np[selected, 3:]
+    _assert_poses(backend, expected)
+
+
 def test_host_mocap_binding_after_tensor_reset_cannot_restore_stale_rows(backend) -> None:
     _write_all(backend, "obstacle_0", 50)
     _write_all(backend, "obstacle_1", 60)

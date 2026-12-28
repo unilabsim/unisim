@@ -178,11 +178,11 @@ class PrimitiveGeomBounds:
             unsupported.reshape(1, -1, 1),
             sizes == previous_sizes,
             torch.ones_like(sizes, dtype=torch.bool),
-        ).all()
+        ).all(dim=(-1, -2))
         dimensions_valid = (
-            torch.isfinite(sizes).all()
-            & (sizes >= 0).all()
-            & torch.where(required_positive.unsqueeze(0), sizes > 0, True).all()
+            torch.isfinite(sizes).all(dim=(-1, -2))
+            & (sizes >= 0).all(dim=(-1, -2))
+            & torch.where(required_positive.unsqueeze(0), sizes > 0, True).all(dim=(-1, -2))
         )
 
         radius_vector = sizes * radius_axes.unsqueeze(0)
@@ -206,7 +206,7 @@ class PrimitiveGeomBounds:
             ),
             dim=-2,
         )
-        bounds_finite = torch.isfinite(radii).all() & torch.isfinite(halves).all()
+        bounds_finite = torch.isfinite(radii).all(dim=-1) & torch.isfinite(halves).all(dim=(-1, -2))
         return rbound, aabb, unsupported_unchanged, dimensions_valid, bounds_finite
 
 

@@ -569,6 +569,10 @@ class _Inputs:
             payload.update(
                 {name: getattr(table, name) for name in table.requested_terms()}
             )
+        # Exercise dynamic geometry on the same fixed-width mask path.  Keeping
+        # the current values is enough to prove capture/replay never takes the
+        # legacy host fallback; geometry effect tests cover changed dimensions.
+        payload["geom_size"] = backend._model_torch_view("geom_size").clone()
         self.payload = TensorResetRandomizationPayload(**payload)
         self.outputs = {
             "pos_w": torch.zeros_like(views.pos_w),
