@@ -378,6 +378,7 @@ def test_static_tensor_matrix_covers_every_declared_feature() -> None:
         "motrix",
         "motrix_gpu",
         "drake",
+        "enjade",
         "newton",
         "genesis",
         "isaacgym",
@@ -482,11 +483,13 @@ def test_tensor_platform_matrix_matches_reviewed_backend_boundaries() -> None:
         "motrix",
         "motrix_gpu",
         "drake",
+        "enjade",
         "newton",
         "genesis",
         "isaacgym",
         "isaacsim",
         "superdex",
+        "libuipc",
     }
     for name in ("mujoco", "motrix", "drake", "superdex"):
         profile = profiles[name]
@@ -498,7 +501,15 @@ def test_tensor_platform_matrix_matches_reviewed_backend_boundaries() -> None:
         assert profile.worker_requirement == "In-process; no external Python worker"
         assert "CPU-authoritative" in profile.linux_cuda
 
-    for name in ("mjwarp", "motrix_gpu", "newton"):
+    libuipc = profiles["libuipc"]
+    assert libuipc.execution.value == "host_bridge"
+    assert libuipc.process_topology.value == "in_process"
+    assert libuipc.data_plane.value == "host_bridge"
+    assert libuipc.torch_devices == ("cuda",)
+    assert libuipc.packed_host_bridge == "exact"
+    assert "CUDA physics" in libuipc.linux_cuda
+
+    for name in ("mjwarp", "motrix_gpu", "newton", "enjade"):
         profile = profiles[name]
         assert profile.execution.value == "device_resident"
         assert profile.process_topology.value == "in_process"
@@ -582,7 +593,15 @@ def test_tensor_platform_matrix_projects_capability_semantics_without_promotion(
 
         if profile.adapter in {"mujoco", "motrix"}:
             expected_runtime_negotiated = SupportLevel.UNKNOWN
-        elif profile.adapter in {"genesis", "motrix_gpu", "newton", "isaacgym", "isaacsim"}:
+        elif profile.adapter in {
+            "enjade",
+            "genesis",
+            "motrix_gpu",
+            "newton",
+            "libuipc",
+            "isaacgym",
+            "isaacsim",
+        }:
             expected_runtime_negotiated = SupportLevel.EXACT
         else:
             expected_runtime_negotiated = SupportLevel.UNSUPPORTED

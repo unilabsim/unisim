@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from unisim.dr.types import FixedVariantPlan
+from unisim.scene.deformables import DeformableMesh, validate_deformable_meshes
 from unisim.scene.entities import (
     EntityVariantBinding,
     SceneEntitySpec,
@@ -121,6 +122,12 @@ class SceneCfg:
     reject the scene at composition negotiation instead of silently dropping
     pairs.
     """
+    deformable_meshes: tuple[DeformableMesh, ...] = ()
+    """Ordered finite-element objects attached to the scene source."""
+
+    @property
+    def capability_profile(self) -> str:
+        return "coupled" if self.deformable_meshes else "default"
 
     def __post_init__(self) -> None:
         self.validate_composition()
@@ -128,6 +135,11 @@ class SceneCfg:
     def validate_composition(self, num_envs: int | None = None) -> None:
         validate_entity_declarations(self.entity_assets, self.entity_variant, num_envs)
         _validate_contact_excludes(self.contact_excludes, self.entity_assets)
+        validate_deformable_meshes(self.deformable_meshes)
+        if self.deformable_meshes and not (self.model_file or self.entity_assets):
+            raise NotImplementedError(
+                "Deformables require a scene source (model_file or entity_assets)"
+            )
         if self.entity_assets:
             if self.model_file:
                 raise ValueError("use either model_file or entity_assets, not both")
@@ -148,6 +160,26 @@ def require_scene_composition_support(scene: SceneCfg | None, backend: str) -> N
         # before consuming a scene. Only typed scene declarations are gated here.
         return
     scene.validate_composition()
+    if scene.deformable_meshes:
+        from unisim.capabilities import SupportLevel
+        from unisim.capabilities.inventory import get_adapter_capabilities
+
+        if backend == "fake":
+            raise NotImplementedError("fake does not support coupled SceneCfg deformable meshes")
+        report = get_adapter_capabilities(backend, profile=scene.capability_profile)
+        if report.get("deformable.scene").support != SupportLevel.EXACT:
+            raise NotImplementedError(
+                f"{backend} does not support coupled SceneCfg deformable meshes"
+            )
+        if (
+            scene.fixed_variant_plan is not None or scene.entity_variant is not None
+        ) and report.get("variant.fixed").support == SupportLevel.UNSUPPORTED:
+            raise NotImplementedError(f"{backend} cannot combine deformables with fixed variants")
+        for mesh in scene.deformable_meshes:
+            kind = "volume" if mesh.is_volume else "surface"
+            declaration = report.get(f"deformable.{kind}")
+            if declaration.support != SupportLevel.EXACT:
+                raise NotImplementedError(f"{backend} {kind}: {declaration.reason}")
     if scene.entity_assets:
         from unisim.capabilities import SupportLevel
         from unisim.capabilities.inventory import get_adapter_capabilities
@@ -156,6 +188,16 @@ def require_scene_composition_support(scene: SceneCfg | None, backend: str) -> N
         configuration: dict[str, str] = {
             "entity.asset_format": next(iter(formats)) if len(formats) == 1 else "mixed"
         }
+        # One fixed or rail-mounted arm plus optional fixed scenery is a
+        # narrower topology than arbitrary multi-articulation composition.
+        if sum(e.kind == "articulation" for e in scene.entity_assets) == 1 and all(
+            e.mirror_of is None
+            and (
+                e.root_mode == "fixed" or (e.kind == "articulation" and e.root_mode == "prismatic")
+            )
+            for e in scene.entity_assets
+        ):
+            configuration["entity.topology"] = "mounted_articulation"
         if len(formats) == 1:
             configuration["entity.variant"] = "none" if scene.entity_variant is None else "fixed"
             has_physical_kinematic = any(

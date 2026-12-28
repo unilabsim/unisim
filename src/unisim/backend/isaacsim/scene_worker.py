@@ -19,6 +19,11 @@ from typing import Any, cast
 
 import numpy as np
 
+from unisim.backend.isaacsim.deformable_worker import (
+    author_deformable_meshes,
+    bind_deformable_meshes,
+    write_nodal_rows,
+)
 from unisim.backend.isaacsim.physx_solver import (
     PHYSX_SOLVER_AUTHORED_FIELDS,
     PhysxSolverConfig,
@@ -188,7 +193,8 @@ def _raw_usd_request(
         "expanded_source_sha256": source_digest,
         "converter": "MjcfConverter",
         "importer": {
-            "fix_base": entity.kind == "articulation" and entity.root_mode == "fixed",
+            "fix_base": entity.kind == "articulation"
+            and entity.root_mode in {"fixed", "prismatic"},
             "import_sites": False,
             "import_inertia_tensor": True,
             "link_density": 0.0,
@@ -235,7 +241,9 @@ def _role_usd_request(
             "schema_version": ROLE_USD_CACHE_SCHEMA_VERSION,
             "variant_metadata": True,
             "remove_joints": entity.kind == "rigid",
-            "articulation_root": "root-prim" if entity.root_mode == "fixed" else "imported",
+            "articulation_root": "root-prim"
+            if entity.root_mode in {"fixed", "prismatic"}
+            else "imported",
             "disable_converter_drives": True,
             # Opt-in only: equal initial friction values share one PhysX
             # material.  Reset writes must preserve that invariant fail-closed.
@@ -924,7 +932,7 @@ def _bake(
             raise RuntimeError(
                 f"entity {entity.name} has ambiguous articulation roots: {articulation_roots}"
             )
-        if entity.root_mode == "fixed":
+        if entity.root_mode in {"fixed", "prismatic"}:
             # A world joint attached to an API-bearing rigid link remains a
             # floating articulation constrained by a maximal-coordinate joint.
             # PhysX recognizes a fixed-base tree when the root API is on the
@@ -1771,7 +1779,7 @@ def _inspect_role(
                 f"entity {entity.name} has ambiguous articulation roots: {articulation_roots}"
             )
         articulation_root = articulation_roots[0]
-        if entity.root_mode == "fixed":
+        if entity.root_mode in {"fixed", "prismatic"}:
             if articulation_root != root_path:
                 raise RuntimeError(f"fixed entity {entity.name} has no root-prim articulation")
             relative = ""
@@ -1816,6 +1824,9 @@ class SceneWorkerContext:
         self._cuda_maps: list[dict[str, Any]] = []
         self._cuda_sensor_specs: dict[str, dict[str, Any]] = {}
         self._cuda_origins: Any = None
+        self._deformable_sim_view: Any = None
+        self._deformable_views: dict[str, tuple[Any, Any, slice, Any]] = {}
+        self._deformable_origins: Any = None
         self._cuda_reset_sequence = 0
         self._tensor_cuda_ipc = False
         self._share_friction_materials = False
@@ -1913,6 +1924,9 @@ class SceneWorkerContext:
             metadata = self.renderer.init_sim(payload)
             self.adopt_initialized_context(self.renderer, metadata, payload)
             return cast(dict[str, Any], metadata)
+        meshes = payload.get("deformable_meshes", [])
+        if meshes and not payload.get("tensor_cuda_ipc"):
+            raise NotImplementedError("IsaacSim mapped deformables require the CUDA IPC profile")
         self.layout = validate_scene_payload(self.protocol, payload)
         self._tensor_cuda_ipc = bool(payload.get("tensor_cuda_ipc"))
         share_friction_materials = payload.get("share_friction_materials", False)
@@ -1980,6 +1994,11 @@ class SceneWorkerContext:
                 "enable_cameras": render_mode == "record",
                 "device": self.device,
                 "multi_gpu": False,
+                **(
+                    {"kit_args": "--/persistent/physics/enableDeformableBeta=true"}
+                    if meshes
+                    else {}
+                ),
             }
         ).app
         self.renderer.simulation_app = app
@@ -1995,7 +2014,13 @@ class SceneWorkerContext:
         from pxr import Sdf
 
         self.torch = torch
+        if meshes:
+            import carb
+
+            carb.settings.get_settings().set_bool("/persistent/physics/enableDeformableBeta", True)
         enable_extension("isaacsim.asset.importer.mjcf")
+        import isaacsim.asset.importer.mjcf  # noqa: F401
+
         self.gravity = np.asarray(payload["gravity"], dtype=np.float64)
         if self.gravity.shape != (3,) or not np.isfinite(self.gravity).all():
             raise ValueError("invalid gravity")
@@ -2078,7 +2103,7 @@ class SceneWorkerContext:
                             asset_path=source,
                             fix_base=(
                                 raw_entity.kind == "articulation"
-                                and raw_entity.root_mode == "fixed"
+                                and raw_entity.root_mode in {"fixed", "prismatic"}
                             ),
                             import_sites=False,
                             import_inertia_tensor=True,
@@ -2318,6 +2343,13 @@ class SceneWorkerContext:
                         init_state=ArticulationCfg.InitialStateCfg(
                             pos=tuple(entry["initial_pose"][:3]),
                             rot=tuple(entry["initial_pose"][3:]),
+                            # IsaacLab validates joint limits before the first
+                            # per-environment commit. Seed from the compiled
+                            # first row rather than assuming zero is legal.
+                            joint_pos={
+                                joint.name: float(payload["initial_qpos"][0][joint.qpos_indices[0]])
+                                for joint in entity.joints
+                            },
                         ),
                         spawn=None,
                         actuators=actuators,
@@ -2364,6 +2396,10 @@ class SceneWorkerContext:
                 )
             )
         self._bind_fixed_anchors()
+        if meshes:
+            author_deformable_meshes(
+                self.sim.stage, meshes, self.env_paths, self.origins[:, None, :]
+            )
         if self.num_envs > 1:
             cloner.filter_collisions(
                 self.sim.cfg.physics_prim_path, "/World/collisions", self.env_paths
@@ -2379,6 +2415,22 @@ class SceneWorkerContext:
             )
         telemetry.mark("collision_offsets")
         self.sim.reset()
+        if meshes:
+            self._deformable_sim_view, views = bind_deformable_meshes(
+                meshes, self.env_paths, self.origins[:, None, :]
+            )
+            self._deformable_origins = torch.as_tensor(
+                self.origins[:, None, :], dtype=torch.float32, device=self.device
+            )
+            for mesh in meshes:
+                view, deformable_index, part = views[mesh["name"]]
+                self._deformable_views[mesh["name"]] = (
+                    view,
+                    torch.as_tensor(deformable_index, dtype=torch.long, device=self.device),
+                    part,
+                    torch.as_tensor(mesh["vertices"], dtype=torch.float32, device=self.device),
+                )
+            self._write_deformable_rows(torch.arange(self.num_envs, device=self.device))
         for entity, asset in zip(self.layout.entities, self.assets):
             asset.update(self.sim_dt)
         for sensor, record in zip(self.contact_sensors, self.contact_force_sensors):
@@ -2464,7 +2516,7 @@ class SceneWorkerContext:
             )
             native_joints = list(asset.joint_names) if entity.kind == "articulation" else []
             if entity.kind == "articulation" and (
-                bool(asset.is_fixed_base) != (entity.root_mode == "fixed")
+                bool(asset.is_fixed_base) != (entity.root_mode in {"fixed", "prismatic"})
             ):
                 raise RuntimeError("native articulation root mode differs from declaration")
             joints = self.renderer._build_permutation(
@@ -2593,7 +2645,7 @@ class SceneWorkerContext:
         from pxr import Gf, Usd, UsdGeom, UsdPhysics
 
         for entity, asset in zip(self.layout.entities, self.assets):
-            if entity.kind != "articulation" or entity.root_mode != "fixed":
+            if entity.kind != "articulation" or entity.root_mode not in {"fixed", "prismatic"}:
                 continue
             for path in self.entity_paths[entity.name]:
                 prim = asset.stage.GetPrimAtPath(path)
@@ -2868,6 +2920,12 @@ class SceneWorkerContext:
                 )
                 if tuple(view.shape) != expected[name]:
                     raise RuntimeError(f"IsaacSim CUDA arena {name} shape mismatch")
+            expected_nodes = sum(
+                part.stop - part.start
+                for _, _, part, _ in getattr(self, "_deformable_views", {}).values()
+            )
+            if arena.layout.nnode != expected_nodes:
+                raise ValueError("IsaacSim CUDA arena nodal count differs from the scene")
             self._cuda_reset_sequence = 0
             self._cuda_maps = []
             for entity, asset, mapping in zip(self.layout.entities, self.assets, self.maps):
@@ -3104,6 +3162,72 @@ class SceneWorkerContext:
                     joint_ids=mapping["controls"],
                 )
 
+    def _write_deformable_rows(self, rows: Any, name: str | None = None) -> None:
+        """Write either declared rest state or an explicitly staged CUDA mesh."""
+        views = getattr(self, "_deformable_views", {})
+        if not views:
+            return
+        for mesh_name, (view, index, part, rest) in views.items():
+            if name is not None and name != mesh_name:
+                continue
+            native_rows = index.index_select(0, rows)
+            origins = self._deformable_origins.index_select(0, rows)
+            if name is None:
+                positions = rest[None] + origins
+                velocities = 0.0
+            else:
+                arena = self._cuda_ipc
+                assert arena is not None
+                count = int(rows.shape[0])
+                positions = arena.reset_nodal_positions[:count, part] + origins
+                velocities = arena.reset_nodal_velocities[:count, part]
+            write_nodal_rows(view, native_rows, positions, velocities)
+
+    def _publish_cuda_deformables(self, rows: Any | None = None) -> None:
+        arena = self._cuda_ipc
+        for view, index, part, _rest in getattr(self, "_deformable_views", {}).values():
+            assert arena is not None
+            if rows is None:
+                arena.nodal_positions[:, part] = (
+                    view.get_simulation_nodal_positions().index_select(0, index)
+                    - self._deformable_origins
+                )
+                arena.nodal_velocities[:, part] = (
+                    view.get_simulation_nodal_velocities().index_select(0, index)
+                )
+            else:
+                native_rows = index.index_select(0, rows)
+                arena.nodal_positions[rows, part] = (
+                    view.get_simulation_nodal_positions().index_select(0, native_rows)
+                    - self._deformable_origins.index_select(0, rows)
+                )
+                arena.nodal_velocities[rows, part] = (
+                    view.get_simulation_nodal_velocities().index_select(0, native_rows)
+                )
+
+    def deformable_cuda_ipc(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Apply an explicit deformable-only state commit through the reset event."""
+        arena = self._cuda_ipc
+        if self.faulted or arena is None:
+            raise RuntimeError("IsaacSim CUDA IPC deformable scene is unavailable")
+        if not isinstance(payload, dict) or set(payload) != {"count", "name"}:
+            raise ValueError("invalid deformable CUDA IPC payload")
+        count, name = payload["count"], payload["name"]
+        if isinstance(count, bool) or not isinstance(count, int) or not 0 < count <= self.num_envs:
+            raise ValueError("invalid deformable CUDA IPC row count")
+        if not self._deformable_views or name is not None and name not in self._deformable_views:
+            raise ValueError("unknown deformable CUDA IPC mesh")
+        arena.wait_reset()
+        try:
+            rows = arena.reset_env_indices[:count]
+            self._write_deformable_rows(rows, name)
+            self._publish_cuda_deformables(rows)
+            arena.record_state()
+        except Exception:
+            self.faulted = True
+            raise
+        return {}
+
     def _publish_cuda_state(self, selected_rows: Any | None = None) -> None:
         """Project native IsaacLab state directly into canonical CUDA views."""
         arena = self._cuda_ipc
@@ -3148,6 +3272,7 @@ class SceneWorkerContext:
                     arena.qvel[selected_rows[:, None], mapping["joint_qvel_columns"]] = velocities
         self._publish_cuda_body_state(selected_rows)
         self._publish_cuda_scalar_sensors(selected_rows)
+        self._publish_cuda_deformables(selected_rows)
         arena.record_state()
         # The pipe READY reply is a worker-health/lifecycle acknowledgement,
         # not a data barrier.  This event carries the asynchronous D2D
@@ -3164,6 +3289,7 @@ class SceneWorkerContext:
         arena.qvel.index_copy_(0, rows, qvel)
         self._publish_cuda_body_state(rows)
         self._publish_cuda_scalar_sensors(rows)
+        self._publish_cuda_deformables(rows)
         arena.record_state()
 
     def _apply_cuda_reset_properties(self, rows: Any, count: int, terms: tuple[str, ...]) -> None:
@@ -3250,6 +3376,7 @@ class SceneWorkerContext:
                 asset.reset(native_rows)
             for asset in self.assets:
                 asset.update(self.sim_dt)
+            self._write_deformable_rows(rows)
             self._cuda_reset_sequence = sequence
             property_started = time.perf_counter()
             if payload.get("has_randomization"):
@@ -3356,7 +3483,7 @@ class SceneWorkerContext:
             self.slots["contact_force"][mapping["env"], mapping["body"]] = net
 
     def set_state(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Translate only the model-file wire; native reset always uses reset_entities."""
+        """Apply selected shared-memory rows or translate a model-file reset."""
         if self.model_file_projection is None:
             raise NotImplementedError("mapped scenes require RESET_ENTITIES")
         count = payload["count"]
@@ -3509,7 +3636,9 @@ class SceneWorkerContext:
                     native_rows, dtype=self.torch.long, device=self.device
                 )
                 if rmask[index, 0] and (
-                    entity.root_mode != "fixed" or initializing and entity.kind == "rigid"
+                    entity.root_mode not in {"fixed", "prismatic"}
+                    or initializing
+                    and entity.kind == "rigid"
                 ):
                     pose = roots[:, index, :7].copy()
                     pose[:, :3] += self.origins[ids]
@@ -4105,7 +4234,7 @@ class SceneWorkerContext:
             )
             if selected and entity.name not in names:
                 raise ValueError("reset mask writes undeclared entity")
-            if entity.root_mode == "fixed" and rmask[index].any():
+            if entity.root_mode in {"fixed", "prismatic"} and rmask[index].any():
                 raise ValueError("fixed root cannot be reset")
             if entity.root_mode == "kinematic" and rmask[index, 1]:
                 raise ValueError("kinematic root velocity cannot be reset")
@@ -4270,6 +4399,9 @@ class SceneWorkerContext:
     def shutdown(self) -> None:
         cuda_ipc, self._cuda_ipc = self._cuda_ipc, None
         self._cuda_maps = []
+        getattr(self, "_deformable_views", {}).clear()
+        self._deformable_sim_view = None
+        self._deformable_origins = None
         if cuda_ipc is not None:
             try:
                 cuda_ipc.close()

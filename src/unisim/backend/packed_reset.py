@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -59,6 +60,7 @@ class PackedResetTransaction:
         *,
         device: Any | None = None,
         validation: str = "deferred",
+        committed_fields: Mapping[str, Any] | None = None,
     ) -> None:
         import torch
 
@@ -92,13 +94,25 @@ class PackedResetTransaction:
             (len(PACKED_RESET_VALIDATION_SLOTS),), dtype=torch.bool, device=self.device
         )
         self._baselines: dict[str, Any] = {}
+        # A new transaction must see prior per-row commits even when the
+        # adapter retains immutable authored defaults for episode resets.
+        if committed_fields is not None:
+            for field, value in committed_fields.items():
+                self._validate_field(field)
+                if (
+                    not isinstance(value, torch.Tensor)
+                    or value.device != self.device
+                    or value.dtype != torch.float32
+                    or value.ndim != _PACKED_RESET_CANONICAL_NDIMS[field] + 1
+                    or value.shape[0] != backend.num_envs
+                ):
+                    raise ValueError(f"Invalid committed packed reset table for {field}")
+                self._baselines[field] = value.detach().clone()
         self._staged: dict[str, Any] = {}
         self._target_masks: dict[str, Any] = {}
         target_mask_getter = getattr(backend, "get_reset_term_target_mask", None)
         for term in ("kp", "kd"):
-            target_mask = (
-                None if target_mask_getter is None else target_mask_getter(term)
-            )
+            target_mask = None if target_mask_getter is None else target_mask_getter(term)
             if target_mask is None:
                 continue
             mask_array = np.asarray(target_mask)
@@ -149,9 +163,7 @@ class PackedResetTransaction:
             return ()
         self._verdict_slots.zero_()
         flagged = slots.tolist()
-        return tuple(
-            name for name, is_set in zip(PACKED_RESET_VALIDATION_SLOTS, flagged) if is_set
-        )
+        return tuple(name for name, is_set in zip(PACKED_RESET_VALIDATION_SLOTS, flagged) if is_set)
 
     def raise_for_verdict(self) -> None:
         """Raise ValueError naming every latched violation slot, then clear them."""
@@ -445,10 +457,7 @@ class PackedResetTransaction:
         started = time.perf_counter()
         finals = {field: self._staged_final(field) for field in self._staged}
         payload = self._reset_payload(
-            {
-                field: tensor.index_select(0, rows).contiguous()
-                for field, tensor in finals.items()
-            }
+            {field: tensor.index_select(0, rows).contiguous() for field, tensor in finals.items()}
         )
         compose_ms = (time.perf_counter() - started) * 1000.0
         commit_started = time.perf_counter()

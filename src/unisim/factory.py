@@ -45,12 +45,15 @@ def create_backend(
     backend_type: str,
     scene: SceneCfg | None = None,
     num_envs: int = 1,
-    sim_dt: float = 0.01,
+    sim_dt: float | None = None,
     *,
     semantic_requirements: SemanticRequirements | None = None,
     **kwargs: Any,
 ) -> SimBackend:
     """Construct a backend, optionally requiring declared and materialized semantics.
+
+    The adapter owns every object in the scene. An omitted
+    sim_dt uses the adapter configuration or defaults to 0.01 seconds.
 
     Strict requirements are checked on the cold path only. Existing adapter
     audits remain authoritative when requirements are omitted. A failed
@@ -62,6 +65,12 @@ def create_backend(
         raise TypeError("semantic_requirements must be SemanticRequirements or None")
     from .capabilities import CapabilityReport, CapabilityScope, get_adapter_capabilities
 
+    if (
+        isinstance(scene, SceneCfg)
+        and scene.deformable_meshes
+        and semantic_requirements.profile == "default"
+    ):
+        semantic_requirements = replace(semantic_requirements, profile=scene.capability_profile)
     if backend_type == "fake":
         declaration = CapabilityReport(CapabilityScope("fake", semantic_requirements.profile))
     else:
@@ -97,16 +106,10 @@ def create_backend(
         )
     except BaseException as error:
         try:
-            try:
-                close = getattr(backend, "close", None)
-                if callable(close):
-                    close()
-            finally:
-                backend.cleanup_scene_assets()
+            backend._release_resources()
         except BaseException as cleanup_error:
             raise error from cleanup_error
         finally:
-            close = None
             del backend
         raise
     return backend
@@ -116,7 +119,7 @@ def _create_backend(
     backend_type: str,
     scene: SceneCfg | None,
     num_envs: int,
-    sim_dt: float,
+    sim_dt: float | None,
     **kwargs: Any,
 ) -> SimBackend:
     """Dispatch to the selected adapter without importing unrelated SDKs."""
@@ -138,8 +141,8 @@ def _create_backend(
             raise ValueError("tracked_body_names must contain non-empty body names")
         if len(set(tracked_body_names)) != len(tracked_body_names):
             raise ValueError(f"tracked_body_names must be unique: {tuple(tracked_body_names)}")
-    if tracked_body_names is not None and backend_type not in {"mujoco", "mjwarp"}:
-        raise TypeError("tracked_body_names is only supported by the mujoco and mjwarp backends")
+    if tracked_body_names is not None and backend_type not in {"mujoco", "mjwarp", "enjade"}:
+        raise TypeError("tracked_body_names requires mujoco, mjwarp or enjade")
     if tracked_body_names is not None and not body_state_required:
         raise ValueError("tracked_body_names requires body_state_required=True")
     refresh_pre_step_body_state = kwargs.pop("refresh_pre_step_body_state", None)
@@ -171,6 +174,13 @@ def _create_backend(
     if fixed_variant_plan is not None:
         fixed_variant_plan.validate(num_envs)
 
+    requested_dt = sim_dt
+    if sim_dt is None:
+        sim_dt = 0.01
+    for option in kwargs:
+        key = option.removeprefix(f"{backend_type}_")
+        if key != option and key in kwargs:
+            raise TypeError(f"Specify only one of {key} and {option}")
     position_actuator_gains = kwargs.pop("position_actuator_gains", None)
     motrix_max_iterations = kwargs.pop("motrix_max_iterations", None)
     post_step_forward_sensor = kwargs.pop("post_step_forward_sensor", None)
@@ -209,9 +219,7 @@ def _create_backend(
         isinstance(mjwarp_expanded_model_fields, (str, bytes))
         or not isinstance(mjwarp_expanded_model_fields, Sequence)
     ):
-        raise TypeError(
-            "mjwarp_expanded_model_fields must be a sequence of field names or None"
-        )
+        raise TypeError("mjwarp_expanded_model_fields must be a sequence of field names or None")
     mjwarp_enable_internal_cuda_graphs = kwargs.pop("mjwarp_enable_internal_cuda_graphs", None)
     if mjwarp_enable_internal_cuda_graphs is not None and not isinstance(
         mjwarp_enable_internal_cuda_graphs, bool
@@ -234,13 +242,18 @@ def _create_backend(
     newton_device = kwargs.pop("newton_device", None)
     newton_nconmax = kwargs.pop("newton_nconmax", None)
     newton_njmax = kwargs.pop("newton_njmax", None)
-    newton_capacity_check_steps = kwargs.pop("newton_capacity_check_steps", 1)
-    newton_use_cuda_graph = kwargs.pop("newton_use_cuda_graph", False)
-    newton_deferred_contact_publication = kwargs.pop("newton_deferred_contact_publication", False)
-    superdex_num_workers = kwargs.pop("superdex_num_workers", 0)
-    superdex_execution_mode = kwargs.pop("superdex_execution_mode", "batch")
-    superdex_effort_limits = kwargs.pop("superdex_effort_limits", None)
-    superdex_allow_contact_approximation = kwargs.pop("superdex_allow_contact_approximation", False)
+    newton_capacity_check_steps = kwargs.pop("newton_capacity_check_steps", None)
+    newton_use_cuda_graph = kwargs.pop("newton_use_cuda_graph", None)
+    newton_deferred_contact_publication = kwargs.pop("newton_deferred_contact_publication", None)
+    libuipc_device_id = kwargs.pop("libuipc_device_id", None)
+    libuipc_device_io = kwargs.pop("libuipc_device_io", False)
+    libuipc_ignore_armature = kwargs.pop("libuipc_ignore_armature", False)
+    for key in ("num_workers", "execution_mode", "effort_limits", "allow_contact_approximation"):
+        option = f"superdex_{key}"
+        if option in kwargs:
+            value = kwargs.pop(option)
+            if backend_type == "superdex":
+                kwargs[key] = value
     drake_backend_mode = kwargs.pop("drake_backend_mode", "batch")
     drake_nthread = kwargs.pop("drake_nthread", None)
     isaacgym_device_id = kwargs.pop("isaacgym_device_id", None)
@@ -346,12 +359,10 @@ def _create_backend(
             bench_nsteps=bench_nsteps,
         )
         return MotrixGpuBackend(cast(SceneCfg, scene), num_envs, sim_dt, **kwargs)
-    if backend_type == "drake":
-        from .backend.drake.backend import DrakeBackend
-
+    if backend_type in {"drake", "enjade"}:
         kwargs.pop("add_body_sensors", None)
         _warn_ignored_mujoco_options(
-            "drake",
+            backend_type,
             post_step_forward_sensor=post_step_forward_sensor,
             iterations=iterations,
             chunk_size=chunk_size,
@@ -359,6 +370,17 @@ def _create_backend(
             cpu_ids=cpu_ids,
             bench_nsteps=bench_nsteps,
         )
+    if backend_type == "enjade":
+        from .backend.enjade.backend import EnJadeBackend
+
+        if body_state_required:
+            kwargs["body_state_required"] = True
+        if tracked_body_names is not None:
+            kwargs["tracked_body_names"] = tracked_body_names
+        return EnJadeBackend(cast(SceneCfg, scene), num_envs, requested_dt, **kwargs)
+    if backend_type == "drake":
+        from .backend.drake.backend import DrakeBackend
+
         kwargs["drake_backend_mode"] = drake_backend_mode
         if drake_nthread is not None:
             kwargs["nthread"] = drake_nthread
@@ -424,13 +446,42 @@ def _create_backend(
             cpu_ids=cpu_ids,
             bench_nsteps=bench_nsteps,
         )
-        kwargs["device"] = newton_device
-        kwargs["nconmax"] = newton_nconmax
-        kwargs["njmax"] = newton_njmax
-        kwargs["capacity_check_steps"] = newton_capacity_check_steps
-        kwargs["use_cuda_graph"] = newton_use_cuda_graph
-        kwargs["deferred_contact_publication"] = newton_deferred_contact_publication
+        if newton_device is not None:
+            kwargs["device"] = newton_device
+        if newton_nconmax is not None:
+            kwargs["nconmax"] = newton_nconmax
+        if newton_njmax is not None:
+            kwargs["njmax"] = newton_njmax
+        if newton_capacity_check_steps is not None:
+            kwargs["capacity_check_steps"] = newton_capacity_check_steps
+        if newton_use_cuda_graph is not None:
+            kwargs["use_cuda_graph"] = newton_use_cuda_graph
+        if newton_deferred_contact_publication is not None:
+            kwargs["deferred_contact_publication"] = newton_deferred_contact_publication
         return NewtonBackend(cast(SceneCfg, scene), num_envs, sim_dt, **kwargs)
+    if backend_type == "libuipc":
+        from .backend.libuipc.backend import LibuipcBackend
+
+        if body_state_required:
+            raise NotImplementedError("libuipc does not support injected MJCF body sensors")
+        if position_actuator_gains is not None:
+            raise ValueError("libuipc reads position actuator gains from the authored MJCF")
+        _warn_ignored_mujoco_options(
+            "libuipc",
+            post_step_forward_sensor=post_step_forward_sensor,
+            iterations=iterations,
+            chunk_size=chunk_size,
+            adaptive_chunk_size=adaptive_chunk_size,
+            cpu_ids=cpu_ids,
+            bench_nsteps=bench_nsteps,
+        )
+        if libuipc_device_id is not None:
+            kwargs["device_id"] = libuipc_device_id
+        if libuipc_device_io is not False:
+            kwargs["device_io"] = libuipc_device_io
+        if libuipc_ignore_armature is not False:
+            kwargs["ignore_armature"] = libuipc_ignore_armature
+        return LibuipcBackend(cast(SceneCfg, scene), num_envs, sim_dt, **kwargs)
     if backend_type == "superdex":
         from .backend.superdex import SuperDexBackend
 
@@ -439,10 +490,6 @@ def _create_backend(
                 "superdex requires authored actuator gains or the pre-step control hook"
             )
         kwargs.pop("add_body_sensors", None)
-        kwargs["num_workers"] = superdex_num_workers
-        kwargs["execution_mode"] = superdex_execution_mode
-        kwargs["effort_limits"] = superdex_effort_limits
-        kwargs["allow_contact_approximation"] = superdex_allow_contact_approximation
         return SuperDexBackend(cast(SceneCfg, scene), num_envs, sim_dt, **kwargs)
     if backend_type == "genesis":
         from .backend.genesis.backend import GenesisBackend
@@ -535,12 +582,14 @@ def _create_backend(
             kwargs["env_spacing"] = isaacsim_env_spacing
         if isaacsim_render_mode is not None:
             kwargs["render_mode"] = isaacsim_render_mode
-        kwargs["render_width"] = (
-            isaacsim_render_width if direct_render_width is None else direct_render_width
-        )
-        kwargs["render_height"] = (
-            isaacsim_render_height if direct_render_height is None else direct_render_height
-        )
+        if direct_render_width is not None or isaacsim_render_width != 1280:
+            kwargs["render_width"] = (
+                isaacsim_render_width if direct_render_width is None else direct_render_width
+            )
+        if direct_render_height is not None or isaacsim_render_height != 720:
+            kwargs["render_height"] = (
+                isaacsim_render_height if direct_render_height is None else direct_render_height
+            )
         if isaacsim_solver_position_iteration_count is not None:
             kwargs["solver_position_iteration_count"] = isaacsim_solver_position_iteration_count
         if isaacsim_solver_velocity_iteration_count is not None:

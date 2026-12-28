@@ -11,7 +11,7 @@ def test_import_does_not_pull_unilab_or_engine_modules():
         "import sys, unisim; "
         "blocked = [name for name in sys.modules if name == 'unilab' or "
         "name.startswith(('hydra', 'torch', 'gymnasium', 'mujoco', 'mjbatch', 'motrixsim', "
-        "'newton', 'warp', 'cupy', 'unitac', 'superdex'))]; "
+        "'enjade', 'newton', 'warp', 'cupy', 'unitac', 'superdex', 'uipc', 'isaaclab'))]; "
         "assert not blocked, blocked"
     )
     result = subprocess.run(
@@ -66,8 +66,8 @@ import importlib.abc
 import sys
 
 blocked = {'unilab', 'mujoco', 'mjbatch', 'motrixsim', 'pydrake', 'warp', 'cupy',
-           'newton', 'genesis', 'superdex', 'isaacgym', 'isaacsim', 'torch',
-           'unitac', 'omni'}
+           'enjade', 'newton', 'genesis', 'superdex', 'isaacgym', 'isaacsim', 'torch',
+           'unitac', 'omni', 'uipc', 'isaaclab'}
 
 class NoSDKs(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -78,7 +78,7 @@ sys.meta_path.insert(0, NoSDKs())
 from unisim import ADAPTER_SPECS, CapabilityReport, FakeBackend, get_adapter_capabilities
 from unisim.capabilities.inventory import get_tensor_platform_profiles
 for spec in ADAPTER_SPECS:
-    for profile in ('default', 'unrecorded-profile'):
+    for profile in ('default', 'deformable', 'coupled', 'unrecorded-profile'):
         report = get_adapter_capabilities(spec.name, profile=profile)
         assert isinstance(report, CapabilityReport)
         assert all(not item.runtime_verified(report.scope) for item in report.declarations)
@@ -100,7 +100,7 @@ import importlib.abc
 import sys
 
 blocked = {'unilab', 'viser', 'trimesh', 'mujoco', 'mjbatch', 'motrixsim', 'pydrake', 'warp',
-           'newton', 'genesis', 'superdex', 'isaacgym', 'isaacsim', 'torch', 'omni'}
+           'enjade', 'newton', 'genesis', 'superdex', 'isaacgym', 'isaacsim', 'torch', 'omni'}
 
 class NoOptionalRuntime(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -157,8 +157,8 @@ import sys
 # try the plugin package, so both fail as if they were not installed. Every
 # other optional runtime must not be looked up at all.
 absent = {'torch', 'uniraster'}
-blocked = {'unilab', 'mujoco', 'mjbatch', 'motrixsim', 'pydrake', 'warp', 'newton', 'genesis',
-           'superdex', 'isaacgym', 'isaacsim', 'uniray', 'viser', 'trimesh', 'omni'}
+blocked = {'unilab', 'mujoco', 'mjbatch', 'motrixsim', 'pydrake', 'warp', 'enjade', 'newton',
+           'genesis', 'superdex', 'isaacgym', 'isaacsim', 'uniray', 'viser', 'trimesh', 'omni'}
 
 class NoOptionalRuntime(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):

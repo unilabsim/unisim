@@ -161,6 +161,7 @@ def test_scripts_are_explicit_maintainer_entry_points() -> None:
     }
     expected = {
         "README.md",
+        "benchmarks/enjade_g1.py",
         "benchmarks/superdex_scene_step.py",
         "benchmarks/m9_tensor_runtime_profile.py",
         "benchmarks/m1_report_ablation.py",

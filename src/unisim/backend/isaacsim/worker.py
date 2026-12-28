@@ -56,6 +56,7 @@ from unisim.backend.isaacsim.physx_solver import (  # noqa: E402
 )
 from unisim.backend.isaacsim.tensor_ipc import (  # noqa: E402
     ISAACSIM_CUDA_ATTACH,
+    ISAACSIM_CUDA_DEFORMABLE,
     ISAACSIM_CUDA_READY,
     ISAACSIM_CUDA_RESET,
     ISAACSIM_CUDA_STEP,
@@ -265,6 +266,7 @@ class _WorkerContext:
         # The extension is enabled explicitly because IsaacSim 5.1 does not
         # guarantee the MJCF importer is active in a bare headless AppLauncher.
         enable_extension("isaacsim.asset.importer.mjcf")
+        import isaacsim.asset.importer.mjcf  # noqa: F401
 
         model_file = os.fspath(payload["model_file"])
         converter = MjcfConverter(
@@ -802,6 +804,8 @@ def _dispatch(ctx: Any, protocol: Any, cmd: str, payload: Any) -> tuple[str, Any
         return protocol.CMD_READY, ctx.step_cuda_ipc(payload)
     if cmd == ISAACSIM_CUDA_RESET:
         return protocol.CMD_READY, ctx.reset_cuda_ipc(payload)
+    if cmd == ISAACSIM_CUDA_DEFORMABLE:
+        return protocol.CMD_READY, ctx.deformable_cuda_ipc(payload)
     if cmd == protocol.CMD_STEP:
         return protocol.CMD_READY, ctx.step(payload)
     if cmd == protocol.CMD_SET_STATE:
@@ -834,7 +838,7 @@ def main(argv: list[str]) -> int:
         raise RuntimeError("cannot load IsaacSim scene worker")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    ctx: Any = module.SceneWorkerContext(protocol, _WorkerContext(protocol))
+    ctx = module.SceneWorkerContext(protocol, _WorkerContext(protocol))
 
     # Kit and extension startup can write banners to fd 1.  Preserve a private
     # protocol fd and route all incidental output to stderr before INIT.

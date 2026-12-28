@@ -35,7 +35,7 @@ def _arena_payload(
     layout: IsaacSimCudaArenaLayout, *, memory_size_bytes: int | None = None
 ) -> dict[str, Any]:
     return {
-        "schema_version": tensor_ipc.ISAACSIM_TENSOR_SCHEMA_VERSION,
+        "schema_version": layout.schema_version,
         "device_uuid": "0" * 32,
         "device_index": 0,
         "layout": layout.to_wire(),
@@ -1656,6 +1656,17 @@ def test_worker_rejects_a_cuda_arena_from_a_different_physical_gpu(
     with pytest.raises(RuntimeError, match="UUID mismatch"):
         WorkerCudaIpcArena(payload, device_index=3)
     assert requested_indices == [3]
+
+
+@pytest.mark.parametrize(("nnode", "version"), [(0, 5), (4, 4)])
+def test_worker_rejects_schema_mismatch_before_cuda_import(
+    monkeypatch: pytest.MonkeyPatch, nnode: int, version: int
+) -> None:
+    payload = _arena_payload(IsaacSimCudaArenaLayout.create(1, 1, 1, 1, nnode=nnode))
+    payload["schema_version"] = version
+    monkeypatch.setattr(tensor_ipc, "import_torch", lambda: SimpleNamespace())
+    with pytest.raises(ValueError, match="schema version"):
+        WorkerCudaIpcArena(payload, device_index=0)
 
 
 def test_worker_rejects_cuda_handles_that_do_not_match_canonical_layout(

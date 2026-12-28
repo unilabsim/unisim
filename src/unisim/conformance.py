@@ -15,6 +15,7 @@ import numpy as np
 
 from .backend.base import SimBackend, TensorExecution
 from .backend.floating_root_servo import FloatingRootServoConfig, FloatingRootServoGainRandomization
+from .capabilities.declarations import CapabilityReport, SupportLevel
 from .dr.types import RESET_TERM_SPECS, TensorResetRandomizationPayload
 from .errors import BackendCapability, BackendError, UnsupportedCapabilityError
 from .perception.batch_render import (
@@ -36,6 +37,99 @@ from .perception.stack import PerceptionStack, RayCasterFactory, RendererFactory
 
 _RESET_DELTA_TERMS = frozenset(spec.name for spec in RESET_TERM_SPECS if spec.is_delta)
 _RESET_TERM_TAIL_NDIMS = {spec.name: spec.tail_ndim for spec in RESET_TERM_SPECS}
+
+
+def assert_deformable_backend_conformance(backend: SimBackend) -> None:
+    """Exercise nodal ordering, selected state commits, and reset on a fresh scene."""
+    report = backend.get_capabilities()
+    names = backend.get_deformable_names()
+    assert names and len(set(names)) == len(names)
+    assert report.get("deformable.state.tensor").support in (
+        SupportLevel.EXACT,
+        SupportLevel.APPROXIMATE,
+    )
+    _check_nodal_publication(backend, names, report)
+
+
+def _check_nodal_publication(
+    backend: SimBackend, names: tuple[str, ...], report: CapabilityReport
+) -> None:
+    """Keep the original bindings alive across writes, integration and reset."""
+    import torch
+
+    from .backend.deformable import summarize_deformable_views
+
+    inventory = {item.name: item.width for item in backend.get_sensor_inventory()}
+    fields = {name: backend.get_deformable_views(name) for name in names}
+    summaries = {name: backend.get_sensor_view(f"deformable:{name}") for name in names}
+    vertices = {
+        (name, i): backend.get_sensor_view(f"vertex:{name}:{i}")
+        for name, views in fields.items()
+        for i in {0, views["positions"].shape[1] - 1}
+    }
+
+    def check_views() -> None:
+        for name, views in fields.items():
+            current = backend.get_deformable_views(name)
+            pos = views["positions"]
+            assert pos.ndim == 3 and pos.shape[0] == backend.num_envs
+            assert pos.shape[1] > 0 and pos.shape[2] == 3
+            for key in ("positions", "velocities"):
+                view = views[key]
+                assert view.shape == pos.shape and view.dtype == torch.float32
+                assert view.device == pos.device and torch.isfinite(view).all()
+                assert view.data_ptr() == current[key].data_ptr()
+            summary = f"deformable:{name}"
+            assert inventory[summary] == 12
+            assert summaries[name].data_ptr() == backend.get_sensor_view(summary).data_ptr()
+            torch.testing.assert_close(summaries[name], summarize_deformable_views(views))
+        for (name, i), vertex in vertices.items():
+            assert inventory[f"vertex:{name}:{i}"] == 3
+            torch.testing.assert_close(vertex, fields[name]["positions"][:, i])
+
+    check_views()
+    stepping = backend.get_tensor_capabilities().stepping
+    assert (report.get("tensor.stepping").support == SupportLevel.EXACT) == stepping
+    device = fields[names[0]]["positions"].device
+    rows = torch.tensor([backend.num_envs - 1], device=device)
+    independent = report.get("deformable.reset.independent").support == SupportLevel.EXACT
+    if independent:
+        backend.reset_deformables_tensor()
+        check_views()
+    rest = {name: views["positions"][-1:].clone() for name, views in fields.items()}
+    writable = report.get("deformable.state.write_tensor").support == SupportLevel.EXACT
+    if writable:
+        for name, views in fields.items():
+            other = {key: value[:-1].clone() for key, value in views.items()}
+            pos = rest[name].contiguous().clone()
+            pos[..., 2] += 0.001
+            vel = torch.full_like(pos, 0.025)
+            backend.set_deformable_state_tensor(name, rows, pos, vel)
+            for key, expected in (("positions", pos), ("velocities", vel)):
+                torch.testing.assert_close(views[key][-1:], expected, atol=1e-5, rtol=1e-5)
+                assert torch.equal(views[key][:-1], other[key])
+            check_views()
+    if stepping:
+        ctrl = torch.zeros((backend.num_envs, backend.num_actuators), device=device)
+        result = backend.step_tensor(ctrl)
+        if result is not None and "simulation_error" in result:
+            assert not result["simulation_error"].any()
+        check_views()
+    if independent:
+        untouched = {
+            (name, key): value[:-1].clone()
+            for name, views in fields.items()
+            for key, value in views.items()
+        }
+        backend.reset_deformables_tensor(rows)
+        check_views()
+        for name, views in fields.items():
+            torch.testing.assert_close(views["positions"][-1:], rest[name])
+            assert not torch.count_nonzero(views["velocities"][-1:])
+            for key, value in views.items():
+                assert torch.equal(value[:-1], untouched[name, key])
+        backend.reset_deformables_tensor()
+        check_views()
 
 
 def assert_ray_caster_conformance(caster: RayCaster) -> None:
@@ -538,14 +632,19 @@ def assert_backend_conformance(backend: SimBackend) -> None:
     if callable(materialize):
         materialize()
     assert backend.num_envs > 0
-    assert backend.num_actuators > 0
+    lifecycle = backend.get_tensor_capabilities()
+    assert lifecycle.execution == backend.get_tensor_execution()
+    names = backend.get_deformable_names()
+    assert backend.num_actuators >= 0
+    if names:
+        assert_deformable_backend_conformance(backend)
     assert BackendCapability.RESET in backend.capability_flags
     assert BackendCapability.STATE_READ in backend.capability_flags
     if backend.get_play_capabilities().supports_physics_state_playback:
         assert_physics_state_playback_conformance(backend)
-    if backend.get_tensor_capabilities().generalized_force_injection:
+    if lifecycle.generalized_force_injection:
         assert_generalized_force_conformance(backend)
-    if backend.get_tensor_capabilities().packed_reset:
+    if lifecycle.packed_reset:
         assert_packed_reset_conformance(backend)
     assert_reset_randomization_conformance(backend)
 

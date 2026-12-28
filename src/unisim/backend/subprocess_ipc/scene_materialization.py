@@ -381,6 +381,7 @@ def prepare_worker_scene(scene: SceneCfg, num_envs: int, sim_dt: float) -> Prepa
     import mujoco
 
     from unisim.scene.mjcf_compiler import (
+        attach_prismatic_entity,
         compose_scene,
         compute_variant_initial_state,
         load_entity_source,
@@ -464,11 +465,16 @@ def prepare_worker_scene(scene: SceneCfg, num_envs: int, sim_dt: float) -> Prepa
                     # Raw conversion is role-neutral.  Physical entities and their
                     # mirrors therefore share the same expanded source and raw USD;
                     # collision, mobility, and visual-role edits belong to copies.
+                    local_entity = replace(source_entity, initial_state=EntityInitialState())
                     spec, _, _ = load_entity_source(
-                        replace(source_entity, initial_state=EntityInitialState()),
+                        local_entity,
                         source.model_file,
                         mirror=False,
                     )
+                    if local_entity.root_mode == "prismatic":
+                        mounted = mujoco.MjSpec()
+                        attach_prismatic_entity(mounted, spec, local_entity, "")
+                        spec = mounted
                     model = spec.compile()
                     # USD importer uses the MJCF model name as a prim identifier;
                     # MuJoCo's default "MuJoCo Model" contains an invalid space.
@@ -511,6 +517,13 @@ def prepare_worker_scene(scene: SceneCfg, num_envs: int, sim_dt: float) -> Prepa
                     # to_file() may serialize the last compiled model, omitting
                     # edits made after compile(); to_xml() serializes current spec.
                     document = ET.fromstring(spec.to_xml())
+                    # MjSpec omits default and inherited axes. PhysX's MJCF
+                    # importer defaults to +X, whereas MuJoCo defaults to +Z.
+                    scalar_joints = set(record["joint_names"])
+                    for element in document.findall("./worldbody//joint[@name]"):
+                        name = element.attrib["name"]
+                        if name in scalar_joints:
+                            element.set("axis", " ".join(map(str, model.joint(name).axis)))
                     for mesh in document.findall("./asset/mesh"):
                         filename = mesh_files.get(mesh.get("file", ""))
                         if filename is not None:

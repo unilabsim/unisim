@@ -13,7 +13,9 @@ def test_manifest_covers_all_current_backends():
         "motrix_gpu",
         "drake",
         "mjwarp",
+        "enjade",
         "newton",
+        "libuipc",
         "superdex",
         "genesis",
         "isaacgym",
@@ -30,7 +32,9 @@ def test_manifest_covers_all_current_backends():
         ("motrix_gpu", "MotrixGpuBackend"),
         ("drake", "DrakeBackend"),
         ("mjwarp", "MjwarpBackend"),
+        ("enjade", "EnJadeBackend"),
         ("newton", "NewtonBackend"),
+        ("libuipc", "LibuipcBackend"),
         ("superdex", "SuperDexBackend"),
         ("genesis", "GenesisBackend"),
         ("isaacgym", "IsaacGymBackend"),
@@ -48,7 +52,18 @@ def test_every_manifest_adapter_has_a_lazy_public_class(backend_type: str, expor
 
 @pytest.mark.parametrize(
     "backend_type",
-    ["mujoco", "motrix", "motrix_gpu", "drake", "mjwarp", "newton", "genesis", "superdex"],
+    [
+        "mujoco",
+        "motrix",
+        "motrix_gpu",
+        "drake",
+        "mjwarp",
+        "newton",
+        "libuipc",
+        "genesis",
+        "superdex",
+        "enjade",
+    ],
 )
 def test_in_process_adapters_require_scene(backend_type):
     with pytest.raises(ValueError, match="requires a SceneCfg"):
@@ -177,9 +192,7 @@ def test_factory_drops_mjwarp_validate_tensor_finite_for_other_backends(tmp_path
     ("option", "expected"),
     [(None, None), (True, True), (False, False)],
 )
-def test_factory_routes_mjwarp_skip_intermediate_sensors(
-    tmp_path, monkeypatch, option, expected
-):
+def test_factory_routes_mjwarp_skip_intermediate_sensors(tmp_path, monkeypatch, option, expected):
     from unisim.backend.mjwarp import backend as mjwarp_backend
     from unisim.scene import SceneCfg
 
@@ -263,9 +276,7 @@ def test_factory_validates_mjwarp_overflow_check_interval(tmp_path):
     ("option", "expected"),
     [(None, None), (True, True), (False, False)],
 )
-def test_factory_routes_mjwarp_enable_internal_cuda_graphs(
-    tmp_path, monkeypatch, option, expected
-):
+def test_factory_routes_mjwarp_enable_internal_cuda_graphs(tmp_path, monkeypatch, option, expected):
     from unisim.backend.mjwarp import backend as mjwarp_backend
     from unisim.scene import SceneCfg
 
@@ -373,3 +384,33 @@ def test_protocol_round_trip():
         "cmd": "PING",
         "payload": {"value": 1},
     }
+
+
+def test_enjade_uses_common_factory_options(monkeypatch):
+    from unisim.backend.enjade import backend as adapter
+
+    calls = []
+    monkeypatch.setattr(adapter, "EnJadeBackend", lambda *a, **kw: calls.append((a, kw)))
+    source, cfg = object(), object()
+    with pytest.warns(UserWarning, match="enjade ignores non-default MuJoCo-only"):
+        unisim.create_backend(
+            "enjade",
+            source,
+            iterations=4,
+            mjwarp_validate_tensor_finite=False,
+            enjade_simulation_cfg=cfg,
+            body_state_required=True,
+            tracked_body_names=("base",),
+        )
+    assert calls == [
+        (
+            (source, 1, None),
+            {
+                "enjade_simulation_cfg": cfg,
+                "body_state_required": True,
+                "tracked_body_names": ("base",),
+            },
+        )
+    ]
+    with pytest.raises(TypeError, match="mjwarp_validate_tensor_finite must be bool"):
+        unisim.create_backend("enjade", source, mjwarp_validate_tensor_finite=1)

@@ -1,0 +1,20 @@
+<robot name="slider">
+  <link name="base">
+    <inertial><origin xyz="0.03 0 0"/><mass value="1"/>
+      <inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+    <collision><origin xyz="0.03 0 0"/><geometry><box size="0.2 0.2 0.1"/></geometry></collision>
+  </link>
+  <link name="carriage">
+    <inertial><mass value="0.2"/><inertia ixx="0.001" iyy="0.001" izz="0.001" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.04 0.04 0.04"/></geometry></collision>
+  </link>
+  <joint name="slide" type="prismatic">
+    <parent link="base"/><child link="carriage"/><origin xyz="0 0 0.1"/><axis xyz="1 0 0"/>
+    <limit lower="-0.2" upper="0.2" effort="100" velocity="10"/>
+  </joint>
+  <link name="tip"/>
+  <joint name="mount" type="fixed">
+    <parent link="carriage"/><child link="tip"/><origin xyz="0.1 0 0" rpy="0 0 1.5707963267948966"/>
+  </joint>
+</robot>

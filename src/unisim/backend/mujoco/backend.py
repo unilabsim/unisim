@@ -3940,11 +3940,12 @@ class MuJoCoBackend(RenderProjection, SimBackend):
         if self._pool is not None:
             raise RuntimeError("MuJoCo backend pool is already materialized")
         try:
-            self._pool = self._build_pool()
-            self._bind_views(self._pool)
+            pool = self._build_pool()
+            self._pool = pool
+            self._bind_views(pool)
             self._set_const_fields = frozenset(
                 name
-                for name, spec in self._pool.model_field_specs().items()
+                for name, spec in pool.model_field_specs().items()
                 if spec.recompute != RecomputeLevel.NONE
             )
         except BaseException:

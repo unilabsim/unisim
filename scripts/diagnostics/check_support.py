@@ -101,6 +101,10 @@ def check_configuration(name: str, fields: list[dict]) -> tuple[list[str], list[
     np.testing.assert_allclose(values["dt"], 0.002, atol=1e-9, rtol=0)
     np.testing.assert_allclose(values["gravity"], [0, 0, -9.81], atol=1e-5, rtol=0)
     checks.extend(["effective_dt_matches_factory", "gravity_world_si"])
+    if name == "enjade":
+        assert values["actuator_mapping"] == "position"
+        checks.append("enjade_position_control")
+        return checks, [field["field"] for field in fields if field["effective"] is None]
     mass = values["body_mass"]
     inertia = values["body_inertia"]
     if name in {"mujoco", "mjwarp"}:
@@ -144,6 +148,8 @@ def runtime_diagnostic(name: str) -> dict:
     from unisim.scene import SceneCfg
 
     fixture_name = "m1_position.xml" if name in {"isaacgym", "isaacsim"} else "m1_semantics.xml"
+    if name == "enjade":
+        fixture_name = "enjade_arm.urdf"
     fixture = ROOT / "tests/contract/fixtures" / fixture_name
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True))
@@ -158,6 +164,8 @@ def runtime_diagnostic(name: str) -> dict:
         "mjbatch-uni",
         "mujoco-warp",
         "warp-lang",
+        "enjade",
+        "torch",
     ):
         try:
             packages[package] = version(package)
@@ -210,31 +218,59 @@ def runtime_diagnostic(name: str) -> dict:
         result["unverified_effective_fields"] = unknown
         capabilities = backend.get_tensor_capabilities()
         device = _tensor_device(capabilities, torch)
-        rows = torch.arange(backend.num_envs, dtype=torch.int64, device=device)
-        qpos = torch.as_tensor(backend.get_default_qpos(), dtype=torch.float32, device=device)
-        qvel = torch.as_tensor(backend.get_init_qvel(), dtype=torch.float32, device=device)
-        backend.set_state_tensor(
-            rows,
-            qpos.repeat(backend.num_envs, 1),
-            qvel.repeat(backend.num_envs, 1),
-        )
-        ctrl = torch.zeros(
-            (backend.num_envs, backend.num_actuators), dtype=torch.float32, device=device
-        )
-        backend.step_tensor(ctrl, nsteps=2)
-        sensors = ("gyro",) if name in {"isaacgym", "isaacsim"} else ("gyro", "accel")
-        for sensor in sensors:
-            values = backend.get_sensor_view(sensor, device=device)
-            assert values.shape == (2, 3) and torch.isfinite(values).all()
-        result["checks"].append("real_step_and_finite_" + "_".join(sensors))
-        if name in {"isaacgym", "isaacsim"}:
-            try:
-                backend.get_sensor_view("accel", device=device)
-            except NotImplementedError as exc:
-                result["accelerometer_rejection"] = str(exc)
-                result["checks"].append("unsupported_accelerometer_rejected")
-            else:
-                raise AssertionError("Expected unsupported accelerometer refusal")
+        if name == "enjade":
+            ctrl = torch.tensor([[-0.3], [0.3]], device=device, dtype=torch.float32)
+            state = backend.get_state_views()
+            initial = state["qpos"].clone()
+            backend.step_tensor(ctrl, nsteps=2)
+            assert all(torch.isfinite(value).all() for value in state.values())
+            assert state["qpos"][0, 0] < state["qpos"][1, 0]
+            other = state["qpos"][1].clone()
+            backend.reset_default([0])
+            torch.testing.assert_close(state["qpos"][0], initial[0])
+            torch.testing.assert_close(state["qpos"][1], other)
+            links = backend.get_tracked_body_views(("upper",))
+            contacts = backend.get_contact_wrench_views()
+            mask = torch.tensor([True, False], device=device)
+            backend.set_state_tensor_mask(mask, ctrl, torch.zeros_like(ctrl))
+            torch.testing.assert_close(state["qpos"][0], ctrl[0])
+            torch.testing.assert_close(state["qpos"][1], other)
+            assert torch.isfinite(links.quat_w).all() and not contacts.count.any()
+            result["checks"].extend(
+                [
+                    "independent_joint_controls",
+                    "selected_default_reset",
+                    "masked_state_write",
+                    "tracked_link",
+                    "contact_readout",
+                ]
+            )
+        else:
+            rows = torch.arange(backend.num_envs, dtype=torch.int64, device=device)
+            qpos = torch.as_tensor(backend.get_default_qpos(), dtype=torch.float32, device=device)
+            qvel = torch.as_tensor(backend.get_init_qvel(), dtype=torch.float32, device=device)
+            backend.set_state_tensor(
+                rows,
+                qpos.repeat(backend.num_envs, 1),
+                qvel.repeat(backend.num_envs, 1),
+            )
+            ctrl = torch.zeros(
+                (backend.num_envs, backend.num_actuators), dtype=torch.float32, device=device
+            )
+            backend.step_tensor(ctrl, nsteps=2)
+            sensors = ("gyro",) if name in {"isaacgym", "isaacsim"} else ("gyro", "accel")
+            for sensor in sensors:
+                values = backend.get_sensor_view(sensor, device=device)
+                assert values.shape == (2, 3) and torch.isfinite(values).all()
+            result["checks"].append("real_step_and_finite_" + "_".join(sensors))
+            if name in {"isaacgym", "isaacsim"}:
+                try:
+                    backend.get_sensor_view("accel", device=device)
+                except NotImplementedError as exc:
+                    result["accelerometer_rejection"] = str(exc)
+                    result["checks"].append("unsupported_accelerometer_rejected")
+                else:
+                    raise AssertionError("Expected unsupported accelerometer refusal")
         snapshot = backend.get_import_report().to_dict()
         assert snapshot == result["import_report"]
         result["checks"].append("construction_snapshot_unchanged_after_reset_step")

@@ -2597,7 +2597,7 @@ requires-dist = [
     { name = "warp-lang", marker = "extra == 'mjwarp'", specifier = ">=1.20" },
     { name = "warp-lang", marker = "extra == 'newton'", specifier = "==1.17.0" },
 ]
-provides-extras = ["scene-compiler", "mujoco", "motrix", "motrix-gpu", "drake", "mjwarp", "genesis", "superdex", "newton", "newton-viser", "viz", "isaacgym", "isaacsim"]
+provides-extras = ["scene-compiler", "mujoco", "motrix", "motrix-gpu", "drake", "mjwarp", "genesis", "superdex", "newton", "newton-viser", "viz", "isaacgym", "isaacsim", "enjade", "libuipc"]
 
 [package.metadata.requires-dev]
 dev = [

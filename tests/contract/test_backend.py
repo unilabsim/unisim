@@ -89,7 +89,9 @@ def test_adapter_manifest_covers_roadmap_backends() -> None:
         "motrix_gpu",
         "drake",
         "mjwarp",
+        "enjade",
         "newton",
+        "libuipc",
         "superdex",
         "genesis",
         "isaacgym",
@@ -119,9 +121,9 @@ def test_factory_scopes_pre_step_body_state_refresh_to_mujoco() -> None:
         create_backend("fake", refresh_pre_step_body_state=False)
 
 
-def test_factory_scopes_tracked_body_names_to_mujoco_and_mjwarp() -> None:
+def test_factory_rejects_unsupported_tracked_body_names() -> None:
     with np.testing.assert_raises_regex(
-        TypeError, "tracked_body_names is only supported by the mujoco and mjwarp backends"
+        TypeError, "tracked_body_names requires mujoco, mjwarp or enjade"
     ):
         create_backend("fake", num_envs=1, num_actuators=1, tracked_body_names=("root",))
 

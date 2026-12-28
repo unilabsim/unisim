@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import multiprocessing
 import os
 import re
@@ -9,7 +10,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, overload
@@ -218,9 +219,7 @@ _COMPOSITE_BASE_RULE = (
 _IDENTITY_QUAT = (1.0, 0.0, 0.0, 0.0)
 
 
-def composite_floating_base_joints(
-    model: mujoco.MjModel, root_body: int
-) -> tuple[int, ...] | str:
+def composite_floating_base_joints(model: mujoco.MjModel, root_body: int) -> tuple[int, ...] | str:
     """Return the ordered composite-base joint ids below ``root_body``.
 
     A composite floating base is a single chain of exactly three slide joints
@@ -249,8 +248,7 @@ def composite_floating_base_joints(
         if len(joint_ids) < 3:
             if len(joints) != 1 or int(model.jnt_type[joints[0]]) != slide:
                 return (
-                    f"{_COMPOSITE_BASE_RULE}; chain body {name!r} must own exactly one "
-                    "slide joint"
+                    f"{_COMPOSITE_BASE_RULE}; chain body {name!r} must own exactly one slide joint"
                 )
             axis = tuple(float(value) for value in model.jnt_axis[joints[0]])
             if axis != _COMPOSITE_BASE_AXES[len(joint_ids)]:
@@ -271,10 +269,7 @@ def composite_floating_base_joints(
             index for index in range(1, int(model.nbody)) if int(model.body_parentid[index]) == body
         )
         if len(children) != 1:
-            return (
-                f"{_COMPOSITE_BASE_RULE}; chain body {name!r} must have exactly one "
-                "child body"
-            )
+            return f"{_COMPOSITE_BASE_RULE}; chain body {name!r} must have exactly one child body"
         body = children[0]
 
 
@@ -328,6 +323,12 @@ def load_entity_source(
                     "hfield", hfield.file, filename.parent / hfield.file
                 )
             )
+    mount_digest = None
+    if entity.root_drive is not None:
+        # A changed drive or slide axis alters the compiled model even when
+        # every source file and the mount pose remain byte-identical.
+        mount = (entity.root_axis, entity.root_range, asdict(entity.root_drive))
+        mount_digest = sha256(json.dumps(mount, sort_keys=True).encode()).hexdigest()
     provenance = SceneSourceProvenance(
         entity.name,
         entity.asset_format,
@@ -340,6 +341,7 @@ def load_entity_source(
         initial_position=entity.initial_state.position,
         initial_quaternion=entity.initial_state.quaternion,
         mirror_of=entity.mirror_of,
+        mount_digest=mount_digest,
     )
     default_compiler = mujoco.MjSpec().compiler
     for field in (
@@ -393,6 +395,14 @@ def load_entity_source(
                 )
         if entity.root_mode == "fixed" and (free or list(root.joints) or root.mocap):
             raise ValueError(f"fixed entity {entity.name!r} requires a fixed root body")
+        if entity.root_mode == "prismatic" and (free or list(root.joints) or root.mocap):
+            # A tool on a rail: the compiler mounts the clean-rooted asset on a
+            # slide body it creates, so the rail is an ordinary joint the task
+            # drives by name. The asset root itself must stay joint-less.
+            raise ValueError(
+                f"prismatic entity {entity.name!r} requires a fixed root body; the "
+                "compiler adds the rail"
+            )
         if entity.root_mode == "kinematic" and other:
             raise NotImplementedError("kinematic articulation joints are not implemented")
     # Compile before changing root/actuation topology. This resolves source
@@ -447,6 +457,10 @@ def load_entity_source(
         root.pos = (0.0, 0.0, 0.0)
         for index, joint in enumerate(spec.joints[:3]):
             joint.ref += float(entity.initial_state.position[index])
+    elif entity.root_mode == "prismatic":
+        # The mount owns the initial pose. The attached root coincides with it.
+        root.pos = (0.0, 0.0, 0.0)
+        root.quat = _IDENTITY_QUAT
     else:
         root.pos = entity.initial_state.position
         root.quat = entity.initial_state.quaternion
@@ -466,6 +480,52 @@ def load_entity_source(
     spec.compiler.meshdir = ""
     spec.compiler.texturedir = ""
     return spec, original_model, provenance
+
+
+def attach_prismatic_entity(
+    parent: mujoco.MjSpec, spec: mujoco.MjSpec, entity: SceneEntitySpec, prefix: str
+) -> None:
+    """Mount an articulation on a fixed frame with the slide on its physical root.
+
+    Use the root's actual mass/inertia instead of inserting an extra moving
+    link. Worker imports and scene composition share this topology.
+    """
+    drive = entity.root_drive
+    assert drive is not None and entity.root_axis is not None and entity.root_range is not None
+    name = prefix + drive.name
+    mount = parent.worldbody.add_body(
+        name=name + "_mount",
+        pos=list(entity.initial_state.position),
+        quat=list(entity.initial_state.quaternion),
+    )
+    if drive.mount_mass is not None:
+        assert drive.mount_inertia is not None
+        mount.mass = drive.mount_mass
+        mount.inertia = drive.mount_inertia
+        mount.explicitinertial = True
+    spec.worldbody.bodies[0].add_joint(
+        name=drive.name,
+        type=mujoco.mjtJoint.mjJNT_SLIDE,
+        axis=list(entity.root_axis),
+        range=list(entity.root_range),
+        limited=True,
+        damping=0.0,
+        armature=0.0,
+    )
+    parent.add_actuator(
+        name=name,
+        target=name,
+        trntype=mujoco.mjtTrn.mjTRN_JOINT,
+        gaintype=mujoco.mjtGain.mjGAIN_FIXED,
+        gainprm=[drive.kp] + [0.0] * 9,
+        biastype=mujoco.mjtBias.mjBIAS_AFFINE,
+        biasprm=[0.0, -drive.kp, -drive.kv] + [0.0] * 7,
+        ctrlrange=list(entity.root_range),
+        forcerange=[-drive.force_limit, drive.force_limit],
+        ctrllimited=True,
+        forcelimited=True,
+    )
+    parent.attach(spec, prefix=prefix, frame=mount.add_frame())
 
 
 def compile_scene_layout(
@@ -701,6 +761,7 @@ def validate_uniform_entity_variant_layout_summaries(
 
 _CONTENT_TYPE_ATTRIBUTE = re.compile(r' content_type="[^"]*"')
 
+
 def _serialize_spec_xml(spec: mujoco.MjSpec) -> str:
     """Serialize a spec without the cache-state-dependent content_type hint.
 
@@ -718,9 +779,7 @@ def _serialize_spec_xml(spec: mujoco.MjSpec) -> str:
     re-inserted.
     """
     xml = _CONTENT_TYPE_ATTRIBUTE.sub("", spec.to_xml())
-    authored = {
-        mesh.name: int(mesh.maxhullvert) for mesh in spec.meshes if mesh.maxhullvert >= 4
-    }
+    authored = {mesh.name: int(mesh.maxhullvert) for mesh in spec.meshes if mesh.maxhullvert >= 4}
     if not authored:
         return xml
     root = ET.fromstring(xml)
@@ -952,11 +1011,7 @@ def _load_sensor_fragments(scene: SceneCfg) -> tuple[_SensorFragment, ...]:
                             f"portable sensor fragment {path} contact sensor {name!r} "
                             "body pairs require data='found force pos' num='1'"
                         )
-                    if (
-                        body1.count("/") != 1
-                        or body2.count("/") != 1
-                        or body1 == body2
-                    ):
+                    if body1.count("/") != 1 or body2.count("/") != 1 or body1 == body2:
                         raise ValueError(
                             f"portable sensor fragment {path} contact sensor {name!r} "
                             "requires distinct bodies in entity/local-name form"
@@ -1106,6 +1161,9 @@ def _merge_keys(
             # Free-joint roots keep the qpos0/zero-qvel columns seeded from
             # each EntityInitialState pose above.
             for joint in (*entity_layout.joints, *entity_layout.root_joints):
+                if entity_layout.root_mode == "prismatic" and joint == entity_layout.joints[0]:
+                    # The compiler-added slide has no source keyframe column.
+                    continue
                 source_id = mujoco.mj_name2id(source, mujoco.mjtObj.mjOBJ_JOINT, joint.name)
                 if source_id < 0:
                     raise ValueError(f"keyframe source lost joint {entity_name}/{joint.name}")
@@ -1121,14 +1179,18 @@ def _merge_keys(
             for local_name, target_id in zip(
                 entity_layout.actuator_names, entity_layout.actuator_indices, strict=True
             ):
+                if (
+                    entity_layout.root_mode == "prismatic"
+                    and local_name == entity_layout.joints[0].name
+                ):
+                    continue
                 source_id = mujoco.mj_name2id(source, mujoco.mjtObj.mjOBJ_ACTUATOR, local_name)
                 if source_id < 0:
                     raise ValueError(f"keyframe source lost actuator {entity_name}/{local_name}")
                 ctrl[target_id] = source.key_ctrl[key_id, source_id]
                 source_joint_id = int(source.actuator_trnid[source_id, 0])
                 if (
-                    int(source.actuator_biastype[source_id])
-                    == int(mujoco.mjtBias.mjBIAS_AFFINE)
+                    int(source.actuator_biastype[source_id]) == int(mujoco.mjtBias.mjBIAS_AFFINE)
                     and source.actuator_biasprm[source_id, 1] != 0
                     and source.actuator_gainprm[source_id, 0] != 0
                     and int(source.jnt_type[source_joint_id])
@@ -1257,7 +1319,10 @@ def _compose_variant_realization(job: _VariantComposeJob) -> _VariantComposeResu
         for name, value in entity_options.items():
             setattr(assembled.option, name, value.item() if value.ndim == 0 else value)
         assembled.option.timestep = job.sim_dt
-        assembled.attach(spec, prefix=entity.name + "/", frame=assembled.worldbody.add_frame())
+        if entity.root_mode == "prismatic":
+            attach_prismatic_entity(assembled, spec, entity, entity.name + "/")
+        else:
+            assembled.attach(spec, prefix=entity.name + "/", frame=assembled.worldbody.add_frame())
         if job.uniform and is_variant_target:
             _unscope_uniform_variant_meshes(assembled, entity.name)
     _add_contact_excludes(assembled, job.contact_excludes)

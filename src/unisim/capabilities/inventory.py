@@ -113,6 +113,7 @@ _PERCEPTION_FEATURES = (
 #: ``SimBackend.get_perception_capabilities()`` is authoritative for a
 #: constructed backend and this table only says what the adapter implements.
 _PERCEPTION_SERVED: dict[str, tuple[str, ...]] = {
+    "enjade": ("body_pose", "body_pose.transfer"),
     "mujoco": _PERCEPTION_FEATURES,
     "mjwarp": _PERCEPTION_FEATURES,
     "motrix": (
@@ -204,6 +205,18 @@ _TENSOR_PLATFORM_BOUNDARIES: dict[str, _TensorPlatformBoundary] = {
         TensorDataPlane.HOST_BRIDGE,
         ("cpu", "cuda"),
     ),
+    "libuipc": _TensorPlatformBoundary(
+        TensorExecution.HOST_BRIDGE,
+        TensorProcessTopology.IN_PROCESS,
+        TensorDataPlane.HOST_BRIDGE,
+        ("cuda",),
+    ),
+    "enjade": _TensorPlatformBoundary(
+        TensorExecution.DEVICE_RESIDENT,
+        TensorProcessTopology.IN_PROCESS,
+        TensorDataPlane.DIRECT,
+        ("cuda",),
+    ),
     "mjwarp": _TensorPlatformBoundary(
         TensorExecution.DEVICE_RESIDENT,
         TensorProcessTopology.IN_PROCESS,
@@ -250,6 +263,8 @@ _TENSOR_WORKER_REQUIREMENTS = {
     "drake": "In-process; no external Python worker",
     "mjwarp": "In-process; no external Python worker",
     "newton": "In-process; no external Python worker",
+    "libuipc": "In-process CUDA pyuipc; no external Python worker",
+    "enjade": "In-process; no external Python worker",
     "superdex": "In-process; no external Python worker",
     "genesis": "In-process; no external Python worker",
     "isaacgym": "Dedicated external Python 3.8 worker; host Python paths are not inherited",
@@ -264,6 +279,16 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
     parity. Unknown profiles have unknown declarations. Evidence is source-only;
     installed distribution metadata is not proof of native runtime availability.
     """
+    return _adapter_capabilities(name, profile)
+
+
+def _adapter_capabilities(
+    name: str,
+    profile: str,
+    *,
+    lifecycle: TensorLifecycleCapabilities | None = None,
+    has_meshes: bool | None = None,
+) -> CapabilityReport:
     adapter_spec(name)
     try:
         installed_version = version("unisim-core")
@@ -273,14 +298,18 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
         adapter=name,
         profile=profile,
         unisim_version=installed_version,
-        adapter_version=SOURCE_REVISION,
+        adapter_version="enjade-articulation-v3" if name == "enjade" else SOURCE_REVISION,
     )
     source_path = f"src/unisim/backend/{name}/backend.py"
     if name in {"isaacgym", "isaacsim"}:
         source_path = f"src/unisim/backend/{name}/worker.py"
     evidence = CapabilityEvidence(
         kind="source",
-        source=f"https://github.com/unilabsim/unisim/blob/{SOURCE_REVISION}/{source_path}",
+        source=(
+            source_path
+            if name == "enjade"
+            else f"https://github.com/unilabsim/unisim/blob/{SOURCE_REVISION}/{source_path}"
+        ),
         scope=scope,
     )
     values: dict[str, tuple[SupportLevel, str, tuple[CapabilityCondition, ...]]] = {}
@@ -299,7 +328,13 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
         SupportLevel.UNSUPPORTED,
     )
     tensor_features = tuple(feature for feature in FEATURES if feature.startswith("tensor."))
-    known_profile = profile == "default"
+    with_meshes = has_meshes if has_meshes is not None else profile == "coupled"
+    coupled = (
+        with_meshes
+        and name in {"enjade", "newton", "libuipc", "isaacsim"}
+        and (lifecycle is None or lifecycle.execution is not TensorExecution.UNSUPPORTED)
+    )
+    known_profile = profile == "default" or (profile == "coupled" and coupled)
     if known_profile:
         served = _PERCEPTION_SERVED.get(name, ())
         for feature in _PERCEPTION_FEATURES:
@@ -1027,7 +1062,141 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
                 unsupported,
                 "Public SimBackend tensor lifecycle is not declared; fail closed.",
             )
-    if known_profile:
+    if known_profile and name == "enjade":
+        for feature in FEATURES:
+            if feature not in values or feature in tensor_features:
+                declare(feature, unsupported, "Outside the EnJade articulation profile")
+        for feature in (
+            "entity.single_articulation",
+            "joint.hinge",
+            "joint.slide",
+            "collision.rigid",
+        ):
+            declare(feature, exact, "Single scalar-joint articulation")
+        declare("asset.urdf", exact, "Single URDF without mimic or transmission")
+        declare("asset.mjcf", exact, "Fixed or rail-mounted scalar MJCF articulation subset")
+        declare(
+            "entity.multiple",
+            exact,
+            "One mounted articulation with optional fixed MJCF scenery",
+            (
+                CapabilityCondition("entity.asset_format", "mjcf"),
+                CapabilityCondition("entity.variant", "none"),
+                CapabilityCondition("entity.topology", "mounted_articulation"),
+            ),
+        )
+        declare(
+            "collision.self",
+            exact,
+            "Native articulation self-collision enabled for the requested robot",
+            (
+                CapabilityCondition("entity.self_collision", "true"),
+                CapabilityCondition("scene.profile", "mapped_entities"),
+            ),
+        )
+        for feature, fixed in (("root.fixed", "true"), ("root.free", "false")):
+            declare(
+                feature,
+                exact,
+                "Fixed MJCF or URDF root; floating roots require URDF",
+                (CapabilityCondition("enjade_fixed_base", fixed),),
+            )
+        declare(
+            "actuator.motor",
+            exact,
+            "Explicit effort mode, no effort saturation",
+            (CapabilityCondition("actuator_mapping", "effort"),),
+        )
+        declare(
+            "actuator.position",
+            exact,
+            "Explicit position mode with scalar PD gains",
+            (CapabilityCondition("actuator_mapping", "position"),),
+        )
+        declare("tensor.execution", exact, "DEVICE_RESIDENT, in-process direct storage")
+        declare("tensor.state_views", exact, "Stable CUDA joint and control views")
+        declare("tensor.state_fields", exact, "qpos, qvel, ctrl")
+        declare("tensor.stepping", exact, "Captured EnJade device run")
+        declare("tensor.process_topology", exact, "in_process")
+        declare("tensor.data_plane", exact, "direct")
+        declare("tensor.stream_event_ownership", exact, "Synchronous Torch and EnJade boundary")
+        declare("tensor.torch_devices", exact, "CUDA")
+        for feature in (
+            "reset.state",
+            "tensor.selected_reset",
+            "tensor.selected_reset_publication",
+            "tensor.reset_randomization",
+            "tensor.device_reset_randomization",
+        ):
+            declare(feature, exact, "Hybrid CUDA joint buffers with in-place articulated resets")
+        declare("tensor.sensor_views", exact, "Link pose and twist, MJCF site framepos")
+        declare(
+            "tensor.tracked_body_views", exact, "World link origins including merged fixed links"
+        )
+        declare(
+            "contact.query", exact, "World wrenches per rigid cluster for mesh and plane contacts"
+        )
+    elif known_profile and name == "libuipc":
+        for feature in FEATURES:
+            if feature not in values or feature in tensor_features:
+                declare(feature, unsupported, "Outside the fixed-base libuipc ABD/FEM profile")
+        for feature in (
+            "asset.mjcf",
+            "entity.single_articulation",
+            "root.fixed",
+            "joint.hinge",
+            "joint.slide",
+            "actuator.position",
+            "collision.rigid",
+            "reset.state",
+        ):
+            declare(feature, exact, "Validated fixed-base scalar MJCF ABD articulation subset")
+        declare(
+            "entity.multiple",
+            exact,
+            "Fixed-base MJCF entities in replicated native subscenes",
+            (
+                CapabilityCondition("entity.asset_format", "mjcf"),
+                CapabilityCondition("entity.variant", "none"),
+                CapabilityCondition("entity.kinematic", "none"),
+            ),
+        )
+        declare(
+            "tensor.execution",
+            exact,
+            "HOST_BRIDGE: CUDA solver with explicit host effort and reset ingress",
+        )
+        declare("tensor.process_topology", exact, "in_process")
+        declare("tensor.data_plane", exact, "host_bridge")
+        declare("tensor.torch_devices", exact, "CUDA")
+        declare(
+            "tensor.stream_event_ownership",
+            exact,
+            "Synchronous native D2D state and measured host ingress",
+        )
+        for feature in (
+            "tensor.state_views",
+            "tensor.state_fields",
+            "tensor.sensor_views",
+            "tensor.stepping",
+            "tensor.selected_reset",
+            "tensor.selected_reset_publication",
+            "tensor.reset_randomization",
+            "tensor.device_reset_randomization",
+            "tensor.packed_reset",
+            "tensor.packed_host_bridge",
+        ):
+            declare(
+                feature,
+                exact,
+                "Stable CUDA state carriers and host-mediated selected native commits",
+            )
+        declare(
+            "state.final_refresh",
+            exact,
+            "Public joint and nodal state republished after native step",
+        )
+    elif known_profile:
         declare("asset.mjcf", exact, "MJCF entry point exists; importer-specific subsets apply.")
         declare("entity.single_articulation", exact, "One primary articulation is supported.")
         declare(
@@ -1633,8 +1802,118 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
                     "pairs; geom-pair force queries fail closed.",
                     (CapabilityCondition("contact.kind", "body_net_force"),),
                 )
+    if with_meshes:
+        volume = coupled
+        surface = coupled
+        packed = coupled and (lifecycle is None or lifecycle.packed_scene_reset)
+        writable = coupled and name != "enjade"
+        alias = coupled and name == "newton"
+        force = coupled and name in {"newton", "libuipc"}
+        ingress = name == "libuipc" and (
+            lifecycle is None or lifecycle.execution is TensorExecution.HOST_BRIDGE
+        )
+        volume_feedback = coupled and name in {"newton", "libuipc", "isaacsim"}
+        surface_feedback = coupled and name == "newton"
+        for feature, support, reason in (
+            (
+                "deformable.articulation",
+                exact if coupled else unsupported,
+                "Native rigid/deformable contact" if coupled else "No coupled articulation adapter",
+            ),
+            (
+                "deformable.articulation.volume_feedback",
+                exact if volume_feedback else SupportLevel.UNKNOWN if volume else unsupported,
+                "Volume contact feedback verified on articulated body"
+                if volume_feedback
+                else "No portable volume feedback acceptance for this profile",
+            ),
+            (
+                "deformable.articulation.surface_feedback",
+                exact if surface_feedback else SupportLevel.UNKNOWN if coupled else unsupported,
+                "Shell contact feedback on articulated body"
+                if surface_feedback
+                else "PhysX beta surface contact had no reciprocal plate impulse"
+                if name == "isaacsim"
+                else "No portable surface feedback acceptance"
+                if coupled
+                else "No coupled solver",
+            ),
+            (
+                "deformable.scene",
+                exact if coupled else unsupported,
+                "Portable SceneCfg meshes" if coupled else "Portable coupled meshes unavailable",
+            ),
+            (
+                "deformable.volume",
+                exact if volume else unsupported,
+                "Tetrahedral simulation mesh"
+                if volume
+                else "No native density-based tetrahedral mesh construction",
+            ),
+            (
+                "deformable.surface",
+                exact if surface else unsupported,
+                "Triangle shell simulation mesh"
+                if surface
+                else "No supported coupled shell solver",
+            ),
+            (
+                "deformable.state.tensor",
+                exact if coupled else unsupported,
+                "Stable live device-resident nodal views" if coupled else "No coupled device state",
+            ),
+            (
+                "deformable.state.alias",
+                exact if alias else unsupported,
+                "Alias of native solver state"
+                if alias
+                else "No guaranteed native solver-state alias",
+            ),
+            (
+                "deformable.state.write_tensor",
+                exact if writable else unsupported,
+                "Selected Torch nodal-state commits through explicit host ingress"
+                if ingress
+                else "Selected device nodal-state commits"
+                if writable
+                else "No selected device nodal writes",
+            ),
+            (
+                "deformable.force.tensor",
+                exact if force else unsupported,
+                "Persistent native nodal forces"
+                if force and not ingress
+                else "Tensor controls with explicit host effort ingress"
+                if ingress
+                else "No native device nodal force channel",
+            ),
+            (
+                "deformable.reset.independent",
+                exact if writable else unsupported,
+                "Selected mesh reset without changing rigid state"
+                if writable
+                else "No independent mesh reset",
+            ),
+            (
+                "deformable.reset.packed",
+                exact if packed else unsupported,
+                "Joint and nodal defaults in one packed transaction"
+                if packed
+                else "No packed nodal reset",
+            ),
+            (
+                "deformable.reset.selected",
+                exact if coupled else unsupported,
+                "Selected nodal reset in the rigid lifecycle"
+                if coupled
+                else "No coupled nodal reset",
+            ),
+        ):
+            declare(feature, support, reason)
+        if profile == "coupled" and name in {"enjade", "libuipc"}:
+            declare("variant.fixed", unsupported, "Coupled meshes require one source model")
     declarations = []
-    for feature in FEATURES:
+    for feature in dict.fromkeys((*FEATURES, *values)):
         entry = values.get(feature)
         if entry is None:
             reason = "No reviewed declaration for this feature/profile; fail closed."
@@ -1854,6 +2133,11 @@ def _tensor_platform_profile(name: str) -> TensorPlatformProfile:
                 "Supported: Linux ROCm with HIP Torch and exact gs.amdgpu (cuda); "
                 "no CPU or substitute-backend fallback"
             )
+    elif name == "libuipc":
+        cuda_runtime = "Required for the native CUDA solver and Torch state/control buffers"
+        linux_cuda = "Supported: Linux CUDA physics and explicit host-mediated effort/reset ingress"
+        macos_tensor_profile = "Unsupported; native CUDA runtime required"
+        rocm_tensor_profile = "Unsupported; native CUDA runtime required"
     else:
         cuda_runtime = "Required only when the learner requests CUDA state/control buffers"
         linux_cuda = "Supported: CPU-authoritative physics with optional CUDA Torch buffers"
