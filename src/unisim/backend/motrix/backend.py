@@ -4273,13 +4273,13 @@ class MotrixBackend(SimBackend):
                 for _ in range(nsteps):
                     self._stage_persistent_joint_f()
                     for runtime in (*self._portable_runtimes, *self._whole_model_runtimes):
-                        runtime.model.step(runtime.data)
+                        runtime.model.step(runtime.data, post_kinematics=True)
             else:
                 for runtime in (*self._portable_runtimes, *self._whole_model_runtimes):
                     if nsteps == 1:
-                        runtime.model.step(runtime.data)
+                        runtime.model.step(runtime.data, post_kinematics=True)
                     else:
-                        runtime.model.step_n(runtime.data, nsteps)
+                        runtime.model.step_n(runtime.data, nsteps, post_kinematics=True)
             self._advance_playback_time(nsteps)
             # Motrix external-force submissions are additive in SceneData and
             # consumed by the first native step. A public step therefore ends
@@ -4339,11 +4339,11 @@ class MotrixBackend(SimBackend):
         if self._persistent_joint_f.any():
             for _ in range(nsteps):
                 self._stage_persistent_joint_f()
-                self._model.step(self._data)
+                self._model.step(self._data, post_kinematics=True)
         elif nsteps == 1:
-            self._model.step(self._data)
+            self._model.step(self._data, post_kinematics=True)
         else:
-            self._model.step_n(self._data, nsteps)
+            self._model.step_n(self._data, nsteps, post_kinematics=True)
         self._advance_playback_time(nsteps)
         physics_ms = (time.perf_counter() - t0) * 1000.0
         if self._body_pair_contact_batches:
@@ -4384,7 +4384,7 @@ class MotrixBackend(SimBackend):
                 self._portable_step_runtimes(1)
             else:
                 self._stage_persistent_joint_f()
-                self._model.step(self._data)
+                self._model.step(self._data, post_kinematics=True)
                 self._advance_playback_time(1)
             physics_ms += (time.perf_counter() - t0) * 1000.0
 

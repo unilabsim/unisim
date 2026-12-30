@@ -15,6 +15,8 @@
 | IsaacGym | `unisim.IsaacGymBackend` | `uv sync --extra isaacgym`（空 extra）加专用 Python 3.8 worker | available |
 | IsaacSim | `unisim.IsaacSimBackend` | `uv sync --extra isaacsim`（空 extra）加专用 IsaacSim 或 IsaacLab worker | available |
 
+Motrix CPU 默认启用 `post_kinematics=True`，在积分后刷新连杆位姿、速度和运动学传感器。`jointpos`、`jointvel`、`gyro` 等读数的采样时刻可能后移一个子步，进而影响闭环控制。Motrix GPU 沿用引擎默认值 `post_kinematics=False`。
+
 Motrix GPU（`motrix_gpu`）支持单机器人整体 MJCF 和任务片段训练，提供 CUDA Torch 状态、命名传感器、连杆跟踪、选行与 packed reset，并支持固定宽度重置掩码的外部 Torch CUDA Graph。常规步进通过 CUDA event 对专用 Warp stream 排序。选行重置会刷新运动学，姿态相关传感器随之更新，加速度和接触值来自上一个已求解子步。几何体对的 `data="found"` 接触传感器返回标量标志。可按模型在重置时设置关节驱动增益、连杆质量和质心、重力、自由度阻尼、附加惯量、摩擦损耗、几何体摩擦、基础碰撞形状尺寸和阻抗接触参数（`geom_solref`、`geom_solimp`）。显式接触对沿用自己的参数。推力和刚体外力、力矩以世界坐标系表示，作用于连杆质心，可累加，覆盖下一个控制步的所有子步。重置会清除选中环境的待施加载荷。`step_tensor()["step_result"]` 按环境合并各子步的 StepError 位标志，下一步会覆盖这块设备内存，需保留时请先复制。设备校验会保留异常，直到调用 flush。暂不支持 portable entities、固定变体、生成地形或 host 控制回调。`motrix-gpu` extra 固定 `warp-lang==1.17.0`，因此不能与 `mjwarp` extra（`warp-lang>=1.20`）安装到同一环境。
 
 基础 wheel 不导入以上任何 SDK，并要求 Python `>=3.11,<3.14`。构造执行冷路径运行时发现，并在运行不可用时抛出适配器专属、可操作的错误。本矩阵是适配器与 API 支持声明，不是每台主机都具备每个厂商 SDK 或 GPU 能力的声明。
@@ -69,7 +71,7 @@ IsaacGym profile 同样在两种场景 profile 下声明 physics-state playback�
 
 MuJoCo 适配器的原生执行器是 [mjbatch](https://github.com/unilabsim/mjbatch_uni)，即 `kevinzakka/mjbatch` 的维护 fork；它为 Linux x86_64、aarch64、macOS 和 Windows（CPython 3.11 到 3.14）提供预构建 wheel，并精确固定 `mujoco==4.2.0`。原生执行器不支持 musllinux；adapter 的原生 Windows profile 尚未在 CI 验证，因此 Windows CI 作业只运行核心与导入边界子集。切换到当前执行器前后的数值结果不保证相同；漂移由已记录基线表征，而不是位级精确门禁。适配器支持构造时 `FixedVariantPlan` 目录及 `same_layout` 与 `uniform_public_layout` 保证。Same-layout 变体和可选命名 mesh-geom 槽位通过 `VariantPack` 合并到一个规范 mjbatch 执行器；异构公共拓扑快速失败。重置模型字段写入与逐世界编译器默认值使用 mjbatch `expand` 与 `set_const`。执行器只重算所选行的派生常量，耗时与行数成正比；适配器仅在 commit 写入了某个常量所依赖的字段（质量、质心、惯性、几何尺寸）时才请求重算，摩擦、求解器参数、阻尼和执行器增益的写入不触发重算。重置 commit 不执行 reset 自带的 `mj_forward`（其结果会被 commit 写入状态后的那一次 forward 覆盖），因此每个被重置的行只 forward 一次；部分 reset 的耗时与行数成正比，而与 batch 的大小无关。播放暴露逐环境独立编译的视觉 oracle。启用 body-state sensor 时，`tracked_body_names` 会在冷路径把生成的 tracking sensor 缩小到精确命名 body 集合（`None` 保留所有命名 body）；非法选择、缺少 body-state sensor 的请求、非 MuJoCo factory 用法以及读取被省略 body 都会快速失败。`chunk_size` 与 `adaptive_chunk_size` 是已弃用的 warn-and-ignore 参数；chunk 调度器已移除，mjbatch 的工作窃取线程池是调优机制。
 
-使用 `body_state_required=True`（或直接 `add_body_sensors=True`）时，MuJoCo 的 `state.final_refresh` 覆盖 body getter、单个具名 sensor、绑定的 `SensorView` 批次与 packed host-bridge packet：注入的 tracked-body 位姿和速度在已完成的公开 step 边界根据最终 qpos/qvel 懒刷新。其它 authored 位置/速度 sensor 仍表示最近完成的 substep，force/contact sensor 保持 substep 求解值。Motrix 没有等价的最终状态刷新，因此将 `state.final_refresh` 声明为 unsupported。
+使用 `body_state_required=True`（或直接 `add_body_sensors=True`）时，MuJoCo 的 `state.final_refresh` 覆盖 body getter、单个具名 sensor、绑定的 `SensorView` 批次与 packed host-bridge packet：注入的 tracked-body 位姿和速度在已完成的公开 step 边界根据最终 qpos/qvel 懒刷新。其它 authored 位置/速度 sensor 仍表示最近完成的 substep，force/contact sensor 保持 substep 求解值。Motrix 会更新连杆运动学，尚未声明范围更广的 `state.final_refresh` 能力。
 
 MuJoCo 与 MJWarp 另外提供显式可选的 `refresh_sensors(rows=None)` 边界，并声明 `state.sensor_refresh` 能力。该入口根据已提交 qpos/qvel 和当前原生 control/applied-force 通道执行完整 forward，重算位置、速度、加速度、contact 和 force sensor，不推进时间，也不改变 qpos/qvel/ctrl。`rows` 是一维且无重复的整数行选择；`None` 选择全批，空选择为 no-op。未选中行的每个公开 sensor 字段及 `qacc_warmstart` 逐字段保持完全不变；选中行接受本次 forward 求解写回的新 warmstart 和 tracked-body 状态。为下一 step 暂存的 wrench 会保留且不参与本次求解。MJWarp 复用其它显式 forward 边界所用的 eager 或后端自有 CUDA graph 路径。
 
