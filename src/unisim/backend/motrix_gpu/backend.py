@@ -7,10 +7,9 @@ views, physics steps on the GPU, and selected reset writes directly into the
 device state.  Portable scene fragments are composed through the public MSD
 world API before the GPU model is built.  Selected resets also publish link
 kinematics, tracked-body views and the kinematics-dependent sensors, and the
-device-resident packed reset transaction scatters per-world actuator
-``kp``/``kd``, link mass / center of mass, and geom friction final values in
-place.  It is intentionally narrow: portable entities, fixed variants, and
-terrain remain unsupported and fail closed.
+device-resident packed reset transaction scatters per-world actuator, link,
+joint, gravity and collision parameters in place. Portable entities, fixed
+variants and terrain remain unsupported.
 """
 
 from __future__ import annotations
@@ -28,13 +27,24 @@ import numpy as np
 from unisim.dr.interval import IntervalTermOp, require_op_body_ids
 from unisim.dr.types import (
     INTERVAL_TERM_BODY_ANGULAR_VELOCITY_DELTA,
+    INTERVAL_TERM_BODY_FORCE,
     INTERVAL_TERM_BODY_LINEAR_VELOCITY_DELTA,
+    INTERVAL_TERM_BODY_TORQUE,
+    INTERVAL_TERM_PUSH,
     RESET_TERM_BODY_IPOS,
     RESET_TERM_BODY_MASS,
+    RESET_TERM_DOF_ARMATURE,
+    RESET_TERM_DOF_DAMPING,
+    RESET_TERM_DOF_FRICTIONLOSS,
     RESET_TERM_GEOM_FRICTION,
+    RESET_TERM_GEOM_SIZE,
+    RESET_TERM_GEOM_SOLIMP,
+    RESET_TERM_GEOM_SOLREF,
+    RESET_TERM_GRAVITY,
     RESET_TERM_KD,
     RESET_TERM_KP,
     DomainRandomizationCapabilities,
+    TensorIntervalPayload,
     TensorResetRandomizationPayload,
     _validate_reset_term,
     validate_tensor_reset_payload,
@@ -73,6 +83,7 @@ from ..graph_capture import (
     warp_stream_from_torch,
 )
 from ..motrix.playback import run_motrix_playback
+from ..motrix.reset_writes import contact_columns, valid_contact_rows
 from .dependencies import load_motrix_gpu_dependencies
 from .playback import MotrixGpuPlaybackRenderer
 
@@ -91,8 +102,12 @@ def _suspend_gc() -> Iterator[None]:
     finally:
         if was_enabled:
             gc.enable()
+
+
 # Link and collider term support depends on the materialized scene.
 _BASE_SUPPORTED_RESET_TERMS = frozenset({RESET_TERM_KP, RESET_TERM_KD})
+_DOF_TERMS = (RESET_TERM_DOF_ARMATURE, RESET_TERM_DOF_DAMPING, RESET_TERM_DOF_FRICTIONLOSS)
+_CONTACT_TERMS = (RESET_TERM_GEOM_SOLREF, RESET_TERM_GEOM_SOLIMP)
 _RBI_STRIDE = 13  # mass + h (vec3) + inertia (mat33), matching the engine layout.
 _SPATIAL_INERTIA_STRIDE = 36  # 6x6 row-major float matrix.
 # Mirror the CPU adapter's reviewed solver budget.
@@ -286,6 +301,8 @@ class MotrixGpuBackend(SimBackend):
         max_convexhull_pairs: int | None,
         options: dict[str, int],
     ) -> None:
+        import torch
+
         self._scene_world: Any = None
         if scene.fragment_files:
             from ..motrix.scene import materialize_scene_with_full_sensor_inventory
@@ -394,7 +411,6 @@ class MotrixGpuBackend(SimBackend):
             "state", device=self._device, message="motrix_gpu reset state must be finite"
         )
         self._link_inertia_indices: tuple[Any, ...] | None = None
-        self._geom_friction_indices: tuple[Any, Any] | None = None
         self._eye3: Any = None
         self._sensor_inventory_verified = False
         self._tracked_body_column_cache: dict[tuple[str, ...], Any] = {}
@@ -407,6 +423,12 @@ class MotrixGpuBackend(SimBackend):
         ) = self._read_root_quaternion_slices()
         self._capture_import_report()
         self._initialize_override_support()
+        self._initialize_reset_tables()
+        self._link_wrenches: Any = self._deps.warp.to_torch(self._data.link_wrenches)
+        self._step_result: Any = self._deps.warp.to_torch(self._data.step_result)
+        self._step_errors: Any = torch.zeros_like(self._step_result)
+        for name in ("step", "wrench"):
+            self._reset_verdicts.ensure(name, device=self._device, message=name)
         qpos_device = self._field_view("qpos").device
         for term in sorted(self._supported_reset_terms):
             self._reset_verdicts.ensure(
@@ -415,8 +437,6 @@ class MotrixGpuBackend(SimBackend):
                 message=f"motrix_gpu device reset term {term!r} must be finite",
             )
         if RESET_TERM_BODY_IPOS in self._supported_reset_terms:
-            import torch
-
             self._prepare_link_inertia_indices(qpos_device, torch)
         self._publish_public_qpos()
         self._refresh_tracked_sensors()
@@ -502,21 +522,13 @@ class MotrixGpuBackend(SimBackend):
 
     def get_dr_capabilities(self) -> DomainRandomizationCapabilities:
         """Advertise the reset families and interval kicks this engine can realize."""
-        interval_terms: frozenset[str] = frozenset()
-        if self._root_body_id is not None and self._root_qvel_start is not None:
-            interval_terms = frozenset(
-                {
-                    INTERVAL_TERM_BODY_LINEAR_VELOCITY_DELTA,
-                    INTERVAL_TERM_BODY_ANGULAR_VELOCITY_DELTA,
-                }
-            )
         return DomainRandomizationCapabilities(
             # unisim >= 2.8 declares term support independent of payload device;
             # this adapter realizes every declared term with device-resident
             # payload tensors (host payloads, if unilab hands them over, are
             # converted at the payload boundary in _resolve_reset_randomization).
             supported_reset_terms=frozenset(self._supported_reset_terms),
-            supported_interval_terms=interval_terms,
+            supported_interval_terms=frozenset(self._interval_term_handlers()),
         )
 
     def get_reset_term_default(self, term: str) -> np.ndarray:
@@ -542,11 +554,9 @@ class MotrixGpuBackend(SimBackend):
         elif term == RESET_TERM_BODY_IPOS:
             values = self._override_views["apparent_link_com"].detach().cpu().numpy()
         elif term == RESET_TERM_GEOM_FRICTION:
-            friction = self._override_views["collider_friction"].detach().cpu().numpy()
-            values = np.zeros((self._num_envs, self._num_geoms, 3), dtype=np.float32)
-            for geom, colliders in enumerate(self._geom_collider_indices):
-                if colliders:
-                    values[:, geom, :] = friction[:, colliders[0], :]
+            values = self._override_views["geom_friction"].detach().cpu().numpy()
+        elif term in self._reset_tables:
+            values = self._reset_tables[term].detach().cpu().numpy()
         else:
             raise NotImplementedError(f"MotrixGpuBackend does not expose reset term {term!r}")
         if np.array_equal(values, np.broadcast_to(values[0], values.shape)):
@@ -562,10 +572,15 @@ class MotrixGpuBackend(SimBackend):
         tendon- and body-targeted actuators have no column (sentinel ``-1``).
         """
         slots = np.full((self._nu,), -1, dtype=np.intp)
-        for index, actuator in enumerate(self._model.actuators):
-            slot = getattr(actuator, "_joint_slot", None)
-            if slot is not None:
-                slots[index] = int(slot)
+        # MotrixSim 1.1 maps each control to a list of override columns.
+        # A single public gain cannot represent independent gains on multiple slots.
+        for index, columns in self._model.low.actuator_model.joint_slots_by_ctrl_index.items():
+            if len(columns) > 1:
+                raise NotImplementedError(
+                    f"motrix_gpu actuator {index} has multiple joint gain slots"
+                )
+            if columns:
+                slots[index] = columns[0]
         return slots
 
     def _initialize_gain_views(self) -> None:
@@ -606,14 +621,15 @@ class MotrixGpuBackend(SimBackend):
             and mass_buffer is not None
             and com_buffer is not None
             and rbi_buffer is not None
-            and spatial_buffer is not None
+            and (spatial_buffer is not None or not overrides.needs_link_spatial_inertia)
             and callable(getattr(self._links[0], "set_mass_override", None))
             and callable(getattr(self._links[0], "set_center_of_mass_override", None))
         )
-        friction_buffer = getattr(overrides, "collider_friction", None)
+        friction_buffer = overrides.geom_contact.friction
         supports_geom_friction = bool(
             self._num_geoms
             and friction_buffer is not None
+            and tuple(friction_buffer.shape) == (self._num_envs, self._num_geoms, 3)
             and callable(getattr(self._geoms[0], "set_friction_override", None))
         )
         if supports_link_inertia:
@@ -621,14 +637,10 @@ class MotrixGpuBackend(SimBackend):
         if supports_geom_friction:
             self._supported_reset_terms.add(RESET_TERM_GEOM_FRICTION)
 
-        self._geom_collider_indices = tuple(
-            tuple(int(index) for index in geom._collider_indices()) for geom in self._geoms
-        )
-
         for name, buffer in (
             ("apparent_link_mass", mass_buffer),
             ("apparent_link_com", com_buffer),
-            ("collider_friction", friction_buffer),
+            ("geom_friction", friction_buffer),
         ):
             if buffer is not None:
                 self._override_views[name] = self._deps.warp.to_torch(buffer)
@@ -661,6 +673,51 @@ class MotrixGpuBackend(SimBackend):
                 self._root_qpos_start = self._joint_qpos_offset - 7
                 self._root_qvel_start = self._joint_qvel_offset - 6
                 self._root_body_id = self._link_names.index(root_name)
+
+    def _initialize_reset_tables(self) -> None:
+        """Bind the SDK's public, persistent world-major arrays once before graph capture."""
+        import motrixsim as mtx
+        import torch
+
+        self._reset_tables: dict[str, Any] = {}
+        terms = [RESET_TERM_GRAVITY]
+        if self._nv:
+            terms.extend(_DOF_TERMS)
+        geoms = tuple(self._model.core_model.geoms)
+        if len(geoms) != self._num_geoms:
+            raise ValueError("Motrix GPU and core geom counts differ")
+        widths = [
+            1
+            if isinstance(geom, mtx.GeomSphere)
+            else 2
+            if isinstance(geom, (mtx.GeomCapsule, mtx.GeomCylinder))
+            else 3
+            if isinstance(geom, mtx.GeomCuboid)
+            else 0
+            for geom in geoms
+        ]
+        if any(widths):
+            terms.append(RESET_TERM_GEOM_SIZE)
+            counts = torch.tensor(widths, device=self._device)
+            self._size_axes = torch.arange(3, device=self._device) < counts[:, None]
+        contacts = contact_columns(geoms)
+        if contacts:
+            terms.extend(_CONTACT_TERMS)
+            self._contact_columns = torch.zeros(
+                self._num_geoms, device=self._device, dtype=torch.bool
+            )
+            self._contact_columns[list(contacts)] = True
+        for term in terms:
+            array = getattr(self._data, f"{term}_overrides")
+            self._reset_tables[term] = self._deps.warp.to_torch(array)
+        self._supported_reset_terms.update(self._reset_tables)
+        if RESET_TERM_GEOM_SIZE in self._reset_tables:
+            self._size_reference = self._reset_tables[RESET_TERM_GEOM_SIZE][0].clone()
+        self._contact_reference = {
+            term: self._reset_tables[term][0].clone()
+            for term in _CONTACT_TERMS
+            if term in self._reset_tables
+        }
 
     def _low_overrides(self) -> Any:
         """Return override buffers across legacy and domain-owned LowData APIs."""
@@ -1723,12 +1780,14 @@ class MotrixGpuBackend(SimBackend):
 
         t0 = time.perf_counter()
         with self._warp_execution() as stream:
-            if self._external_capture is None:
-                for _ in range(nsteps):
-                    self._model.step(self._data, stream=stream)
-            else:
-                for _ in range(nsteps):
-                    self._model.step_no_capture(self._data)
+            self._advance_physics(nsteps, stream)
+            # SDK loads persist. UniSim consumes them once per control step.
+            self._link_wrenches.zero_()
+            self._reset_verdicts.record(
+                "step",
+                self._step_errors.eq(0).all(),
+                "motrix_gpu step failed (see step_result and motrixsim.gpu.StepError)",
+            )
             self._refresh_contact_sensors()
         # The engine advanced ``dof_pos``; republish the public root-quaternion
         # mirror so the state views stay authoritative after the step.
@@ -1738,12 +1797,29 @@ class MotrixGpuBackend(SimBackend):
         self._time.add_(nsteps * self._sim_dt)
         physics_ms = (time.perf_counter() - t0) * 1000.0
         return {
+            # Borrowed per-world bitmask, overwritten by the next control step.
+            "step_result": self._step_errors,
             "timing": {
                 "control_upload_ms": control_upload_ms,
                 "physics_ms": physics_ms,
                 "host_cache_refresh_ms": 0.0,
-            }
+            },
         }
+
+    def _advance_physics(self, nsteps: int, stream: Any) -> None:
+        """Preserve StepError bits across SDK calls, each of which clears step_result."""
+        if self._external_capture is None:
+            self._model.step_n(self._data, nsteps, stream=stream)
+            self._step_errors.copy_(self._step_result)
+            return
+
+        # Torch owns capture, so no nested SDK CUDA graph may be launched.
+        for substep in range(nsteps):
+            self._model.step_no_capture(self._data)
+            if substep:
+                self._step_errors.bitwise_or_(self._step_result)
+            else:
+                self._step_errors.copy_(self._step_result)
 
     @contextmanager
     def _warp_execution(self) -> Iterator[Any]:
@@ -1796,6 +1872,7 @@ class MotrixGpuBackend(SimBackend):
             pos_view[rows] = self._engine_qpos_from_public(qpos_tensor)
             vel_view[rows] = qvel_tensor
             self._time.index_fill_(0, rows, 0)
+            self._link_wrenches.index_fill_(0, rows, 0.0)
             if self._contact_results is not None:
                 self._contact_results.index_fill_(0, rows, 0.0)
         mask_ms = (time.perf_counter() - started) * 1000.0
@@ -1882,6 +1959,7 @@ class MotrixGpuBackend(SimBackend):
             torch.where(mask_col, engine_qpos, pos_view, out=pos_view)
             torch.where(mask_col, qvel_tensor, vel_view, out=vel_view)
             self._time.masked_fill_(mask, 0)
+            self._link_wrenches.masked_fill_(mask[:, None, None], 0.0)
             if self._contact_results is not None:
                 self._contact_results.masked_fill_(mask_col, 0.0)
         elif rows is not None and rows.numel():
@@ -1891,6 +1969,7 @@ class MotrixGpuBackend(SimBackend):
             pos_view[rows] = self._engine_qpos_from_public(qpos_tensor.index_select(0, rows))
             vel_view[rows] = qvel_tensor.index_select(0, rows)
             self._time.index_fill_(0, rows, 0)
+            self._link_wrenches.index_fill_(0, rows, 0.0)
             if self._contact_results is not None:
                 self._contact_results.index_fill_(0, rows, 0.0)
         mask_ms = (time.perf_counter() - started) * 1000.0
@@ -1944,7 +2023,22 @@ class MotrixGpuBackend(SimBackend):
             return (num_rows, self._num_links, 3)
         if term == RESET_TERM_GEOM_FRICTION:
             return (num_rows, self._num_geoms, 3)
+        if term in self._reset_tables:
+            return (num_rows, *self._reset_tables[term].shape[1:])
         raise KeyError(f"unknown motrix_gpu reset term {term!r}")
+
+    def _valid_override_rows(self, term: str, value: Any, torch: Any) -> Any:
+        """Validate each world independently, without reading a device scalar."""
+        valid = torch.isfinite(value)
+        if term in _DOF_TERMS:
+            valid &= value >= 0
+        elif term == RESET_TERM_GEOM_SIZE:
+            valid &= torch.where(self._size_axes, value > 0, value == self._size_reference)
+        elif term in _CONTACT_TERMS:
+            supported = valid_contact_rows(term, value)
+            unchanged = (value == self._contact_reference[term]).all(dim=-1)
+            valid &= (unchanged | (self._contact_columns & supported)).unsqueeze(-1)
+        return valid.flatten(1).all(dim=1)
 
     def _resolve_reset_randomization(
         self, randomization: TensorResetRandomizationPayload | None, num_rows: int, torch: Any
@@ -1968,8 +2062,8 @@ class MotrixGpuBackend(SimBackend):
                     f"motrix_gpu reset term {term!r} requires float32 and shape {expected}, "
                     f"got {value.dtype} and {tuple(value.shape)}"
                 )
-            valid = torch.isfinite(value).all()
-            message = f"motrix_gpu reset term {term!r} must be finite"
+            valid = self._valid_override_rows(term, value, torch).all()
+            message = f"motrix_gpu reset term {term!r} must be finite and in the supported domain"
             if term in self._gain_views and self._non_joint_columns.numel():
                 valid = valid & (value.index_select(1, self._non_joint_columns) == 0).all()
                 message += " with zero values for non-joint actuators"
@@ -1995,6 +2089,16 @@ class MotrixGpuBackend(SimBackend):
             else:
                 buffer[rows[:, None], self._gain_slots[None, :]] = values
 
+        for term, table in self._reset_tables.items():
+            value = getattr(payload, term)
+            if value is None:
+                continue
+            if rows.dtype == torch.bool:
+                selected = rows & self._valid_override_rows(term, value, torch)
+                mask = selected.view(-1, *([1] * (table.ndim - 1)))
+                table.copy_(torch.where(mask, value, table))
+            else:
+                table.index_copy_(0, rows, value)
         if payload.geom_friction is not None:
             self._apply_geom_friction_override(rows, payload.geom_friction, torch)
         if payload.body_mass is not None or payload.body_ipos is not None:
@@ -2003,59 +2107,15 @@ class MotrixGpuBackend(SimBackend):
     def tensor_validation_verdicts(self) -> DeviceVerdicts | None:
         return self._reset_verdicts if len(self._reset_verdicts) else None
 
-    def _prepare_geom_friction_indices(self, device: Any, torch: Any) -> tuple[Any, Any] | None:
-        """Cache flattened ``(collider_ids, geom_columns)`` once on ``device``."""
-        if self._geom_friction_indices is not None:
-            return self._geom_friction_indices
-        collider_ids: list[int] = []
-        geom_columns: list[int] = []
-        for geom_index, indices in enumerate(self._geom_collider_indices):
-            for collider_index in indices:
-                collider_ids.append(collider_index)
-                geom_columns.append(geom_index)
-        if not collider_ids:
-            return None
-        self._geom_friction_indices = (
-            torch.as_tensor(collider_ids, dtype=torch.int64, device=device),
-            torch.as_tensor(geom_columns, dtype=torch.int64, device=device),
-        )
-        return self._geom_friction_indices
-
     def _apply_geom_friction_override(self, rows: Any, values: Any, torch: Any) -> None:
-        """Write selected-row three-axis geom friction into collider buffers.
-
-        ``rows`` may be an int64 index tensor or a bool mask; both paths use
-        pre-cached vectorized ``(collider, geom)`` index tensors rather than
-        per-collider Python loops.
-        """
-        if not self._num_geoms:
-            return
-        indices = self._prepare_geom_friction_indices(values.device, torch)
-        if indices is None:
-            return
-        collider_tensor, column_tensor = indices
-        buffer = self._override_views["collider_friction"]
-
-        # Bool-mask path: single vectorized gather/where/scatter (graph-capturable).
-        if isinstance(rows, torch.Tensor) and rows.dtype == torch.bool:
-            current = buffer.index_select(1, collider_tensor)
-            selected = values.index_select(1, column_tensor)
-            if selected.ndim == 2:
-                selected = selected.unsqueeze(-1)
-            applied = torch.where(selected >= 0.0, selected, current)
-            updated = torch.where(rows[:, None, None], applied, current)
-            buffer.index_copy_(1, collider_tensor, updated)
-            return
-
-        if int(rows.numel()) == 0:
-            return
-        current = buffer[rows[:, None], collider_tensor[None, :], :]
-        selected = values.index_select(1, column_tensor)
-        if selected.ndim == 2:
-            selected = selected.unsqueeze(-1)
-        # Match the engine setter: negative values are ignored per element.
-        selected = torch.where(selected >= 0.0, selected, current)
-        buffer[rows[:, None], collider_tensor[None, :], :] = selected
+        """Update the 1.1 per-geom table shared by all colliders of each geom."""
+        buffer = self._override_views["geom_friction"]
+        # The SDK leaves the full slide/spin/roll triple unchanged for a negative axis.
+        valid = (values >= 0.0).all(dim=-1, keepdim=True)
+        if rows.dtype == torch.bool:
+            buffer.copy_(torch.where(rows[:, None, None] & valid, values, buffer))
+        else:
+            buffer[rows] = torch.where(valid, values, buffer.index_select(0, rows))
 
     def _prepare_link_inertia_indices(self, device: Any, torch: Any) -> None:
         if self._link_inertia_indices is not None:
@@ -2175,6 +2235,10 @@ class MotrixGpuBackend(SimBackend):
         mass_buffer[rows.unsqueeze(1), physical_columns.unsqueeze(0)] = new_mass
         com_buffer[rows.unsqueeze(1), physical_columns.unsqueeze(0)] = new_com
 
+        # Some 1.1 solver paths consume the rigid-body inertia directly.
+        if overrides.link_spatial_inertia is None:
+            return
+
         updated = rbi.index_select(0, flat_indices.reshape(-1)).view(
             int(rows.shape[0]), physical_columns.numel(), _RBI_STRIDE
         )
@@ -2206,18 +2270,99 @@ class MotrixGpuBackend(SimBackend):
     def _interval_term_handlers(self) -> dict[str, Callable[[IntervalTermOp], None]]:
         """Return the interval terms this adapter can apply without a reset."""
         if self._interval_handler_cache is None:
-            handlers: dict[str, Callable[[IntervalTermOp], None]] = {}
+            handlers: dict[str, Callable[[IntervalTermOp], None]] = {
+                INTERVAL_TERM_BODY_FORCE: self._apply_interval_wrench,
+                INTERVAL_TERM_BODY_TORQUE: self._apply_interval_wrench,
+            }
             if self._root_body_id is not None and self._root_qvel_start is not None:
-                handlers = {
-                    INTERVAL_TERM_BODY_LINEAR_VELOCITY_DELTA: (
-                        self._apply_root_linear_velocity_delta
-                    ),
-                    INTERVAL_TERM_BODY_ANGULAR_VELOCITY_DELTA: (
-                        self._apply_root_angular_velocity_delta
-                    ),
-                }
+                handlers.update(
+                    {
+                        INTERVAL_TERM_PUSH: self._apply_interval_wrench,
+                        INTERVAL_TERM_BODY_LINEAR_VELOCITY_DELTA: (
+                            self._apply_root_linear_velocity_delta
+                        ),
+                        INTERVAL_TERM_BODY_ANGULAR_VELOCITY_DELTA: (
+                            self._apply_root_angular_velocity_delta
+                        ),
+                    }
+                )
             self._interval_handler_cache = handlers
         return self._interval_handler_cache
+
+    def apply_body_force(
+        self, body_ids: np.ndarray, force: np.ndarray, torque: np.ndarray | None = None
+    ) -> None:
+        """Accumulate world-frame loads about each link COM for the next control step."""
+        import torch
+
+        self._require_open()
+        if self._external_capture is not None:
+            raise ValueError("use device interval payloads during motrix_gpu graph capture")
+        ids = torch.as_tensor(body_ids, device=self._device)
+        values = torch.as_tensor(force, device=self._device, dtype=torch.float32)
+        if torque is not None:
+            moments = torch.as_tensor(torque, device=self._device, dtype=torch.float32)
+            if moments.shape != values.shape or values.shape[-1:] != (3,):
+                raise ValueError("body force and torque must have matching xyz shapes")
+            values = torch.cat((values, moments), dim=-1)
+        self._add_wrench(ids, values, 0, 6 if torque is not None else 3)
+
+    def _apply_interval_wrench(self, op: IntervalTermOp) -> None:
+        import torch
+
+        if op.term == INTERVAL_TERM_PUSH:
+            force = (
+                op.payload.push_force
+                if isinstance(op.payload, TensorIntervalPayload)
+                else op.payload
+            )
+            if force is None or not isinstance(force, torch.Tensor) or force.ndim != 2:
+                raise ValueError("motrix_gpu push requires a force tensor of shape (num_envs, 3)")
+            self._add_wrench(None, force[:, None, :], 0, 3)
+        else:
+            start = 3 if op.term == INTERVAL_TERM_BODY_TORQUE else 0
+            self._add_wrench(require_op_body_ids(op), op.payload, start, start + 3)
+
+    def _add_wrench(self, ids: Any, values: Any, start: int, stop: int) -> None:
+        import torch
+
+        loads = self._link_wrenches[..., start:stop]
+        if ids is not None:
+            if (
+                not isinstance(ids, torch.Tensor)
+                or ids.ndim != 1
+                or ids.dtype not in (torch.int32, torch.int64)
+            ):
+                raise ValueError("motrix_gpu body_ids must be a 1-D integer tensor")
+            if self._external_capture is not None and ids.device != loads.device:
+                raise ValueError("motrix_gpu captured body_ids must be on the backend device")
+            ids = ids.to(device=loads.device, dtype=torch.long)
+        expected = (self._num_envs, 1 if ids is None else ids.numel(), stop - start)
+        if (
+            not isinstance(values, torch.Tensor)
+            or not values.is_floating_point()
+            or tuple(values.shape) != expected
+        ):
+            raise ValueError(f"motrix_gpu wrench requires floating data of shape {expected}")
+        if self._external_capture is not None and values.device != loads.device:
+            raise ValueError("motrix_gpu captured loads must be on the backend device")
+        values = values.to(device=loads.device, dtype=loads.dtype)
+        valid = torch.isfinite(values).all()
+        if ids is not None:
+            valid = valid & ((ids >= 0) & (ids < self._num_links)).all()
+        message = "motrix_gpu wrench requires finite loads and in-range body_ids"
+        if self._external_capture is not None:
+            self._reset_verdicts.record("wrench", valid, message)
+            values = torch.where(valid, values, 0.0)
+            if ids is not None:
+                ids = ids.clamp(0, self._num_links - 1)
+        elif not bool(valid):
+            raise ValueError(message)
+        if ids is None:
+            assert self._root_body_id is not None
+            loads[:, self._root_body_id].add_(values[:, 0])
+        else:
+            loads.index_add_(1, ids, values)
 
     def _validate_root_velocity_op(self, op: IntervalTermOp) -> np.ndarray:
         """Validate a root velocity-delta op and return its ``(W, 3)`` payload."""
@@ -2398,6 +2543,11 @@ class MotrixGpuBackend(SimBackend):
         self._frame_quat_public_views.clear()
         self._gain_views.clear()
         self._override_views.clear()
+        self._reset_tables.clear()
+        self._link_wrenches = None
+        self._step_result = None
+        self._step_errors = None
+        self._contact_reference.clear()
         self._tracked_packed = None
         self._tracked_column_indices = None
         self._tracked_quat_stage = None
@@ -2406,7 +2556,6 @@ class MotrixGpuBackend(SimBackend):
         self._public_source_index = None
         self._engine_source_index = None
         self._link_inertia_indices = None
-        self._geom_friction_indices = None
         self._eye3 = None
         self._qpos_public = None
         if self._renderer is not None:

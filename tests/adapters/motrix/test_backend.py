@@ -30,6 +30,41 @@ def test_motrix_backend_contract(tmp_path: Path) -> None:
     assert state["qvel"].shape == (2, widths.nv)
 
 
+def test_selected_joint_damping_and_contact_overrides(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from unisim.dr.types import TensorResetRandomizationPayload
+
+    model_path = tmp_path / "slide.xml"
+    model_path.write_text(MODEL)
+    backend = MotrixBackend(SceneCfg(str(model_path)), num_envs=3, sim_dt=0.01)
+    try:
+        fields = {
+            "dof_damping": torch.tensor([[0.4], [0.7]]),
+            "geom_solref": torch.tensor([[[0.04, 0.7]], [[0.05, 0.8]]]),
+            "geom_solimp": torch.tensor([[[0.6, 0.9, 0.002, 0.4, 2.0]]]).repeat(2, 1, 1),
+        }
+        assert fields.keys() <= backend.get_tensor_capabilities().packed_reset_fields
+        before = {term: backend.get_reset_term_default(term) for term in fields}
+        state = backend._host_get_state()
+        rows = np.array([0, 2])
+        qpos, qvel = state["qpos"][rows], state["qvel"][rows]
+        payload = TensorResetRandomizationPayload(**fields)
+        backend._host_set_state(rows, qpos, qvel, payload)
+        for term, values in fields.items():
+            live = backend.get_reset_term_default(term)
+            np.testing.assert_allclose(live[rows], values.numpy())
+            np.testing.assert_array_equal(live[1], before[term][1])
+        fields["geom_solimp"][0, 0, 2] = -1
+        with pytest.raises(ValueError, match="geom_solimp"):
+            backend._host_set_state(rows, qpos + 1, qvel, payload)
+        np.testing.assert_array_equal(backend._host_get_state()["qpos"][rows], qpos)
+        backend._host_set_state(rows, qpos, qvel)
+        for term, baseline in before.items():
+            np.testing.assert_allclose(backend.get_reset_term_default(term), baseline)
+    finally:
+        backend.close()
+
+
 def test_non_portable_body_torque_supported(tmp_path: Path) -> None:
     model_path = tmp_path / "model.xml"
     model_path.write_text(MODEL)

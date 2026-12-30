@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Updated the Motrix CPU and GPU extras and the GPU runtime version check to MotrixSim 1.1.0. The GPU package still requires Warp 1.17.0. The GPU adapter reads joint gain slots by control index, writes per-geom friction, and updates rigid-body inertia even when the solver omits the spatial inertia buffer.
+- Added Motrix single-model CPU reset overrides for scalar joint damping and impedance contacts. Motrix GPU now supports gravity, DoF parameters, primitive size and contact overrides, one-control-step pushes and body wrenches, and per-world `step_result` diagnostics across substeps.
+
 ## 2.13.0 - 2026-12-24
 
 - Removed `torch.jit.script` wrapping from `unisim.utils.math` Torch rotation primitives so downstream callers can trace them directly with `torch.compile(fullgraph=True)` / TorchDynamo without graph breaks while keeping lazy Torch imports and identical NumPy/Torch semantics.
