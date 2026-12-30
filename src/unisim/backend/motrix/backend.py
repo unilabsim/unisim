@@ -116,6 +116,7 @@ from .ray_scene import (
 )
 from .reset_writes import (
     MotrixResetWriteProgram,
+    ScalarJointAndContactWrites,
     build_reset_write_program,
     stage_reset_randomization,
 )
@@ -875,6 +876,7 @@ class MotrixBackend(SimBackend):
         self._supports_link_com_override = False
         self._supports_joint_armature_override = False
         self._supports_joint_frictionloss_override = False
+        self._joint_contact_writes: ScalarJointAndContactWrites | None = None
         self._reset_write_program: MotrixResetWriteProgram | None = None
         self._portable_pending_body_forces: dict[int, np.ndarray] = {}
         self._portable_pending_body_torques: dict[int, np.ndarray] = {}
@@ -1669,6 +1671,9 @@ class MotrixBackend(SimBackend):
                         joint.get_frictionloss_override(self._data), dtype=np.float32
                     ).reshape(-1)[0]
             if not whole_model_variant_mode:
+                self._joint_contact_writes = ScalarJointAndContactWrites(
+                    self._model, self._joints_by_native_dof
+                )
                 self._reset_write_program = build_reset_write_program(
                     model=self._model,
                     data=self._data,
@@ -4268,13 +4273,13 @@ class MotrixBackend(SimBackend):
                 for _ in range(nsteps):
                     self._stage_persistent_joint_f()
                     for runtime in (*self._portable_runtimes, *self._whole_model_runtimes):
-                        runtime.model.step(runtime.data)
+                        runtime.model.step(runtime.data, post_kinematics=True)
             else:
                 for runtime in (*self._portable_runtimes, *self._whole_model_runtimes):
                     if nsteps == 1:
-                        runtime.model.step(runtime.data)
+                        runtime.model.step(runtime.data, post_kinematics=True)
                     else:
-                        runtime.model.step_n(runtime.data, nsteps)
+                        runtime.model.step_n(runtime.data, nsteps, post_kinematics=True)
             self._advance_playback_time(nsteps)
             # Motrix external-force submissions are additive in SceneData and
             # consumed by the first native step. A public step therefore ends
@@ -4334,11 +4339,11 @@ class MotrixBackend(SimBackend):
         if self._persistent_joint_f.any():
             for _ in range(nsteps):
                 self._stage_persistent_joint_f()
-                self._model.step(self._data)
+                self._model.step(self._data, post_kinematics=True)
         elif nsteps == 1:
-            self._model.step(self._data)
+            self._model.step(self._data, post_kinematics=True)
         else:
-            self._model.step_n(self._data, nsteps)
+            self._model.step_n(self._data, nsteps, post_kinematics=True)
         self._advance_playback_time(nsteps)
         physics_ms = (time.perf_counter() - t0) * 1000.0
         if self._body_pair_contact_batches:
@@ -4379,7 +4384,7 @@ class MotrixBackend(SimBackend):
                 self._portable_step_runtimes(1)
             else:
                 self._stage_persistent_joint_f()
-                self._model.step(self._data)
+                self._model.step(self._data, post_kinematics=True)
                 self._advance_playback_time(1)
             physics_ms += (time.perf_counter() - t0) * 1000.0
 
@@ -4494,6 +4499,11 @@ class MotrixBackend(SimBackend):
         env_ids_intp = np.asarray(env_indices, dtype=np.intp)
 
         t0 = time.perf_counter()
+        if host_randomization and self._joint_contact_writes is not None:
+            self._joint_contact_writes.stage(
+                self._model, self._data, env_ids_intp, host_randomization
+            )
+
         # Reuse the scratch qpos buffer when its shape matches; the reset path
         # feeds a fixed-shape (num_envs, qpos_dim) array so this holds after
         # the first call.
@@ -4534,6 +4544,8 @@ class MotrixBackend(SimBackend):
         self._apply_reset_randomization(
             data_slice, env_indices, host_randomization, env_ids_intp=env_ids_intp
         )
+        if host_randomization and self._joint_contact_writes is not None:
+            self._joint_contact_writes.commit(self._data, env_ids_intp, host_randomization)
         timing["set_state_reset_rand_ms"] = (time.perf_counter() - t0) * 1000.0
 
         t0 = time.perf_counter()
@@ -5193,6 +5205,8 @@ class MotrixBackend(SimBackend):
             RESET_TERM_BODY_MASS,
             RESET_TERM_BODY_IPOS,
         }
+        if (writes := getattr(self, "_joint_contact_writes", None)) is not None:
+            supported_reset_terms.update(writes.terms)
         if getattr(self, "_supports_position_actuator_gains", False):
             supported_reset_terms.update({RESET_TERM_KP, RESET_TERM_KD})
         if getattr(self, "_supports_geom_friction_override", False):
@@ -5357,6 +5371,8 @@ class MotrixBackend(SimBackend):
             value = self._live_actuator_gain_table("get_kp_override")
         elif term == RESET_TERM_KD:
             value = self._live_actuator_gain_table("get_kd_override")
+        elif self._joint_contact_writes is not None and term in self._joint_contact_writes.terms:
+            value = self._joint_contact_writes.read(self._data, term)
         elif term == RESET_TERM_GEOM_FRICTION:
             value = self._live_geom_friction_table()
         elif term == RESET_TERM_GEOM_SIZE:
@@ -7902,9 +7918,8 @@ class MotrixBackend(SimBackend):
     ) -> None:
         """Commit scalar-joint armature/friction-loss overrides through native setters.
 
-        Joint overrides have no MotrixSim write source (unlike link mass/COM or
-        geom friction/size), so they stay on the per-joint setter path in both
-        the write-program and the fully-setter reset paths.
+        Keep the existing base-DOF checks and setter semantics for these two
+        fields. Scalar joint damping uses a separate 1.1 write program.
         """
         nv = self._default_dof_armature.shape[0]
         base_dofs = self._native_base_dof_indices()

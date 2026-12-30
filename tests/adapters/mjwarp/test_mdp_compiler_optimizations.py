@@ -718,10 +718,8 @@ def test_motrix_gpu_persistent_views_framequat_publish_friction_and_velocity_del
     backend._frame_quat_raw_views = {}
     backend._frame_quat_public_views = {}
     backend._frame_quat_permutations = {}
-    backend._geom_collider_indices = ((0, 2), (1,))
-    backend._geom_friction_indices = None
     backend._override_views = {
-        "collider_friction": torch.ones((4, 3, 3), dtype=torch.float32, device=device)
+        "geom_friction": torch.ones((4, 2, 3), dtype=torch.float32, device=device)
     }
     backend._root_body_id = 0
     backend._root_qpos_start = 0
@@ -753,16 +751,19 @@ def test_motrix_gpu_persistent_views_framequat_publish_friction_and_velocity_del
     backend.publish_tensor_views()
     torch.testing.assert_close(pub_fq[0], torch.tensor([0.7, 0.4, 0.5, 0.6], device=device))
 
-    # 4. Vectorized bool-mask friction override (3-D and 2-D).
+    # 4. Both masked and indexed writes update the per-geom friction table.
     mask = torch.tensor([True, False, True, False], dtype=torch.bool, device=device)
     fric = torch.full((4, 2, 3), 0.42, dtype=torch.float32, device=device)
     fric[:, 1, :] = 0.75
     backend._apply_geom_friction_override(mask, fric, torch)
-    cf = backend._override_views["collider_friction"]
+    cf = backend._override_views["geom_friction"]
     torch.testing.assert_close(cf[0, 0], torch.full((3,), 0.42, device=device))
-    torch.testing.assert_close(cf[0, 2], torch.full((3,), 0.42, device=device))
     torch.testing.assert_close(cf[0, 1], torch.full((3,), 0.75, device=device))
-    torch.testing.assert_close(cf[1], torch.ones((3, 3), device=device))
+    torch.testing.assert_close(cf[1], torch.ones((2, 3), device=device))
+    fric[1, 0, 2] = -1
+    backend._apply_geom_friction_override(torch.tensor([1], device=device), fric[1:2], torch)
+    torch.testing.assert_close(cf[1, 0], torch.ones(3, device=device))
+    torch.testing.assert_close(cf[1, 1], fric[1, 1])
 
     # 5. Device-resident interval linear & angular velocity kicks (zero host sync).
     lin_op = IntervalTermOp(

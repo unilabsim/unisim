@@ -1142,7 +1142,7 @@ def get_adapter_capabilities(name: str, profile: str = "default") -> CapabilityR
             declare(
                 "state.final_refresh",
                 unsupported,
-                "Motrix body-state sensors have no final qpos/qvel-boundary refresh.",
+                "Motrix refreshes link kinematics but does not expose configurable final refresh.",
             )
             declare(
                 "state.sensor_refresh",

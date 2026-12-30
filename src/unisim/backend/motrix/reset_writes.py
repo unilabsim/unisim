@@ -1,6 +1,6 @@
 """Batched reset randomization through MotrixSim ``WriteProgram`` plans.
 
-MotrixSim 1.0.0 compiles per-object override operations (link mass/COM, geom
+MotrixSim compiles per-object override operations (link mass/COM, geom
 friction, geom size, actuator gains) into one reusable write program whose
 buffer rows are filled with plain NumPy assignments and scattered with a single
 ``execute`` call (upstream ``motrixsim#20``).  This module builds one program per batched
@@ -303,3 +303,120 @@ def stage_reset_randomization(
                     "Motrix actuator gain override requires all-position-actuator models"
                 )
             raise NotImplementedError(f"Motrix actuator {term} override is not available")
+
+
+def valid_contact_rows(term: str, values: Any) -> Any:
+    """Per-geom impedance domains shared by NumPy and CUDA tensors."""
+    if term == "geom_solref":
+        time, ratio = values[..., 0], values[..., 1]
+        return (time > 0) & (ratio > 0)
+    if term != "geom_solimp":
+        raise KeyError(term)
+    d0, dmax, width, middle, power = (values[..., i] for i in range(5))
+    return (
+        (d0 >= 0)
+        & (d0 <= 1)
+        & (dmax > 0)
+        & (dmax <= 1)
+        & (width > 0)
+        & (middle > 0)
+        & (middle < 1)
+        & (power >= 1)
+    )
+
+
+def contact_columns(geoms: Sequence[Any]) -> tuple[int, ...]:
+    """Only impedance collision geoms have writable response/impedance rows."""
+    columns = []
+    for index, geom in enumerate(geoms):
+        if not (geom.collision_group or geom.collision_affinity):
+            continue
+        try:
+            response = geom.contact_response
+            impedance = geom.contact_impedance
+        except ValueError:
+            continue
+        if response is not None and impedance is not None:
+            columns.append(index)
+    return tuple(columns)
+
+
+class ScalarJointAndContactWrites:
+    """Single-MJCF 1.1 fields. Compile only requested fields to avoid writing unrelated DR."""
+
+    def __init__(self, model: Any, joints: Mapping[int, Any]) -> None:
+        self.joints = joints
+        self.geoms = tuple(model.geoms)
+        self.columns = contact_columns(self.geoms)
+        self.terms: set[str] = set()
+        if joints and len(joints) == len(model.joints):
+            self.terms.add("dof_damping")
+        if self.columns:
+            self.terms.update(("geom_solref", "geom_solimp"))
+        self.programs: dict[str, Any] = {}
+        self.nv = int(model.num_dof_vel)
+
+    def read(self, data: Any, term: str) -> np.ndarray:
+        if term == "dof_damping":
+            table = np.zeros((data.shape[0], self.nv), dtype=np.float32)
+            for dof, joint in self.joints.items():
+                table[:, dof] = joint.get_damping_override(data).reshape(-1)
+            return table
+        response = term == "geom_solref"
+        table = np.zeros((data.shape[0], len(self.geoms), 2 if response else 5), dtype=np.float32)
+        for i in self.columns:
+            geom = self.geoms[i]
+            table[:, i] = (
+                geom.get_contact_response_override(data)
+                if response
+                else geom.get_contact_impedance_override(data)
+            )
+        return table
+
+    def stage(
+        self, model: Any, data: Any, rows: np.ndarray, fields: Mapping[str, np.ndarray]
+    ) -> None:
+        from motrixsim import write
+
+        for term in self.terms.intersection(fields):
+            expected: tuple[int, ...]
+            values = np.asarray(fields[term], dtype=np.float32)
+            if term == "dof_damping":
+                expected = (len(rows), self.nv)
+                columns = tuple(self.joints)
+                source = write.JointDampingOverride
+            else:
+                expected = (len(rows), len(self.geoms), 2 if term == "geom_solref" else 5)
+                columns = self.columns
+                source = (
+                    write.GeomContactResponseOverride
+                    if term == "geom_solref"
+                    else write.GeomContactImpedanceOverride
+                )
+            if values.shape != expected or not np.isfinite(values).all():
+                raise ValueError(f"{term} must be finite with shape {expected}")
+            unused = np.ones(expected[1], dtype=bool)
+            unused[list(columns)] = False
+            if np.any(values[:, unused] != 0):
+                raise ValueError(f"{term} must keep unsupported columns at zero")
+            selected = values[:, columns]
+            if term == "dof_damping":
+                if (selected < 0).any():
+                    raise ValueError("dof_damping must be non-negative")
+                targets = [joint.index for joint in self.joints.values()]
+            else:
+                if not valid_contact_rows(term, selected).all():
+                    raise ValueError(f"invalid {term} impedance contact parameters")
+                targets = list(columns)
+            if term not in self.programs:
+                self.programs[term] = model.compile_write(
+                    {term: source(targets)},
+                    reset=False,
+                    reset_overrides=False,
+                    forward_kinematic=False,
+                ).allocate(data)
+            self.programs[term][term][rows] = selected
+
+    def commit(self, data: Any, rows: np.ndarray, fields: Mapping[str, np.ndarray]) -> None:
+        for term in self.terms.intersection(fields):
+            self.programs[term].execute(data, env_ids=np.asarray(rows, dtype=np.int64))

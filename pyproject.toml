@@ -17,7 +17,7 @@ module-name = "unisim"
 # extra available while making the resolver fail with an explicit, actionable
 # conflict when cross-line extras are selected together. Drop the newton and
 # superdex conflicts once those extras move to the 4.2 line. `mjwarp` also
-# conflicts with `motrix-gpu` because motrixsim-gpu 1.0.0 pins warp-lang==1.17.0
+# conflicts with `motrix-gpu` because motrixsim-gpu 1.1.0 pins warp-lang==1.17.0
 # while mujoco-warp 4.2.0 requires warp-lang>=1.20.
 conflicts = [
     [{ extra = "mjwarp" }, { extra = "newton" }],
@@ -69,11 +69,11 @@ mujoco = [
     "mujoco~=4.2.0",
     "mjbatch-uni==0.4.0",
 ]
-motrix = ["motrixsim-core==1.0.0"]
+motrix = ["motrixsim-core==1.1.0"]
 # The adapter currently supports the Linux x86-64 CUDA profile.
 motrix-gpu = [
-    "motrixsim-core==1.0.0",
-    "motrixsim-gpu==1.0.0 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "motrixsim-core==1.1.0",
+    "motrixsim-gpu==1.1.0 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 drake = ["drake-uni==0.2.0"]
 # The mjwarp extra tracks the MuJoCo-Warp 4.2.0 line (MuJoCo core 4.2.0 via

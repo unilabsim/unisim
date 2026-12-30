@@ -25,8 +25,8 @@ class MotrixGpuDependencies:
 
 
 _PINNED_DISTRIBUTIONS = {
-    "motrixsim-core": "1.0.0",
-    "motrixsim-gpu": "1.0.0",
+    "motrixsim-core": "1.1.0",
+    "motrixsim-gpu": "1.1.0",
     "warp-lang": "1.17.0",
 }
 _INSTALL_HINT = "Install `unisim-core[motrix-gpu]` and a CUDA-enabled PyTorch build."
